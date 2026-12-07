@@ -4,3 +4,5 @@
 .qmlls.ini
 __pycache__/
 /pdfium
+*.orig
+*.rej
