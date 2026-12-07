@@ -1041,3 +1041,112 @@ fn glyphs_are_checked_before_editing() {
     assert!(check.missing.contains(&'☃'), "{check:?}");
     assert!(check.substitute.is_some(), "{check:?}");
 }
+
+/// Objects of the items whose text starts with one of `starts`.
+fn items_objects(pt: &pdf2word_core::edit::PageText, starts: &[&str]) -> Vec<Vec<usize>> {
+    pt.items.iter().filter(|i| starts.iter().any(|s| i.text.starts_with(s))).flat_map(|i| i.objects.clone()).collect()
+}
+
+fn paragraph_text(pt: &pdf2word_core::edit::PageText) -> Vec<String> {
+    pt.paragraphs.iter().map(|p| p.text.clone()).collect()
+}
+
+#[test]
+fn paragraphs_are_merged_and_split() {
+    if !pdfium_available() {
+        return;
+    }
+    let content = "BT /F1 12 Tf 72 700 Td 14 TL (The first paragraph has a line) Tj T* (that continues on a second line) Tj T* (and ends on a third line.) Tj 0 -28 Td (The second paragraph starts here) Tj T* (and ends here.) Tj 0 -40 Td (Footer) Tj ET";
+    let input = make_pdf("merge.pdf", content, 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    assert_eq!(pt.paragraphs.len(), 3, "{:?}", paragraph_text(&pt));
+
+    // Two paragraphs given together become one.
+    let mut objects = para_objects(&pt, "The first");
+    objects.extend(para_objects(&pt, "The second"));
+    let text = "One paragraph made of both, long enough to need several lines in this column of text.".to_string();
+    let out = tmp("merged.pdf");
+    let edit = TextEdit::Paragraph { page: 0, objects, text: text.clone(), fit: false, push_down: true, flow: false, spans: Vec::new(), format: Default::default() };
+    apply_edits(&input, None, &[edit], &out, None).unwrap();
+    let after = page_text(&out, None, 0, None).unwrap();
+    let all = paragraph_text(&after).join(" | ");
+    assert!(!all.contains("second paragraph") && !all.contains("third line"), "{all}");
+    assert!(after.paragraphs.iter().any(|p| p.text == text), "{all}");
+    assert!(all.contains("Footer"), "{all}");
+
+    // Some lines of a paragraph given alone are split off; the others stay.
+    let objects = items_objects(&pt, &["that continues", "and ends on"]);
+    let out = tmp("split.pdf");
+    let edit = TextEdit::Paragraph { page: 0, objects, text: "A new ending.".into(), fit: false, push_down: true, flow: false, spans: Vec::new(), format: Default::default() };
+    apply_edits(&input, None, &[edit], &out, None).unwrap();
+    let after = text_items(&out, None, 0, None).unwrap();
+    let first = item(&after, "The first paragraph has a line");
+    let orig = item(&text_items(&input, None, 0, None).unwrap(), "The first paragraph has a line").clone();
+    assert!((first.x - orig.x).abs() < 1e-3 && (first.y - orig.y).abs() < 1e-3);
+    let words = texts(&after).join(" ");
+    assert!(words.contains("A new ending.") && !words.contains("continues") && words.contains("The second paragraph starts here"), "{words}");
+}
+
+/// Tags a one-page PDF: structure elements (role, marked-content ids).
+fn tag_pdf_with(path: &Path, elems: &[(&str, &[i64])]) {
+    let mut doc = Document::load(path).unwrap();
+    let page = *doc.get_pages().values().next().unwrap();
+    let root_id = doc.new_object_id();
+    let docel = doc.new_object_id();
+    let mut kids = Vec::new();
+    let mut by_mcid: Vec<Object> = Vec::new();
+    for (role, mcids) in elems {
+        let k: Vec<Object> = mcids.iter().map(|m| Object::Integer(*m)).collect();
+        let e = doc.add_object(dictionary! { "Type" => "StructElem", "S" => *role, "P" => docel, "Pg" => page, "K" => k });
+        kids.push(Object::Reference(e));
+        for m in *mcids {
+            while by_mcid.len() <= *m as usize {
+                by_mcid.push(Object::Null);
+            }
+            by_mcid[*m as usize] = Object::Reference(e);
+        }
+    }
+    doc.objects.insert(docel, Object::Dictionary(dictionary! { "Type" => "StructElem", "S" => "Document", "P" => root_id, "K" => kids }));
+    let arr = doc.add_object(Object::Array(by_mcid));
+    doc.objects.insert(
+        root_id,
+        Object::Dictionary(dictionary! { "Type" => "StructTreeRoot", "K" => docel, "ParentTree" => dictionary! { "Nums" => vec![0.into(), Object::Reference(arr)] }, "ParentTreeNextKey" => 1 }),
+    );
+    doc.get_dictionary_mut(page).unwrap().set("StructParents", 0);
+    let cat = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    let c = doc.get_dictionary_mut(cat).unwrap();
+    c.set("StructTreeRoot", root_id);
+    c.set("MarkInfo", dictionary! { "Marked" => true });
+    doc.save(path).unwrap();
+}
+
+#[test]
+fn tagged_pages_have_the_paragraphs_of_their_structure() {
+    if !pdfium_available() {
+        return;
+    }
+    let content = "BT /F1 12 Tf 72 700 Td 14 TL /H1 <</MCID 0>> BDC (A heading line in body size) Tj EMC T* /P <</MCID 1>> BDC (body text that follows the heading) Tj EMC T* /P <</MCID 2>> BDC (and goes on here.) Tj EMC 0 -28 Td /P <</MCID 3>> BDC (still the same paragraph) Tj EMC 0 -40 Td (Untagged line) Tj ET";
+    let input = make_pdf("tag-paras.pdf", content, 0);
+    let untagged = page_text(&input, None, 0, None).unwrap();
+    assert!(untagged.paragraphs.iter().any(|p| p.text.starts_with("A heading line in body size body text")), "{:?}", paragraph_text(&untagged));
+    tag_pdf_with(&input, &[("H1", &[0]), ("P", &[1, 2, 3])]);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let paras: Vec<(String, Option<String>)> = pt.paragraphs.iter().map(|p| (p.text.clone(), p.role.clone())).collect();
+    assert_eq!(
+        paras,
+        vec![
+            ("A heading line in body size".to_string(), Some("H1".to_string())),
+            ("body text that follows the heading and goes on here. still the same paragraph".to_string(), Some("P".to_string())),
+            ("Untagged line".to_string(), None),
+        ]
+    );
+    // Editing the structure's paragraph rewraps all of it.
+    let objects = para_objects(&pt, "body text");
+    let out = tmp("tag-paras-out.pdf");
+    let text = "The body of the section, rewritten as one paragraph.".to_string();
+    let edit = TextEdit::Paragraph { page: 0, objects, text: text.clone(), fit: false, push_down: true, flow: false, spans: Vec::new(), format: Default::default() };
+    apply_edits(&input, None, &[edit], &out, None).unwrap();
+    let after = paragraph_text(&page_text(&out, None, 0, None).unwrap()).join(" | ");
+    assert!(after.contains(&text) && !after.contains("still the same") && after.contains("A heading line"), "{after}");
+    assert_nesting(&page_content(&out));
+}

@@ -311,7 +311,8 @@ impl Session<'_, '_> {
             });
         }
         let max_size = styles.iter().map(|s| s.size).fold(0.0f64, f64::max).max(0.1);
-        let mut pitch = pitches.get(pitches.len() / 2).copied().unwrap_or(1.2 * max_size);
+        // The lower median: lines joined from paragraphs keep their line spacing, not the gap.
+        let mut pitch = pitches.get(pitches.len().saturating_sub(1) / 2).copied().unwrap_or(1.2 * max_size);
 
         // Styles of the new characters: unchanged ones keep theirs, new ones
         // take the style of the character before them.
@@ -684,8 +685,11 @@ impl Session<'_, '_> {
         }
         // How much taller (text space, downwards) the paragraph is now.
         let new_pitch = pitch * k;
-        let old_pitch = pitches.get(pitches.len() / 2).copied().unwrap_or(new_pitch);
-        let grown = (out_lines.len() as f64 - 1.0) * new_pitch - (lines.len() as f64 - 1.0) * old_pitch
+        let old_height = match (lines.first(), lines.last()) {
+            (Some(a), Some(b)) => (a.base - b.base).max(0.0),
+            _ => 0.0,
+        };
+        let grown = (out_lines.len() as f64 - 1.0) * new_pitch - old_height
             + if fmt_.top.is_none() { moved } else { 0.0 }
             + fmt_.space_after.map(|s| s as f64 * d2t).unwrap_or(0.0);
         Ok(Wrapped { c, shows, anchor, ma, to_page, lines: out_lines, pitch: new_pitch, old_lines: lines.len(), runs, overfull, grown })

@@ -258,3 +258,68 @@ pub(crate) fn add_new(doc: &mut lopdf::Document, page_id: ObjectId, mcid: i64, r
 pub(crate) fn page_max_mcid(doc: &mut lopdf::Document, page_id: ObjectId) -> i64 {
     page_array(doc, page_id, false).and_then(|a| doc.get_object(a).ok()?.as_array().ok().map(|v| v.len() as i64 - 1)).unwrap_or(-1)
 }
+
+/// Roles that sit inside a block (a paragraph, heading or list item):
+/// text marked with them belongs to the enclosing block.
+const INLINE: &[&str] = &[
+    "Span", "Quote", "Note", "Reference", "BibEntry", "Code", "Link", "Annot", "Ruby", "RB", "RT", "RP", "Warichu", "WT", "WP", "Em", "Strong", "Sub", "Lbl", "LBody",
+];
+
+/// The standard role of a structure element (custom roles followed through the RoleMap).
+fn role_of(doc: &lopdf::Document, role_map: Option<&Dictionary>, elem: &Dictionary) -> Option<String> {
+    let mut s = elem.get(b"S").ok()?.as_name().ok()?.to_vec();
+    for _ in 0..8 {
+        match role_map.and_then(|m| m.get(&s).ok()).map(|o| deref(doc, o)).and_then(|o| o.as_name().ok()) {
+            Some(n) if n != s.as_slice() => s = n.to_vec(),
+            _ => break,
+        }
+    }
+    Some(String::from_utf8_lossy(&s).into_owned())
+}
+
+/// For the page's marked-content ids: the block-level structure element
+/// the content belongs to (a paragraph, heading, list item, table cell …)
+/// and its standard role.
+pub(crate) fn page_blocks(doc: &lopdf::Document, page_id: ObjectId) -> std::collections::HashMap<i64, (ObjectId, String)> {
+    let mut out = std::collections::HashMap::new();
+    let Some(root_id) = struct_root_id(doc) else { return out };
+    let Ok(root) = doc.get_dictionary(root_id) else { return out };
+    let role_map = root.get(b"RoleMap").ok().map(|o| deref(doc, o)).and_then(|o| o.as_dict().ok());
+    let Some(sp) = doc.get_dictionary(page_id).ok().and_then(|d| d.get(b"StructParents").ok()).and_then(|o| o.as_i64().ok()) else { return out };
+    let Some((tree_id, tree)) = parent_tree(doc) else { return out };
+    let Some((node, idx)) = find_num(doc, tree_id, &tree, sp, 0) else { return out };
+    let nums = match node {
+        Some(n) => doc.get_dictionary(n).ok().and_then(|d| d.get(b"Nums").ok()),
+        None => tree.get(b"Nums").ok(),
+    };
+    let Some(arr) = nums.map(|o| deref(doc, o)).and_then(|o| o.as_array().ok()).and_then(|a| a.get(idx)).map(|o| deref(doc, o)).and_then(|o| o.as_array().ok()) else { return out };
+    let mut cache: std::collections::HashMap<ObjectId, Option<(ObjectId, String)>> = std::collections::HashMap::new();
+    for (mcid, e) in arr.iter().enumerate() {
+        let Ok(mut id) = e.as_reference() else { continue };
+        let start = id;
+        if let Some(v) = cache.get(&start) {
+            if let Some(v) = v {
+                out.insert(mcid as i64, v.clone());
+            }
+            continue;
+        }
+        let mut found = None;
+        for _ in 0..32 {
+            let Ok(d) = doc.get_dictionary(id) else { break };
+            let Some(role) = role_of(doc, role_map, d) else { break };
+            let parent = d.get(b"P").ok().and_then(|o| o.as_reference().ok()).filter(|p| *p != root_id);
+            let parent_is_elem = parent.and_then(|p| doc.get_dictionary(p).ok()).is_some_and(|pd| pd.has(b"S"));
+            if INLINE.contains(&role.as_str()) && parent_is_elem {
+                id = parent.unwrap();
+                continue;
+            }
+            found = Some((id, role));
+            break;
+        }
+        cache.insert(start, found.clone());
+        if let Some(v) = found {
+            out.insert(mcid as i64, v);
+        }
+    }
+    out
+}

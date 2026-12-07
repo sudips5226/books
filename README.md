@@ -267,7 +267,14 @@ start and end of the line are kept as they were too.
   marked-content ids that are added to the original structure element, a
   stale /ActualText is removed, new text becomes a paragraph element of
   the page and drawn lines are artifacts, so screen readers and reflow see
-  the edited text.
+  the edited text. On tagged pages, `page_text()` groups lines into
+  paragraphs by the structure (a heading set tight above its text stays a
+  heading; a paragraph with a gap in it stays one) and reports each
+  paragraph's role (P, H1, LI …).
+* **Joining and splitting paragraphs.** A paragraph edit rewraps exactly
+  the lines whose objects it is given: the objects of two paragraphs join
+  them into one, the objects of some lines of a paragraph split those lines
+  off and leave the others where they are.
 * **PDF/A** files stay conformant: fonts are embedded as subsets with a
   CID set, the document information and XMP dates are updated together
   (the metadata stays uncompressed), and pictures added to PDF/A-1 files

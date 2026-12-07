@@ -91,6 +91,9 @@ pub struct ParagraphInfo {
     pub h: f32,
     pub align: Align,
     pub lines: usize,
+    /// On tagged PDFs, the role of the structure element the paragraph is
+    /// ("P", "H1", "LI", "TD" …); its lines are grouped by the structure.
+    pub role: Option<String>,
 }
 
 /// The editable text of a page.
@@ -314,7 +317,13 @@ pub fn page_text(input: &Path, password: Option<&str>, page: usize, pdfium_path:
     let pdfium = crate::load_pdfium(pdfium_path)?;
     let document = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
     let p = document.pages().get(page as PdfPageIndex)?;
-    let a = analyse(&p)?;
+    let mut a = analyse(&p)?;
+    if document.catalog().is_tagged() {
+        // Paragraphs as the document's logical structure has them.
+        if let Ok(blocks) = tag_blocks(input, password, &document, page, &a) {
+            a.regroup_by_tags(&blocks);
+        }
+    }
     let mut pt = a.page_text();
     pt.tables = tables::find_tables(&document, &p, page, &a, &pt);
     Ok(pt)
@@ -809,7 +818,64 @@ fn analyse(page: &PdfPage) -> anyhow::Result<Analysis> {
     Ok(Analysis { po, runs, texts, geoms, lines, paras, tf })
 }
 
+/// The block-level structure element (and role) of each run of a page of
+/// a tagged PDF.
+fn tag_blocks(input: &Path, password: Option<&str>, pdoc: &PdfDocument, page: usize, a: &Analysis) -> anyhow::Result<Vec<Option<(ObjectId, String)>>> {
+    let bytes = std::fs::read(input).with_context(|| format!("could not read {}", input.display()))?;
+    let doc = load_lopdf(&bytes, password)?;
+    let mut s = Session::new(pdoc, doc)?;
+    let mut plan = PagePlan { page, page_id: s.page_ids[page], containers: Vec::new() };
+    let c = s.container(&mut plan, &a.po, &[])?;
+    let cp = &plan.containers[c];
+    let blocks = tags::page_blocks(&s.doc, plan.page_id);
+    Ok(a
+        .runs
+        .iter()
+        .map(|g| {
+            let o = &a.po.objs[g[0]];
+            // Content of the page itself (forms have their own ids).
+            let [k] = o.path.as_slice() else { return None };
+            let sh = &cp.scan.shows[cp.show_of(*k)?];
+            let mcid = sh.marked.iter().rev().find_map(|m| m.mcid)?;
+            blocks.get(&mcid).cloned()
+        })
+        .collect())
+}
+
 impl Analysis {
+    /// Groups lines into paragraphs by the blocks of the logical structure
+    /// (`blocks`: of each run).
+    fn regroup_by_tags(&mut self, blocks: &[Option<(ObjectId, String)>]) {
+        if blocks.iter().all(Option::is_none) {
+            return;
+        }
+        let of_line: Vec<Option<(u64, String)>> = self
+            .lines
+            .iter()
+            .map(|l| l.runs.iter().find_map(|r| blocks.get(*r).cloned().flatten()).map(|(id, role)| (((id.0 as u64) << 16) | id.1 as u64, role)))
+            .collect();
+        let containers: Vec<Vec<usize>> = self.runs.iter().map(|g| self.po.objs[g[0]].container().to_vec()).collect();
+        self.paras = objects::regroup_by_blocks(&self.paras, &self.lines, &self.geoms, &containers, &self.texts, &of_line);
+    }
+
+    /// The paragraph made of the lines that hold `objects`: a paragraph as
+    /// found on the page, or several joined, or some lines of one split off.
+    fn para_of_objects(&self, objects: &[ObjPath]) -> anyhow::Result<Para> {
+        let runs: HashSet<usize> = objects.iter().filter_map(|o| self.run_of(o)).collect();
+        if runs.is_empty() {
+            bail!("text run not found");
+        }
+        let lines: Vec<usize> = (0..self.lines.len()).filter(|l| self.lines[*l].runs.iter().any(|r| runs.contains(r))).collect();
+        if let Some(p) = self.paras.iter().find(|p| p.lines == lines) {
+            return Ok(p.clone());
+        }
+        let containers: Vec<Vec<usize>> = self.runs.iter().map(|g| self.po.objs[g[0]].container().to_vec()).collect();
+        if lines.iter().any(|l| containers[self.lines[*l].runs[0]] != containers[self.lines[lines[0]].runs[0]]) {
+            bail!("the lines to join are not in the same text container");
+        }
+        Ok(objects::make_para(&self.lines, lines, &self.geoms, &self.texts))
+    }
+
     fn run_paths(&self, r: usize) -> Vec<ObjPath> {
         self.runs[r].iter().map(|k| self.po.objs[*k].path.clone()).collect()
     }
@@ -867,6 +933,7 @@ impl Analysis {
                 h: ((p.bottom - p.top) / ph) as f32,
                 align: p.align,
                 lines: p.lines.len(),
+                role: p.role.clone(),
             })
             .collect();
         let images = self
@@ -1982,9 +2049,10 @@ impl<'a, 'b> Session<'a, 'b> {
     }
 
     fn paragraph(&mut self, plan: &mut PagePlan, a: &Analysis, objects: &[ObjPath], text: &str, opt: Wrap, touched: &mut HashSet<ObjPath>) -> anyhow::Result<()> {
-        let r0 = a.run_of(objects.first().ok_or_else(|| anyhow!("no text objects given"))?).ok_or_else(|| anyhow!("text run not found"))?;
-        let pi = a.para_of_run(r0).ok_or_else(|| anyhow!("paragraph not found"))?;
-        let para = &a.paras[pi];
+        if objects.is_empty() {
+            bail!("no text objects given");
+        }
+        let para = &a.para_of_objects(objects)?;
         let mut w = self.layout_paragraph(plan, a, &a.lines, para, text, &opt)?;
         for r in &w.runs {
             for p in a.run_paths(*r) {
