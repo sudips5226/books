@@ -192,8 +192,13 @@ cancelled.
 editor opens next to it where the text, bold, italic, underline,
 strike-through, superscript/subscript, size, font family, letter spacing,
 letter width and colour can be changed, with a live preview of the page; Enter applies, Tab applies and
-moves to the next line, Esc cancels. Drag a line to move it; Ctrl-click
-several lines and press Delete to remove them. In **Paragraphs** mode click a
+moves to the next line, Esc cancels. Drag a line to move it (it snaps to the
+left edges and tops of the other lines, shown by guides); Ctrl-click
+several lines (or Ctrl+A for all) and press Delete to remove them, the arrow
+keys to move them by a point (with Shift by ten), or Ctrl+C / Ctrl+X to copy
+or cut them with their font, size, weight and colour: Ctrl+V pastes them
+where the pointer is, keeping their places relative to each other (text
+copied elsewhere is pasted as new text). Ctrl+F opens Find and replace. In **Paragraphs** mode click a
 paragraph to rewrite it in a rich-text editor: select words and make them
 bold, italic or underlined (Ctrl+B/I/U), struck through, raised or lowered,
 another size, font or colour, and set the paragraph's alignment, line

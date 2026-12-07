@@ -30,6 +30,71 @@ ApplicationWindow {
     property bool paragraphMode: false
     // Runs selected with Ctrl/Shift-click.
     property var selection: []
+    // Copied runs with their look, for pasting with formatting.
+    property var clip: []
+    property string clipText: ""
+    // Where the pointer last was on the page (fractions), for pasting.
+    property point pastePoint: Qt.point(-1, -1)
+    // Arrow-key moves of the selection not yet applied (fractions of the page).
+    property real nudgeX: 0
+    property real nudgeY: 0
+    // Alignment guides while dragging (overlay pixels, -1: none).
+    property real guideX: -1
+    property real guideY: -1
+
+    function familyOf(font) {
+        var n = String(font || "").replace(/^[A-Z]{6}\+/, "").replace(/\s*\(.*\)$/, "").split(/[-,]/)[0]
+        n = n.replace(/(PSMT|MT|PS|Bold|Italic|Oblique|Regular)+$/g, "").replace(/([a-z])([A-Z])/g, "$1 $2").trim()
+        // The standard PDF fonts: their generic families.
+        var std = { "Helvetica": "", "Arial": "", "Times": "serif", "Times Roman": "serif", "Courier": "mono" }
+        return std[n] !== undefined ? std[n] : n
+    }
+    function copySelection(cut) {
+        if (paragraphMode || selection.length === 0) return
+        var sel = selection.slice().sort((a, b) => a - b)
+        var items = [], lines = []
+        for (var k = 0; k < sel.length; k++) {
+            var t = textItems[sel[k]]
+            if (!t) continue
+            items.push({ x: t.x, y: t.y, text: t.text, size: t.size,
+                         style: { family: familyOf(t.font) || (t.serif ? "serif" : ""), bold: t.bold, italic: t.italic, color: t.color } })
+            lines.push(t.text)
+        }
+        clip = items
+        clipText = lines.join("\n")
+        clipHelper.text = clipText
+        clipHelper.selectAll()
+        clipHelper.copy()
+        if (cut) { conv.deleteItems(JSON.stringify(sel)); selection = [] }
+    }
+    function paste() {
+        clipHelper.text = ""
+        clipHelper.paste()
+        var sys = clipHelper.text
+        var at = pastePoint.x >= 0 ? pastePoint : null
+        if (clip.length > 0 && (sys.length === 0 || sys === clipText)) {
+            // Formatted: keep the pieces' places relative to each other.
+            // The group's top-left corner goes to the pointer, the group staying on the page.
+            var x0 = Math.min.apply(null, clip.map(c => c.x)), y0 = Math.min.apply(null, clip.map(c => c.y))
+            var x1 = Math.max.apply(null, clip.map(c => c.x + 0.6 * c.text.length * c.size / (pageText.w || 612)))
+            var y1 = Math.max.apply(null, clip.map(c => c.y + 1.2 * c.size / (pageText.h || 792)))
+            var tx = at ? at.x : x0 + 0.02, ty = at ? at.y : y0 + 0.02
+            tx = Math.max(0, Math.min(tx, 1 - (x1 - x0)))
+            ty = Math.max(0, Math.min(ty, 1 - (y1 - y0)))
+            var dx = tx - x0, dy = ty - y0
+            var placed = clip.map(c => Object.assign({}, c, { x: c.x + dx, y: c.y + dy }))
+            reselect = placed
+            conv.insertItems(JSON.stringify(placed))
+        } else if (sys.trim().length > 0) {
+            conv.insertItems(JSON.stringify([{ x: at ? at.x : 0.1, y: at ? at.y : 0.1, text: sys, size: 11, style: {} }]))
+        }
+    }
+    readonly property bool canNudge: conv.editMode && editIndex < 0 && selection.length > 0 && !paragraphMode && !conv.editBusy
+    function nudge(dx, dy) {
+        nudgeX += dx
+        nudgeY += dy
+        nudgeTimer.restart()
+    }
     // The run (or paragraph) in the on-page editor, -1 for none.
     property int editIndex: -1
     // Open the editor on this run once the page has been read again (Tab).
@@ -57,8 +122,37 @@ ApplicationWindow {
     function esc(t) {
         return String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     }
+    // Lines to select again once the page is read again (after a move or paste).
+    property var reselect: []
+    property int reselectTries: 0
+    function selectLike(wanted) {
+        // pageText.items, not textItems: this runs before that binding is updated.
+        var items = pageText.items || []
+        var found = []
+        for (var k = 0; k < wanted.length; k++) {
+            var w = wanted[k], best = -1, dist = 0.03
+            for (var i = 0; i < items.length; i++) {
+                var t = items[i]
+                var d = Math.abs(t.x - w.x) + Math.abs(t.y - w.y)
+                if (t.text.trim() === w.text.trim() && d < dist && found.indexOf(i) < 0) { best = i; dist = d }
+            }
+            if (best >= 0) found.push(best)
+        }
+        return found
+    }
     onPageTextChanged: {
         selection = []
+        if (reselect.length > 0 && !conv.previewing) {
+            // The page can be read more than once while an edit is applied:
+            // wait for the one that has the lines (a few tries at most).
+            var found = selectLike(reselect)
+            reselectTries += 1
+            if (found.length > 0 || reselectTries > 3) {
+                selection = found
+                reselect = []
+                reselectTries = 0
+            }
+        }
         if (nextAfterEdit >= 0) {
             var n = nextAfterEdit
             nextAfterEdit = -1
@@ -141,6 +235,23 @@ ApplicationWindow {
         discardDialog.what = what
         discardDialog.action = action
         discardDialog.open()
+    }
+
+    // The system clipboard (QML has no clipboard API of its own).
+    TextEdit { id: clipHelper; visible: false; textFormat: TextEdit.PlainText }
+
+    Timer {
+        id: nudgeTimer
+        interval: 600
+        onTriggered: {
+            if (window.selection.length > 0 && (window.nudgeX !== 0 || window.nudgeY !== 0)) {
+                window.reselect = window.selection.map(i => window.textItems[i]).filter(t => !!t)
+                    .map(t => ({ text: t.text, x: t.x + window.nudgeX, y: t.y + window.nudgeY }))
+                conv.moveItems(JSON.stringify(window.selection), window.nudgeX, window.nudgeY)
+            }
+            window.nudgeX = 0
+            window.nudgeY = 0
+        }
     }
 
     Converter {
@@ -569,8 +680,10 @@ ApplicationWindow {
                             cursorShape: Qt.IBeamCursor
                             property point start
                             property rect band: Qt.rect(0, 0, 0, 0)
+                            hoverEnabled: true
                             onPressed: (m) => { start = Qt.point(m.x, m.y); band = Qt.rect(m.x, m.y, 0, 0) }
                             onPositionChanged: (m) => {
+                                window.pastePoint = Qt.point(m.x / width, m.y / height)
                                 if (pressed && window.editIndex < 0)
                                     band = Qt.rect(Math.min(start.x, m.x), Math.min(start.y, m.y), Math.abs(m.x - start.x), Math.abs(m.y - start.y))
                             }
@@ -588,6 +701,7 @@ ApplicationWindow {
                                 insertDialog.pw = box ? b.width / width : 0
                                 insertDialog.open()
                             }
+                            onExited: window.pastePoint = Qt.point(-1, -1)
                             Rectangle {
                                 x: emptyArea.band.x
                                 y: emptyArea.band.y
@@ -611,8 +725,8 @@ ApplicationWindow {
                                 readonly property bool current: window.editIndex === index
                                 property real dragX: 0
                                 property real dragY: 0
-                                x: modelData.x * editOverlay.width - 2 + dragX
-                                y: modelData.y * editOverlay.height - 2 + dragY
+                                x: modelData.x * editOverlay.width - 2 + dragX + (selected ? window.nudgeX * editOverlay.width : 0)
+                                y: modelData.y * editOverlay.height - 2 + dragY + (selected ? window.nudgeY * editOverlay.height : 0)
                                 width: Math.max(4, modelData.w * editOverlay.width + 4)
                                 height: Math.max(4, modelData.h * editOverlay.height + 4)
                                 radius: 2
@@ -635,9 +749,28 @@ ApplicationWindow {
                                         var dx = mouse.x - start.x, dy = mouse.y - start.y
                                         if (!dragging && Math.abs(dx) + Math.abs(dy) > 5)
                                             dragging = true
-                                        if (dragging) { box.dragX = dx; box.dragY = dy }
+                                        if (!dragging) return
+                                        // Snap to the left edges and tops of the other lines.
+                                        var W = editOverlay.width, H = editOverlay.height
+                                        var nx = box.modelData.x * W + dx, ny = box.modelData.y * H + dy
+                                        var gx = -1, gy = -1, best = 5, bestY = 4
+                                        for (var k = 0; k < window.textItems.length; k++) {
+                                            if (k === box.index) continue
+                                            var o = window.textItems[k]
+                                            var ex = Math.abs(o.x * W - nx), ey = Math.abs(o.y * H - ny)
+                                            if (ex < best) { best = ex; gx = o.x * W }
+                                            if (ey < bestY) { bestY = ey; gy = o.y * H }
+                                        }
+                                        if (gx >= 0) dx += gx - nx
+                                        if (gy >= 0) dy += gy - ny
+                                        window.guideX = gx
+                                        window.guideY = gy
+                                        box.dragX = dx
+                                        box.dragY = dy
                                     }
                                     onReleased: (mouse) => {
+                                        window.guideX = -1
+                                        window.guideY = -1
                                         if (dragging) {
                                             conv.moveText(box.index, box.dragX / editOverlay.width, box.dragY / editOverlay.height)
                                             dragging = false
@@ -662,6 +795,26 @@ ApplicationWindow {
                                 ToolTip.delay: 500
                             }
                         }
+                    }
+
+                    // Alignment guides while a line is dragged.
+                    Rectangle {
+                        visible: window.guideX >= 0
+                        x: editOverlay.x + window.guideX
+                        y: editOverlay.y
+                        width: 1
+                        height: editOverlay.height
+                        color: "#e91e63"
+                        z: 16
+                    }
+                    Rectangle {
+                        visible: window.guideY >= 0
+                        x: editOverlay.x
+                        y: editOverlay.y + window.guideY
+                        width: editOverlay.width
+                        height: 1
+                        color: "#e91e63"
+                        z: 16
                     }
 
                     // The box of the paragraph being edited: drag its sides to
@@ -1499,6 +1652,77 @@ ApplicationWindow {
                     onActivated: conv.redoEdit()
                 }
                 Shortcut {
+                    sequences: [StandardKey.Copy]
+                    enabled: conv.editMode && window.editIndex < 0 && window.selection.length > 0 && !window.paragraphMode
+                    onActivated: window.copySelection(false)
+                }
+                Shortcut {
+                    sequences: [StandardKey.Cut]
+                    enabled: conv.editMode && window.editIndex < 0 && window.selection.length > 0 && !window.paragraphMode && !conv.editBusy
+                    onActivated: window.copySelection(true)
+                }
+                Shortcut {
+                    sequences: [StandardKey.Paste]
+                    enabled: conv.editMode && window.editIndex < 0 && !conv.editBusy && !insertDialog.visible
+                    onActivated: window.paste()
+                }
+                Shortcut {
+                    sequences: [StandardKey.SelectAll]
+                    enabled: conv.editMode && window.editIndex < 0 && !window.paragraphMode
+                    onActivated: { var a = []; for (var i = 0; i < window.textItems.length; i++) if (!window.textItems[i].outlined) a.push(i); window.selection = a }
+                }
+                Shortcut {
+                    sequences: [StandardKey.Find]
+                    enabled: conv.editMode && conv.pageCount > 0
+                    onActivated: findDialog.open()
+                }
+                Shortcut {
+                    sequence: "Esc"
+                    enabled: conv.editMode && window.editIndex < 0 && window.selection.length > 0
+                    onActivated: window.selection = []
+                }
+                // Arrow keys move the selected lines by a point (Shift: ten).
+                Shortcut {
+                    sequence: "Left"
+                    enabled: window.canNudge
+                    onActivated: window.nudge(-1 / (window.pageText.w || 612), 0 / (window.pageText.h || 792))
+                }
+                Shortcut {
+                    sequence: "Shift+Left"
+                    enabled: window.canNudge
+                    onActivated: window.nudge(-10 / (window.pageText.w || 612), 0 / (window.pageText.h || 792))
+                }
+                Shortcut {
+                    sequence: "Right"
+                    enabled: window.canNudge
+                    onActivated: window.nudge(1 / (window.pageText.w || 612), 0 / (window.pageText.h || 792))
+                }
+                Shortcut {
+                    sequence: "Shift+Right"
+                    enabled: window.canNudge
+                    onActivated: window.nudge(10 / (window.pageText.w || 612), 0 / (window.pageText.h || 792))
+                }
+                Shortcut {
+                    sequence: "Up"
+                    enabled: window.canNudge
+                    onActivated: window.nudge(0 / (window.pageText.w || 612), -1 / (window.pageText.h || 792))
+                }
+                Shortcut {
+                    sequence: "Shift+Up"
+                    enabled: window.canNudge
+                    onActivated: window.nudge(0 / (window.pageText.w || 612), -10 / (window.pageText.h || 792))
+                }
+                Shortcut {
+                    sequence: "Down"
+                    enabled: window.canNudge
+                    onActivated: window.nudge(0 / (window.pageText.w || 612), 1 / (window.pageText.h || 792))
+                }
+                Shortcut {
+                    sequence: "Shift+Down"
+                    enabled: window.canNudge
+                    onActivated: window.nudge(0 / (window.pageText.w || 612), 10 / (window.pageText.h || 792))
+                }
+                Shortcut {
                     sequences: [StandardKey.Delete]
                     enabled: conv.editMode && window.editIndex < 0 && window.selection.length > 0
                     onActivated: { conv.deleteItems(JSON.stringify(window.selection)); window.selection = [] }
@@ -2059,6 +2283,23 @@ ApplicationWindow {
     // "box:text" adds a text box; "narrow:" narrows the longest paragraph by its handle.
     readonly property bool boxDemo: conv.editDemo.startsWith("box:")
     readonly property bool narrowDemo: conv.editDemo.startsWith("narrow:")
+    // "clip:" copies two lines, pastes them lower down and nudges them right.
+    readonly property bool clipDemo: conv.editDemo.startsWith("clip:")
+    Timer {
+        running: window.clipDemo
+        interval: 4000
+        onTriggered: {
+            window.selection = [1, 2]
+            window.copySelection(false)
+            window.pastePoint = Qt.point(0.12, 0.78)
+            window.paste()
+        }
+    }
+    Timer {
+        running: window.clipDemo
+        interval: 7000
+        onTriggered: { for (var i = 0; i < 5; i++) window.nudge(10 / window.pageText.w, 0) }
+    }
     // "rich:" formats part of the longest paragraph and centres it.
     readonly property bool richDemo: conv.editDemo.startsWith("rich:")
     Timer {
@@ -2138,7 +2379,7 @@ ApplicationWindow {
         onTriggered: window.openEditor(window.textItems.length - 1)
     }
     Timer {
-        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo && !window.boxDemo && !window.narrowDemo && !window.richDemo
+        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo && !window.boxDemo && !window.narrowDemo && !window.richDemo && !window.clipDemo
         interval: 4000
         onTriggered: conv.editRun(0, conv.editDemo, true, "{}")
     }
@@ -2156,7 +2397,7 @@ ApplicationWindow {
         }
     }
     Timer {
-        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo && !window.boxDemo && !window.narrowDemo && !window.richDemo
+        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo && !window.boxDemo && !window.narrowDemo && !window.richDemo && !window.clipDemo
         interval: 7500
         onTriggered: {
             if (window.textItems.length > 1) {

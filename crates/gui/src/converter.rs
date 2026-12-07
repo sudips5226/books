@@ -217,6 +217,16 @@ pub mod qobject {
         #[cxx_name = "insertText"]
         fn insert_text(self: Pin<&mut Converter>, x: f64, y: f64, text: &QString, size: f64, style: &QString);
 
+        /// Moves the runs with these indices (JSON array) by (dx, dy), fractions of the page.
+        #[qinvokable]
+        #[cxx_name = "moveItems"]
+        fn move_items(self: Pin<&mut Converter>, indices: &QString, dx: f64, dy: f64);
+
+        /// Adds pieces of text (JSON array of `{x, y, text, size, style}`) in one step.
+        #[qinvokable]
+        #[cxx_name = "insertItems"]
+        fn insert_items(self: Pin<&mut Converter>, items: &QString);
+
         /// Searches the document (results in `findJson`).
         #[qinvokable]
         #[cxx_name = "findText"]
@@ -751,6 +761,33 @@ fn parse_format(v: &Value) -> pdf2word_core::edit::ParagraphFormat {
         list: v.get("list").and_then(Value::as_str).map(str::to_string),
         hyphenate: v.get("hyphenate").and_then(Value::as_bool),
     }
+}
+
+/// New text from `{x, y, text, size, style}` (see `insert_text`).
+fn new_text_edit(page: usize, it: &Value) -> Option<pdf2word_core::edit::TextEdit> {
+    let text = it.get("text")?.as_str()?.to_string();
+    if text.trim().is_empty() {
+        return None;
+    }
+    let st = it.get("style").cloned().unwrap_or(Value::Null);
+    let flag = |k: &str| st.get(k).and_then(Value::as_bool).unwrap_or(false);
+    Some(pdf2word_core::edit::TextEdit::Insert {
+        page,
+        x: it.get("x")?.as_f64()?.clamp(0.0, 1.0) as f32,
+        y: it.get("y")?.as_f64()?.clamp(0.0, 1.0) as f32,
+        text,
+        size: it.get("size").and_then(Value::as_f64).unwrap_or(11.0).clamp(2.0, 400.0) as f32,
+        color: st.get("color").and_then(Value::as_str).and_then(parse_color).unwrap_or([0, 0, 0]),
+        style: pdf2word_core::edit::NewTextStyle {
+            family: st.get("family").and_then(Value::as_str).unwrap_or("").to_string(),
+            bold: flag("bold"),
+            italic: flag("italic"),
+            underline: flag("underline"),
+            strike: flag("strike"),
+            width: st.get("width").and_then(Value::as_f64).filter(|w| *w > 0.0).map(|w| w as f32),
+            align: st.get("align").and_then(Value::as_str).and_then(parse_align),
+        },
+    })
 }
 
 /// Styled ranges of the new text (`[{start, end, …style}]`, character offsets).
@@ -1727,30 +1764,43 @@ impl qobject::Converter {
         self.apply("Moving text", vec![edit], false);
     }
 
-    pub fn insert_text(self: Pin<&mut Self>, x: f64, y: f64, text: &QString, size: f64, style: &QString) {
-        let text = text.to_string();
-        if text.trim().is_empty() {
+    /// Moves several runs at once (one undo step).
+    pub fn move_items(self: Pin<&mut Self>, indices: &QString, dx: f64, dy: f64) {
+        let idx: Vec<usize> = serde_json::from_str(&indices.to_string()).unwrap_or_default();
+        if dx.abs() < 1e-5 && dy.abs() < 1e-5 {
             return;
         }
+        let runs = self.runs();
+        let page = self.page_index();
+        let edits: Vec<_> = idx
+            .iter()
+            .filter_map(|i| runs.get(*i))
+            .filter(|it| !it.outlined)
+            .map(|it| pdf2word_core::edit::TextEdit::Move { page, objects: it.objects.clone(), dx: dx as f32, dy: dy as f32 })
+            .collect();
+        if !edits.is_empty() {
+            self.apply("Moving text", edits, false);
+        }
+    }
+
+    /// Adds several pieces of text at once (pasting): a JSON array of
+    /// `{x, y, text, size, style}` with `style` as for [`Self::insert_text`].
+    pub fn insert_items(self: Pin<&mut Self>, items: &QString) {
+        let v: Value = serde_json::from_str(&items.to_string()).unwrap_or(Value::Null);
+        let page = self.page_index();
+        let edits: Vec<_> = v
+            .as_array()
+            .map(|a| a.iter().filter_map(|it| new_text_edit(page, it)).collect())
+            .unwrap_or_default();
+        if !edits.is_empty() {
+            self.apply("Pasting text", edits, false);
+        }
+    }
+
+    pub fn insert_text(self: Pin<&mut Self>, x: f64, y: f64, text: &QString, size: f64, style: &QString) {
         let st: Value = serde_json::from_str(&style.to_string()).unwrap_or(Value::Null);
-        let flag = |k: &str| st.get(k).and_then(Value::as_bool).unwrap_or(false);
-        let edit = pdf2word_core::edit::TextEdit::Insert {
-            page: self.page_index(),
-            x: x as f32,
-            y: y as f32,
-            text,
-            size: size.clamp(2.0, 400.0) as f32,
-            color: st.get("color").and_then(Value::as_str).and_then(parse_color).unwrap_or([0, 0, 0]),
-            style: pdf2word_core::edit::NewTextStyle {
-                family: st.get("family").and_then(Value::as_str).unwrap_or("").to_string(),
-                bold: flag("bold"),
-                italic: flag("italic"),
-                underline: flag("underline"),
-                strike: flag("strike"),
-                width: st.get("width").and_then(Value::as_f64).filter(|w| *w > 0.0).map(|w| w as f32),
-                align: st.get("align").and_then(Value::as_str).and_then(parse_align),
-            },
-        };
+        let item = json!({ "x": x, "y": y, "text": text.to_string(), "size": size, "style": st });
+        let Some(edit) = new_text_edit(self.page_index(), &item) else { return };
         self.apply("Adding text", vec![edit], false);
     }
 
