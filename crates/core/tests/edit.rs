@@ -2145,3 +2145,59 @@ fn edit_trials_pass_on_fixtures() {
         }
     }
 }
+
+#[test]
+fn comparing_finds_changed_words_pictures_and_pages() {
+    use pdf2word_core::edit::{compare_pdfs, mark_changes, page_comments, ChangeKind, CommentKind, ShapeKind};
+    use pdf2word_core::pages::{apply_page_ops, PageOp};
+    if !pdfium_available() {
+        return;
+    }
+    let old = fixture("report.pdf");
+    let pt = page_text(&old, None, 0, None).unwrap();
+    let line = pt.items.iter().filter(|i| i.text.split_whitespace().count() >= 4).max_by_key(|i| i.text.len()).unwrap().clone();
+    let word = line.text.split_whitespace().filter(|w| w.len() >= 4 && w.chars().all(char::is_alphabetic)).max_by_key(|w| w.len()).unwrap().to_string();
+    let edited = tmp("cmp-edited.pdf");
+    let edits = vec![
+        TextEdit::Replace { page: 0, objects: line.objects.clone(), text: line.text.replacen(&word, "zebra", 1), fit: true },
+        TextEdit::InsertShape { page: 0, kind: ShapeKind::Rectangle, x: 0.7, y: 0.9, w: 0.1, h: 0.04, fill: Some([200, 0, 0]), stroke: None, line_width: 1.0 },
+    ];
+    apply_edits(&old, None, &edits, &edited, None).unwrap();
+    let new = tmp("cmp-new.pdf");
+    apply_page_ops(&edited, None, &[PageOp::InsertBlank { at: 1 }], &new).unwrap();
+
+    // The same file: nothing.
+    let same = compare_pdfs(&old, None, &old, None, None).unwrap();
+    assert_eq!(same.change_count(), 0, "{}", same.report());
+
+    let cmp = compare_pdfs(&old, None, &new, None, None).unwrap();
+    assert_eq!(cmp.new_pages, cmp.old_pages + 1);
+    let first = &cmp.pages[0];
+    assert_eq!((first.old_page, first.new_page), (Some(0), Some(0)));
+    let replaced: Vec<_> = first.changes.iter().filter(|c| c.kind == ChangeKind::Replaced).collect();
+    assert_eq!(replaced.len(), 1, "{}", cmp.report());
+    assert_eq!((replaced[0].old_text.as_str(), replaced[0].new_text.as_str()), (word.as_str(), "zebra"));
+    // Its box is on the edited line.
+    let b = replaced[0].new_boxes[0];
+    assert!(b[1] < line.y + line.h && b[1] + b[3] > line.y, "{b:?} {line:?}");
+    let pictures: Vec<_> = first.changes.iter().filter(|c| c.kind == ChangeKind::Graphics).collect();
+    assert_eq!(pictures.len(), 1, "{}", cmp.report());
+    let g = pictures[0].new_boxes[0];
+    assert!(g[0] < 0.72 && g[0] + g[2] > 0.78 && g[1] < 0.92 && g[1] + g[3] > 0.92, "{g:?}");
+    assert_eq!(first.changes.len(), 2, "{}", cmp.report());
+    // The blank page is new, and the rest pair up without changes.
+    assert!(cmp.pages.iter().any(|p| p.old_page.is_none() && p.new_page == Some(1) && p.changes[0].kind == ChangeKind::PageAdded), "{}", cmp.report());
+    assert_eq!(cmp.change_count(), 3, "{}", cmp.report());
+    assert!(cmp.report().contains("→ “zebra”"), "{}", cmp.report());
+
+    // Marked up as comments in a copy of the newer file.
+    let marked = tmp("cmp-marked.pdf");
+    assert_eq!(mark_changes(&new, None, &cmp, &marked, None).unwrap(), 3);
+    let comments = page_comments(&marked, None, Some(0)).unwrap();
+    assert!(comments.iter().any(|c| c.kind == CommentKind::Highlight && c.text == format!("Was: {word}")), "{comments:?}");
+    assert!(comments.iter().any(|c| c.kind == CommentKind::Note && c.text.contains("picture")), "{comments:?}");
+    assert!(page_comments(&marked, None, Some(1)).unwrap().iter().any(|c| c.text == "This page is new"));
+    // Removed pages are found the other way round.
+    let back = compare_pdfs(&new, None, &old, None, None).unwrap();
+    assert!(back.pages.iter().any(|p| p.new_page.is_none() && p.changes[0].kind == ChangeKind::PageRemoved), "{}", back.report());
+}

@@ -88,6 +88,11 @@ pub mod qobject {
         #[qproperty(QString, edit_demo, cxx_name = "editDemo")]
         #[qproperty(QString, doc_status, cxx_name = "docStatus")]
         #[qproperty(QString, glyph_hint, cxx_name = "glyphHint")]
+        /// The last comparison: JSON `{"old", "count", "pages": [{"old",
+        /// "new", "changes": [{"kind", "old", "new", "boxes", "oldBoxes"}]}]}`
+        /// (pages from 1, 0 when the page is only in one file); "{}" for none.
+        #[qproperty(QString, compare_json, cxx_name = "compareJson")]
+        #[qproperty(bool, compare_busy, cxx_name = "compareBusy")]
         type Converter = super::ConverterRust;
     }
 
@@ -409,6 +414,32 @@ pub mod qobject {
         #[cxx_name = "exportComments"]
         fn export_comments(self: Pin<&mut Converter>, url: &QUrl);
 
+        /// Compares another PDF (the older one) with the selected file as it
+        /// is now: [`compareJson`] lists what changed.
+        #[qinvokable]
+        #[cxx_name = "compareWith"]
+        fn compare_with(self: Pin<&mut Converter>, url: &QUrl);
+
+        /// Compares the selected file as it was opened with how it is now.
+        #[qinvokable]
+        #[cxx_name = "compareWithOriginal"]
+        fn compare_with_original(self: Pin<&mut Converter>);
+
+        /// Forgets the comparison.
+        #[qinvokable]
+        #[cxx_name = "clearComparison"]
+        fn clear_comparison(self: Pin<&mut Converter>);
+
+        /// Writes the comparison as text.
+        #[qinvokable]
+        #[cxx_name = "saveComparison"]
+        fn save_comparison(self: Pin<&mut Converter>, url: &QUrl);
+
+        /// Writes a copy of the newer file with the changes marked as comments.
+        #[qinvokable]
+        #[cxx_name = "exportComparison"]
+        fn export_comparison(self: Pin<&mut Converter>, url: &QUrl);
+
         /// Adds headers, footers, page and Bates numbers and a watermark to
         /// the pages. `spec`: JSON `{"header": [left, centre, right],
         /// "footer": [...], "size", "margin", "color", "pages" ("1-3, 7"; empty
@@ -614,6 +645,10 @@ pub struct ConverterRust {
     /// Links of the page shown.
     links: Vec<pdf2word_core::edit::LinkItem>,
     page_comments: Vec<pdf2word_core::edit::CommentItem>,
+    /// The last comparison, the newer file it was made with, and the older one's name.
+    comparison: Option<(pdf2word_core::edit::Comparison, PathBuf, String)>,
+    compare_json: QString,
+    compare_busy: bool,
     /// Notes of the edit shown as a preview (kept when it is applied).
     preview_notes: Vec<String>,
     /// Spell checker for text being typed, loaded on first use.
@@ -868,6 +903,9 @@ impl Default for ConverterRust {
             annots: Vec::new(),
             links: Vec::new(),
             page_comments: Vec::new(),
+            comparison: None,
+            compare_json: QString::from("{}"),
+            compare_busy: false,
             preview_notes: Vec::new(),
             speller: None,
             page_lang: None,
@@ -958,6 +996,37 @@ fn opt_string(s: &QString) -> Option<String> {
     let s = s.to_string();
     let t = s.trim();
     (!t.is_empty()).then(|| t.to_string())
+}
+
+/// The comparison for QML.
+fn comparison_json(cmp: &pdf2word_core::edit::Comparison, old: &str) -> Value {
+    use pdf2word_core::edit::ChangeKind;
+    let boxes = |b: &[[f32; 4]]| Value::Array(b.iter().map(|r| serde_json::json!([r[0], r[1], r[2], r[3]])).collect());
+    let pages: Vec<Value> = cmp
+        .pages
+        .iter()
+        .map(|p| {
+            let changes: Vec<Value> = p
+                .changes
+                .iter()
+                .map(|c| {
+                    let kind = match c.kind {
+                        ChangeKind::Inserted => "added",
+                        ChangeKind::Deleted => "removed",
+                        ChangeKind::Replaced => "changed",
+                        ChangeKind::Moved => "moved",
+                        ChangeKind::Graphics => "graphics",
+                        ChangeKind::PageAdded => "page added",
+                        ChangeKind::PageRemoved => "page removed",
+                    };
+                    let short = |t: &str| t.chars().take(300).collect::<String>();
+                    serde_json::json!({ "kind": kind, "old": short(&c.old_text), "new": short(&c.new_text), "boxes": boxes(&c.new_boxes), "oldBoxes": boxes(&c.old_boxes) })
+                })
+                .collect();
+            serde_json::json!({ "old": p.old_page.map_or(0, |n| n + 1), "new": p.new_page.map_or(0, |n| n + 1), "changes": changes })
+        })
+        .collect();
+    serde_json::json!({ "old": old, "count": cmp.change_count(), "oldPages": cmp.old_pages, "newPages": cmp.new_pages, "pages": pages })
 }
 
 fn url_to_path(url: &QUrl) -> Option<PathBuf> {
@@ -1337,6 +1406,7 @@ impl qobject::Converter {
             return;
         }
         self.as_mut().set_input_path(qs(&item.input));
+        self.as_mut().clear_comparison();
         self.as_mut().set_page_count(0);
         self.as_mut().set_structure_json(QString::from("[]"));
         self.as_mut().clear_page_text();
@@ -2993,6 +3063,91 @@ impl qobject::Converter {
         let msg = match pdf2word_core::edit::comment_summary(&source, password.as_deref()).and_then(|s| std::fs::write(&out, s).map_err(Into::into)) {
             Ok(()) => format!("Comments written to {}", out.display()),
             Err(e) => format!("The comments could not be written: {e}"),
+        };
+        self.as_mut().set_status(QString::from(&msg));
+    }
+
+    pub fn compare_with(self: Pin<&mut Self>, url: &QUrl) {
+        let Some(old) = url_to_path(url) else { return };
+        self.start_comparison(old);
+    }
+
+    pub fn compare_with_original(self: Pin<&mut Self>) {
+        let Some(item) = usize::try_from(*self.selected()).ok().and_then(|i| self.rust().queue.get(i)) else { return };
+        let old = item.input.clone();
+        self.start_comparison(old);
+    }
+
+    fn start_comparison(mut self: Pin<&mut Self>, old: PathBuf) {
+        let Some(new) = self.selected_source() else { return };
+        if *self.compare_busy() {
+            return;
+        }
+        // Copied, as the newer file may be replaced by an edit meanwhile.
+        let dir = std::env::temp_dir().join(format!("pdf2word-compare-{}", std::process::id()));
+        let copy = dir.join("newer.pdf");
+        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::copy(&new, &copy)) {
+            self.as_mut().set_status(QString::from(&format!("Cannot compare: {e}")));
+            return;
+        }
+        let input = self.input_path().to_string();
+        let name = old.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let password = opt_string(self.password());
+        self.as_mut().set_compare_busy(true);
+        self.as_mut().set_status(QString::from(&format!("Comparing with {name}…")));
+        let qt_thread = self.qt_thread();
+        std::thread::spawn(move || {
+            // The older file may have no password, or the same one.
+            let result = pdf2word_core::edit::compare_pdfs(&old, password.as_deref(), &copy, password.as_deref(), None)
+                .or_else(|_| pdf2word_core::edit::compare_pdfs(&old, None, &copy, password.as_deref(), None));
+            let _ = qt_thread.queue(move |mut obj| {
+                obj.as_mut().set_compare_busy(false);
+                if obj.input_path().to_string() != input {
+                    return;
+                }
+                match result {
+                    Ok(cmp) => {
+                        let n = cmp.change_count();
+                        obj.as_mut().set_compare_json(QString::from(&comparison_json(&cmp, &name).to_string()));
+                        obj.as_mut().rust_mut().comparison = Some((cmp, copy, name.clone()));
+                        let msg = if n == 0 { format!("No changes from {name}") } else { format!("{n} change{} from {name}", if n == 1 { "" } else { "s" }) };
+                        obj.as_mut().set_status(QString::from(&msg));
+                    }
+                    Err(e) => obj.as_mut().set_status(QString::from(&format!("Cannot compare: {e:#}"))),
+                }
+            });
+        });
+    }
+
+    pub fn clear_comparison(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().comparison = None;
+        self.as_mut().set_compare_json(QString::from("{}"));
+    }
+
+    pub fn save_comparison(mut self: Pin<&mut Self>, url: &QUrl) {
+        let Some(mut out) = url_to_path(url) else { return };
+        if out.extension().is_none() {
+            out.set_extension("txt");
+        }
+        let Some((cmp, _, name)) = &self.rust().comparison else { return };
+        let text = format!("Compared with {name}\n{}", cmp.report());
+        let msg = match std::fs::write(&out, text) {
+            Ok(()) => format!("Comparison written to {}", out.display()),
+            Err(e) => format!("The comparison could not be written: {e}"),
+        };
+        self.as_mut().set_status(QString::from(&msg));
+    }
+
+    pub fn export_comparison(mut self: Pin<&mut Self>, url: &QUrl) {
+        let Some(mut out) = url_to_path(url) else { return };
+        if out.extension().is_none() {
+            out.set_extension("pdf");
+        }
+        let Some((cmp, newer, _)) = &self.rust().comparison else { return };
+        let password = opt_string(self.password());
+        let msg = match pdf2word_core::edit::mark_changes(newer, password.as_deref(), cmp, &out, None) {
+            Ok(n) => format!("{n} change{} marked in {}", if n == 1 { "" } else { "s" }, out.display()),
+            Err(e) => format!("The marked copy could not be written: {e:#}"),
         };
         self.as_mut().set_status(QString::from(&msg));
     }

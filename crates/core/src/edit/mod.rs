@@ -18,6 +18,7 @@
 
 mod annots;
 mod comments;
+mod compare;
 mod compose;
 mod conform;
 mod content;
@@ -48,6 +49,7 @@ use objects::{group_lines, group_lines_of, group_paragraphs, group_runs, page_ob
 pub use objects::{Align, ObjPath};
 pub use annots::{annotation_texts, AnnotItem, AnnotKind};
 pub use comments::{comment_summary, page_comments, CommentChange, CommentItem, CommentKind, MarkupKind, ReviewState};
+pub use compare::{compare_pdfs, mark_changes, Change, ChangeKind, Comparison, PageComparison};
 pub use conform::{document_status, DocumentStatus};
 pub use history::{History, Step};
 pub use links::{page_links, LinkChange, LinkItem, LinkTarget};

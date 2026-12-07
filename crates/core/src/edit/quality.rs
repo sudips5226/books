@@ -188,7 +188,7 @@ fn inside(r: &Rect, x: f32, y: f32) -> bool {
 /// Grid width and height in cells, and the changed cells (x, y, pixels).
 type CellDiff = (u32, u32, Vec<(u32, u32, u32)>);
 
-fn diff(a: &image::RgbaImage, b: &image::RgbaImage, cell: u32) -> Option<CellDiff> {
+pub(super) fn diff(a: &image::RgbaImage, b: &image::RgbaImage, cell: u32) -> Option<CellDiff> {
     if a.dimensions() != b.dimensions() {
         return None;
     }
@@ -206,7 +206,7 @@ fn diff(a: &image::RgbaImage, b: &image::RgbaImage, cell: u32) -> Option<CellDif
 }
 
 /// Groups cells into boxes of touching cells (fractions of the page).
-fn boxes(cells: &[(u32, u32)], cw: u32, ch: u32) -> Vec<Rect> {
+pub(super) fn boxes(cells: &[(u32, u32)], cw: u32, ch: u32) -> Vec<Rect> {
     let set: HashSet<(u32, u32)> = cells.iter().copied().collect();
     let mut seen: HashSet<(u32, u32)> = HashSet::new();
     let mut out = Vec::new();

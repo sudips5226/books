@@ -157,6 +157,13 @@ struct Args {
     #[arg(long)]
     edit_trials: bool,
 
+    /// Compare this older PDF with the input (the newer one) and print what
+    /// changed, page by page: words added, removed or changed, pictures and
+    /// drawings that changed, pages added or removed. With --output (a .pdf)
+    /// also write a copy of the input with the changes marked as comments.
+    #[arg(long, value_name = "OLD")]
+    compare: Option<PathBuf>,
+
     /// With --replace/--fill: render each edited page before and after and
     /// report anything that changed outside the edited text (and text that
     /// moved), with a score; fails when the score is under 99.
@@ -351,6 +358,20 @@ fn check(before: &Path, after: &Path, pw: Option<&str>, edits: &[pdf2word_core::
     Ok(())
 }
 
+fn compare(args: &Args, old: &Path) -> anyhow::Result<()> {
+    let [new] = args.inputs.as_slice() else { bail!("--compare takes one input (the newer PDF)") };
+    let pw = args.password.as_deref();
+    let cmp = pdf2word_core::edit::compare_pdfs(old, pw, new, pw, args.pdfium.as_deref())?;
+    print!("{}", cmp.report());
+    if let Some(out) = &args.output {
+        let n = pdf2word_core::edit::mark_changes(new, pw, &cmp, out, args.pdfium.as_deref())?;
+        if !args.quiet {
+            log::info!("{n} comment(s) written to {}", out.display());
+        }
+    }
+    Ok(())
+}
+
 fn edit_trials(args: &Args) -> anyhow::Result<()> {
     let temp = std::env::temp_dir().join(format!("pdf2word-trials-{}", std::process::id()));
     let work = args.output.clone().unwrap_or_else(|| temp.clone());
@@ -422,6 +443,9 @@ fn run(args: Args) -> anyhow::Result<()> {
     }
     if args.edit_trials {
         return edit_trials(&args);
+    }
+    if let Some(old) = &args.compare {
+        return compare(&args, old);
     }
     if !args.replace.is_empty() || !args.fill.is_empty() || page_tools {
         return pdf_tools(&args);

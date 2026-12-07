@@ -33,6 +33,41 @@ ApplicationWindow {
     // Click the page to put a sticky note there.
     property bool noteMode: false
     readonly property var comments: pageText.comments || []
+    // The last comparison with another PDF (or the file as opened).
+    readonly property var comparison: JSON.parse(conv.compareJson)
+    readonly property bool comparing: comparison.count !== undefined
+    readonly property var compareColors: ({ "added": "#2e9d4f", "removed": "#d0393b", "changed": "#e69b00", "moved": "#7b61ff", "graphics": "#2a7de1", "page added": "#2e9d4f", "page removed": "#d0393b" })
+    // Every change, with the page of the newer file to show it on.
+    readonly property var compareRows: {
+        var rows = []
+        if (!comparing) return rows
+        var last = 1
+        for (var i = 0; i < comparison.pages.length; i++) {
+            var p = comparison.pages[i]
+            if (p.new > 0) last = p.new
+            var label = p.new > 0 ? (p.old > 0 && p.old !== p.new ? "Page " + p.new + " (was " + p.old + ")" : p.old > 0 ? "Page " + p.new : "Page " + p.new + " (new)") : "Old page " + p.old + " (removed)"
+            for (var k = 0; k < p.changes.length; k++)
+                rows.push({ section: label, page: Math.min(last, Math.max(1, conv.pageCount)), change: p.changes[k] })
+        }
+        return rows
+    }
+    // The changes shown on this page.
+    readonly property var compareHere: {
+        if (!comparing) return []
+        for (var i = 0; i < comparison.pages.length; i++)
+            if (comparison.pages[i].new === conv.previewPage) return comparison.pages[i].changes
+        return []
+    }
+    function changeText(c) {
+        var q = function (t) { return "“" + (t.length > 120 ? t.substring(0, 120) + "…" : t) + "”" }
+        if (c.kind === "added") return "Added " + q(c.new)
+        if (c.kind === "removed") return "Removed " + q(c.old)
+        if (c.kind === "changed") return q(c.old) + " → " + q(c.new)
+        if (c.kind === "moved") return "Moved " + q(c.new)
+        if (c.kind === "graphics") return "A picture or drawing changed"
+        if (c.kind === "page added") return "Page added"
+        return "Page removed"
+    }
     // Comments that answer no other (answers are shown inside them).
     readonly property var topComments: comments.filter(function (c) { return c.replyTo === null || c.replyTo === undefined })
     // The selected lines' boxes (in paragraph mode, the lines in the
@@ -743,6 +778,108 @@ ApplicationWindow {
         }
     }
 
+    // What changed between two PDFs, page by page.
+    Popup {
+        id: comparePanel
+        parent: stage
+        x: stage.width - width - 12
+        y: 12
+        width: Math.min(stage.width - 24, 320)
+        height: Math.min(stage.height - 24, 480)
+        modal: false
+        closePolicy: Popup.CloseOnEscape
+        padding: 10
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 6
+            Label {
+                Layout.fillWidth: true
+                font.bold: true
+                wrapMode: Text.Wrap
+                text: !window.comparing ? "" : window.comparison.count === 0 ? "No changes from " + window.comparison.old : window.comparison.count + (window.comparison.count === 1 ? " change" : " changes") + " from " + window.comparison.old
+            }
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                Repeater {
+                    model: [["added", "added"], ["removed", "removed"], ["changed", "changed"], ["moved", "moved"], ["graphics", "pictures"]]
+                    delegate: Row {
+                        required property var modelData
+                        spacing: 3
+                        Rectangle { width: 10; height: 10; anchors.verticalCenter: parent.verticalCenter; color: window.compareColors[modelData[0]] }
+                        Label { text: modelData[1]; font.pointSize: 8; color: window.subtle }
+                    }
+                }
+            }
+            ListView {
+                id: compareList
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                model: window.compareRows
+                ScrollBar.vertical: ScrollBar {}
+                section.property: "section"
+                section.delegate: Label {
+                    required property string section
+                    text: section
+                    font.bold: true
+                    topPadding: 6
+                    bottomPadding: 2
+                }
+                delegate: ItemDelegate {
+                    required property var modelData
+                    width: ListView.view.width
+                    onClicked: if (modelData.page !== conv.previewPage) conv.showPage(modelData.page)
+                    contentItem: RowLayout {
+                        spacing: 6
+                        Rectangle { Layout.preferredWidth: 4; Layout.fillHeight: true; color: window.compareColors[modelData.change.kind] }
+                        Label {
+                            Layout.fillWidth: true
+                            text: window.changeText(modelData.change)
+                            wrapMode: Text.Wrap
+                            maximumLineCount: 3
+                            elide: Text.ElideRight
+                        }
+                    }
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Button { text: "Save list…"; enabled: window.comparing; onClicked: compareSaveDialog.open(); ToolTip.text: "The changes as text"; ToolTip.visible: hovered }
+                Button { text: "Save marked PDF…"; enabled: window.comparing && window.comparison.count > 0; onClicked: compareExportDialog.open(); ToolTip.text: "A copy of this file with each change marked as a comment"; ToolTip.visible: hovered }
+                Item { Layout.fillWidth: true }
+                Button { text: "Close"; onClicked: { comparePanel.close(); conv.clearComparison() } }
+            }
+        }
+    }
+    Connections {
+        target: conv
+        function onCompareJsonChanged() { if (window.comparing) comparePanel.open(); else comparePanel.close() }
+    }
+    FileDialog {
+        id: compareFileDialog
+        title: "Compare with (the older PDF)"
+        fileMode: FileDialog.OpenFile
+        nameFilters: ["PDF documents (*.pdf)"]
+        onAccepted: conv.compareWith(selectedFile)
+    }
+    FileDialog {
+        id: compareSaveDialog
+        title: "Save the list of changes as"
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: "txt"
+        nameFilters: ["Text files (*.txt)"]
+        onAccepted: conv.saveComparison(selectedFile)
+    }
+    FileDialog {
+        id: compareExportDialog
+        title: "Save a copy with the changes marked as"
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: "pdf"
+        nameFilters: ["PDF documents (*.pdf)"]
+        onAccepted: conv.exportComparison(selectedFile)
+    }
+
     // The page's comments, by author.
     Dialog {
         id: commentsDialog
@@ -1446,6 +1583,67 @@ ApplicationWindow {
                                 ToolTip.visible: hover.containsMouse
                                 ToolTip.text: modelData.label
                                 ToolTip.delay: 300
+                            }
+                        }
+                    }
+
+                    // The changes found by comparing, on this page.
+                    Item {
+                        id: compareOverlay
+                        visible: window.comparing && preview.status === Image.Ready
+                        x: preview.x + (preview.width - preview.paintedWidth) / 2
+                        y: preview.y + (preview.height - preview.paintedHeight) / 2
+                        width: preview.paintedWidth
+                        height: preview.paintedHeight
+                        z: 30
+                        Repeater {
+                            model: window.compareHere
+                            delegate: Item {
+                                id: change
+                                required property var modelData
+                                readonly property color tint: window.compareColors[modelData.kind] || "#888888"
+                                anchors.fill: parent
+                                // Where it was, for moved lines.
+                                Repeater {
+                                    model: change.modelData.kind === "moved" ? change.modelData.oldBoxes : []
+                                    delegate: Rectangle {
+                                        required property var modelData
+                                        x: modelData[0] * compareOverlay.width - 1
+                                        y: modelData[1] * compareOverlay.height - 1
+                                        width: modelData[2] * compareOverlay.width + 2
+                                        height: modelData[3] * compareOverlay.height + 2
+                                        color: "transparent"
+                                        border.color: change.tint
+                                        border.width: 1
+                                        opacity: 0.5
+                                    }
+                                }
+                                Repeater {
+                                    model: change.modelData.boxes
+                                    delegate: Rectangle {
+                                        required property var modelData
+                                        readonly property bool removed: change.modelData.kind === "removed"
+                                        readonly property bool whole: change.modelData.kind === "page added"
+                                        // Removed text: a bar where it was (before the next word).
+                                        x: modelData[0] * compareOverlay.width - (removed ? 3 : 1)
+                                        y: modelData[1] * compareOverlay.height - 1
+                                        width: removed ? 3 : modelData[2] * compareOverlay.width + 2
+                                        height: modelData[3] * compareOverlay.height + 2
+                                        color: whole ? "transparent" : Qt.rgba(change.tint.r, change.tint.g, change.tint.b, removed ? 1 : 0.22)
+                                        border.color: change.tint
+                                        border.width: whole ? 4 : 1
+                                        MouseArea {
+                                            id: changeHover
+                                            anchors.fill: parent
+                                            anchors.margins: removed ? -4 : 0
+                                            hoverEnabled: true
+                                            acceptedButtons: Qt.NoButton
+                                        }
+                                        ToolTip.visible: changeHover.containsMouse
+                                        ToolTip.text: window.changeText(change.modelData)
+                                        ToolTip.delay: 200
+                                    }
+                                }
                             }
                         }
                     }
@@ -3483,6 +3681,23 @@ ApplicationWindow {
                                 MenuItem { text: "Split into files…"; onTriggered: splitDialog.open() }
                             }
                         }
+                        Button {
+                            id: compareButton
+                            text: conv.compareBusy ? "Comparing…" : "Compare ▾"
+                            enabled: !conv.compareBusy && !conv.busy
+                            onClicked: compareMenu.open()
+                            ToolTip.text: "What changed: words, pictures and pages, against another PDF or the file as it was opened"
+                            ToolTip.visible: hovered
+                            Menu {
+                                id: compareMenu
+                                y: -implicitHeight
+                                MenuItem { text: "With the file as opened"; enabled: conv.editCount > 0 || conv.redoCount > 0; onTriggered: conv.compareWithOriginal() }
+                                MenuItem { text: "With another PDF…"; onTriggered: compareFileDialog.open() }
+                                MenuSeparator {}
+                                MenuItem { text: "Show the changes"; enabled: window.comparing; onTriggered: comparePanel.open() }
+                                MenuItem { text: "Clear the comparison"; enabled: window.comparing; onTriggered: conv.clearComparison() }
+                            }
+                        }
                     }
                     Item { Layout.fillWidth: true }
                 }
@@ -4430,7 +4645,13 @@ ApplicationWindow {
         interval: 10200
         onTriggered: historyPopup.open()
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment):/.test(conv.editDemo)
+    // "compare:OLD": compares the file with OLD.
+    Timer {
+        running: conv.editDemo.startsWith("compare:")
+        interval: 3000
+        onTriggered: conv.compareWith(Qt.url("file://" + conv.editDemo.substring(8)))
+    }
+    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare):/.test(conv.editDemo)
     Timer {
         running: window.richDemo
         interval: 4000

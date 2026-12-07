@@ -288,6 +288,14 @@ file so a failed write leaves the saved PDF whole. If the program did not
 close properly, the next start offers to open the files whose edits were not
 saved as PDFs, with those edits, or to discard them; **Unsaved edits…** in
 the file list offers the same at any time.
+**Compare ▾** (next to Page ▾) compares the file with another PDF (the
+older version) or with itself as it was opened. A panel lists what changed,
+page by page — words added, removed or changed, lines that moved, pictures
+and drawings that changed, pages added or removed — and the changes are
+outlined on the page in colour (removed text as a red bar where it was);
+click a change to go to its page. The list can be saved as text, or a copy
+of the file saved with every change marked as a comment (changed text
+highlighted with what it was, the rest as notes).
 
 ### Editing the text of a PDF
 
@@ -394,6 +402,14 @@ start and end of the line are kept as they were too.
   appended; `commit_labelled` names the edit, `steps()` lists the versions
   with their names and times, and `go_to(n)` jumps to any of them, rebuilding
   the file once.
+* **Comparing.** `compare_pdfs()` pairs the pages of two PDFs (aligned by
+  their words, so added and removed pages are found), diffs each pair's
+  lines and then the words of the lines that differ, in reading order, with
+  words hyphenated at a line end joined and changes of spacing alone
+  ignored, reports lines that read the same but moved, and renders both
+  pages to find pictures and drawings that changed away from the text.
+  `Comparison::report()` writes it out; `mark_changes()` writes a copy of
+  the newer PDF with each change as a comment (underlines on PDF/A-1).
 * **Headers, footers and watermarks.** `page_mark_edits()` turns a
   `PageMarks` (three header and three footer texts with `{page}`, `{pages}`,
   `{bates}`, `{date}` and `{file}`, the pages, the first number, `Bates`
@@ -482,6 +498,8 @@ pdf2word in.pdf --regex --replace '(\d{4})-(\d\d)-(\d\d)=$3/$2/$1'
 pdf2word form.pdf --fill name=Ada --fill agree=on   # fill in form fields
 pdf2word in.pdf --replace "Acme=Acme Ltd" --check   # …and verify nothing else changed
 pdf2word in.pdf --spell-check               # list unknown words with suggestions
+pdf2word --compare old.pdf new.pdf          # what changed, page by page
+pdf2word --compare old.pdf new.pdf -o marked.pdf   # …and a copy with the changes as comments
 ```
 
 Run `pdf2word --help` for all options. Content: `--no-images`, `--no-figures`,
