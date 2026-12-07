@@ -188,10 +188,12 @@ Choose the layout mode and the content, structure and OCR options; they are
 remembered for the next start. Conversions run in the background and can be
 cancelled.
 
-**Edit text** outlines the page's text. In **Lines** mode click a line: an
-editor opens next to it where the text, bold, italic, underline,
+**Edit text** outlines the page's text. In **Lines** mode click a line and
+type on the page itself: the caret and selection are on the line, the new
+text shows at once and the real rendering replaces it as soon as it is
+ready. A toolbar next to it changes bold, italic, underline,
 strike-through, superscript/subscript, size, font family, letter spacing,
-letter width and colour can be changed, with a live preview of the page; Enter applies, Tab applies and
+letter width and colour, with a live preview of the page; Enter applies, Tab applies and
 moves to the next line, Esc cancels. Drag a line to move it (it snaps to the
 left edges and tops of the other lines, shown by guides); Ctrl-click
 several lines (or Ctrl+A for all) and press Delete to remove them, the arrow

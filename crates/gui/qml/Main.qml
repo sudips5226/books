@@ -1001,6 +1001,60 @@ ApplicationWindow {
                         z: 16
                     }
 
+                    // A line is edited in place: caret and selection on the page, the
+                    // new text drawn at once, and the real rendering shown through
+                    // as soon as it matches what is typed.
+                    Rectangle {
+                        id: inPlace
+                        readonly property var t: window.editTarget || ({ x: 0, y: 0, w: 0, h: 0 })
+                        readonly property real k: editOverlay.height / (window.pageText.h || 792)
+                        readonly property bool rendered: conv.previewing && editor.renderedKey === editor.key()
+                        visible: editor.visible && !editor.para && !!window.editTarget && !editor.item.outlined && !editor.item.rtl
+                        x: editOverlay.x + t.x * editOverlay.width - 2
+                        y: editOverlay.y + t.y * editOverlay.height - 2
+                        width: Math.max(t.w * editOverlay.width, inPlaceInput.contentWidth) + 6
+                        height: Math.max(t.h * editOverlay.height, inPlaceInput.contentHeight) + 4
+                        z: 19
+                        color: rendered || editor.text() === editor.item.text && editor.styleJson() === "{}" ? "transparent" : "white"
+                        border.color: window.accent
+                        border.width: 1
+                        TextInput {
+                            id: inPlaceInput
+                            anchors.fill: parent
+                            anchors.leftMargin: 2
+                            verticalAlignment: TextInput.AlignVCenter
+                            selectByMouse: true
+                            font.family: window.familyOf(editor.item.font) || (editor.item.serif ? "serif" : "sans-serif")
+                            font.pixelSize: Math.max(4, sizeBox.value * inPlace.k)
+                            font.bold: boldBtn.checked
+                            font.italic: italicBtn.checked
+                            font.underline: underlineBtn.checked
+                            font.strikeout: strikeBtn.checked
+                            font.letterSpacing: runSpacing.value / 100 * Math.max(4, sizeBox.value * inPlace.k)
+                            // Until the text changes the page shows it; then this draws it.
+                            color: !inPlace.rendered && (editor.text() !== editor.item.text || editor.styleJson() !== "{}")
+                                   ? (editor.pickedColor || editor.item.color || "#000000") : "transparent"
+                            selectionColor: Qt.rgba(window.accent.r, window.accent.g, window.accent.b, 0.35)
+                            selectedTextColor: color
+                            onTextEdited: { lineField.text = text; editor.schedulePreview() }
+                            onAccepted: editor.apply(-1)
+                            Keys.onEscapePressed: window.closeEditor(true)
+                            Keys.onTabPressed: editor.apply(window.editIndex + 1 < window.textItems.length ? window.editIndex + 1 : -1)
+                            Keys.onBacktabPressed: editor.apply(window.editIndex > 0 ? window.editIndex - 1 : -1)
+                            Keys.onPressed: (event) => {
+                                if (!(event.modifiers & Qt.ControlModifier)) return
+                                var b = event.key === Qt.Key_B ? boldBtn : event.key === Qt.Key_I ? italicBtn : event.key === Qt.Key_U ? underlineBtn : null
+                                if (b) { b.checked = !b.checked; editor.schedulePreview(); event.accepted = true }
+                            }
+                        }
+                    }
+                    Connections {
+                        target: conv
+                        // The page shown is the preview of what was asked last.
+                        function onPreviewSourceChanged() { if (conv.previewing) editor.renderedKey = editor.pendingKey }
+                        function onPreviewingChanged() { if (!conv.previewing) editor.renderedKey = "" }
+                    }
+
                     // The box of the paragraph being edited: drag its sides to
                     // change the width it wraps in, its top bar to move it.
                     Item {
@@ -1198,6 +1252,10 @@ ApplicationWindow {
                         // spacing in em, scale), shown as rich text.
                         property string plain: ""
                         property var charStyles: []
+                        // The edit (text and look) asked for as a preview, and the one shown.
+                        property string pendingKey: ""
+                        property string renderedKey: ""
+                        function key() { return text() + "\u0001" + (para ? paraExtra() : styleJson()) }
                         property bool rendering: false
                         property bool baseBold: false
                         property bool baseItalic: false
@@ -1239,8 +1297,16 @@ ApplicationWindow {
                                 paraField.forceActiveFocus()
                                 paraField.cursorPosition = paraField.length
                             } else {
-                                lineField.forceActiveFocus()
-                                lineField.selectAll()
+                                inPlaceInput.text = t.text
+                                pendingKey = ""
+                                renderedKey = ""
+                                if (inPlace.visible) {
+                                    inPlaceInput.forceActiveFocus()
+                                    inPlaceInput.selectAll()
+                                } else {
+                                    lineField.forceActiveFocus()
+                                    lineField.selectAll()
+                                }
                             }
                         }
                         function text() { return para ? plain : lineField.text }
@@ -1411,6 +1477,7 @@ ApplicationWindow {
                             interval: 700
                             onTriggered: {
                                 if (!editor.visible) return
+                                editor.pendingKey = editor.key()
                                 if (editor.para)
                                     conv.previewParagraph(window.editIndex, editor.plain, fitBox.checked, pushBox.checked, flowBox.checked, editor.paraExtra())
                                 else
@@ -1445,7 +1512,8 @@ ApplicationWindow {
                             }
                             TextField {
                                 id: lineField
-                                visible: !editor.para
+                                // Typed on the page when it can be, else here.
+                                visible: !editor.para && !inPlace.visible
                                 Layout.fillWidth: true
                                 Layout.preferredWidth: 380
                                 font.bold: boldBtn.checked
@@ -1453,7 +1521,7 @@ ApplicationWindow {
                                 font.underline: underlineBtn.checked
                                 font.strikeout: strikeBtn.checked
                                 horizontalAlignment: editor.item.rtl ? Text.AlignRight : Text.AlignLeft
-                                onTextEdited: editor.schedulePreview()
+                                onTextEdited: { inPlaceInput.text = text; editor.schedulePreview() }
                                 onAccepted: editor.apply(-1)
                                 Keys.onEscapePressed: window.closeEditor(true)
                                 Keys.onTabPressed: editor.apply(window.editIndex + 1 < window.textItems.length ? window.editIndex + 1 : -1)
@@ -1534,7 +1602,9 @@ ApplicationWindow {
                                     from: -20
                                     to: 100
                                     editable: true
-                                    implicitWidth: 90
+                                    implicitWidth: 120
+                                    textFromValue: (v) => "Spacing " + v
+                                    valueFromText: (t) => { var m = String(t).match(/-?\d+/); return m ? Number(m[0]) : 0 }
                                     onValueModified: editor.schedulePreview()
                                     ToolTip.text: "Letter spacing, hundredths of an em"; ToolTip.visible: hovered
                                 }
@@ -1545,7 +1615,9 @@ ApplicationWindow {
                                     value: 100
                                     stepSize: 5
                                     editable: true
-                                    implicitWidth: 90
+                                    implicitWidth: 120
+                                    textFromValue: (v) => "Width " + v + "%"
+                                    valueFromText: (t) => { var m = String(t).match(/\d+/); return m ? Number(m[0]) : 100 }
                                     onValueModified: editor.schedulePreview()
                                     ToolTip.text: "Width of the letters, %"; ToolTip.visible: hovered
                                 }
@@ -1701,6 +1773,7 @@ ApplicationWindow {
                                 font.pointSize: 8
                                 color: window.subtle
                                 text: editor.para ? "Ctrl+Enter applies · Esc cancels · Ctrl+B/I/U format the selection · the paragraph wraps over as many lines as it needs"
+                                    : inPlace.visible ? "Type on the page · Enter applies · Tab applies and edits the next line · Esc cancels"
                                                   : "Enter applies · Tab applies and edits the next line · Esc cancels"
                             }
                         }
@@ -2568,6 +2641,26 @@ ApplicationWindow {
             }
         }
     }
+    // "inplace:text" types over a line on the page; "inplace0:text" does it
+    // just before the screenshot, to show the text before it is rendered.
+    readonly property bool inplaceDemo: conv.editDemo.startsWith("inplace")
+    Timer {
+        running: window.inplaceDemo
+        interval: 3500
+        onTriggered: { for (var i = 0; i < window.textItems.length; i++) if (window.textItems[i].text.indexOf("Revenue grew") === 0) { window.openEditor(i); break } }
+    }
+    Timer {
+        running: window.inplaceDemo
+        interval: conv.editDemo.startsWith("inplace0:") ? 9800 : 4500
+        onTriggered: {
+            var t = conv.editDemo.substring(conv.editDemo.indexOf(":") + 1)
+            inPlaceInput.text = t
+            lineField.text = t
+            inPlaceInput.cursorPosition = 12
+            inPlaceInput.select(8, 14)
+            editor.schedulePreview()
+        }
+    }
     // "clip:" copies two lines, pastes them lower down and nudges them right.
     readonly property bool clipDemo: conv.editDemo.startsWith("clip:")
     Timer {
@@ -2664,7 +2757,7 @@ ApplicationWindow {
         onTriggered: window.openEditor(window.textItems.length - 1)
     }
     Timer {
-        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo && !window.boxDemo && !window.narrowDemo && !window.richDemo && !window.clipDemo && !window.formDemo && !window.joinDemo && !window.spellDemo && !window.regexDemo
+        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo && !window.boxDemo && !window.narrowDemo && !window.richDemo && !window.clipDemo && !window.formDemo && !window.joinDemo && !window.spellDemo && !window.regexDemo && !window.inplaceDemo
         interval: 4000
         onTriggered: conv.editRun(0, conv.editDemo, true, "{}")
     }
@@ -2682,7 +2775,7 @@ ApplicationWindow {
         }
     }
     Timer {
-        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo && !window.boxDemo && !window.narrowDemo && !window.richDemo && !window.clipDemo && !window.formDemo && !window.joinDemo && !window.spellDemo && !window.regexDemo
+        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo && !window.boxDemo && !window.narrowDemo && !window.richDemo && !window.clipDemo && !window.formDemo && !window.joinDemo && !window.spellDemo && !window.regexDemo && !window.inplaceDemo
         interval: 7500
         onTriggered: {
             if (window.textItems.length > 1) {
