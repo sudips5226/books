@@ -201,8 +201,14 @@ pub(crate) fn spread(free: f64, gaps: usize, spaces: f64, glyph_units: f64, natu
 
 /// Hyphenation language for a text (ISO 639-1 code from the detected language).
 pub(crate) fn language_of(text: &str) -> Option<hypher::Lang> {
+    let code = iso_language_of(text)?;
+    hypher::Lang::from_iso(*code)
+}
+
+/// The language of a text as an ISO 639-1 code (b"en").
+pub(crate) fn iso_language_of(text: &str) -> Option<&'static [u8; 2]> {
     let info = whatlang::detect(text)?;
-    let code: &[u8; 2] = match info.lang().code() {
+    Some(match info.lang().code() {
         "eng" => b"en",
         "deu" => b"de",
         "fra" => b"fr",
@@ -233,8 +239,7 @@ pub(crate) fn language_of(text: &str) -> Option<hypher::Lang> {
         "afr" => b"af",
         "hin" => b"hi",
         _ => return None,
-    };
-    hypher::Lang::from_iso(*code)
+    })
 }
 
 /// Places (char offsets inside `word`) where `word` may be hyphenated:

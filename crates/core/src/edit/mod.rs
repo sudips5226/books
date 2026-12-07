@@ -25,6 +25,7 @@ mod fontmatch;
 mod fonts;
 mod objects;
 mod tables;
+mod search;
 mod tags;
 mod typeset;
 
@@ -42,6 +43,7 @@ use objects::{group_lines, group_lines_of, group_paragraphs, group_runs, page_ob
 pub use objects::{Align, ObjPath};
 pub use annots::{annotation_texts, AnnotItem, AnnotKind};
 pub use conform::{document_status, DocumentStatus};
+pub use search::{dictionaries, spell_check, Misspelling, SpellCheck, StyleFilter};
 pub use tables::{TableCell, TableInfo};
 
 use crate::extract::PageTransform;
@@ -261,6 +263,10 @@ pub enum TextEdit {
     /// "on"/"off"; for choices the shown text or export value). A new
     /// appearance is drawn.
     AnnotationText { page: usize, annot: usize, text: String },
+    /// Rewrites a run with text whose parts have a look of their own
+    /// (`spans`: char offsets in `text`, changes to the run's look), on the
+    /// run's line (unlike [`TextEdit::Paragraph`], nothing is rewrapped).
+    StyledRun { page: usize, objects: Vec<ObjPath>, text: String, spans: Vec<StyledSpan>, fit: bool },
     /// Rewrites a paragraph (all its runs) with new text, wrapping it over as
     /// many lines as it needs. With `fit` the text is made smaller instead of
     /// taking more lines; with `push_down` the text below moves down when the
@@ -288,6 +294,7 @@ impl TextEdit {
             | TextEdit::Image { page, .. }
             | TextEdit::InsertImage { page, .. }
             | TextEdit::AnnotationText { page, .. }
+            | TextEdit::StyledRun { page, .. }
             | TextEdit::Paragraph { page, .. }
             | TextEdit::Cell { page, .. } => *page,
         }
@@ -306,6 +313,9 @@ pub struct EditReport {
 pub struct FindOptions {
     pub match_case: bool,
     pub whole_word: bool,
+    /// The query is a regular expression (Rust `regex` syntax); a
+    /// replacement can use its groups as `$1` or `${1}`.
+    pub regex: bool,
 }
 
 /// An occurrence of searched text (character offsets in the paragraph's text).
@@ -319,6 +329,8 @@ pub struct Match {
     pub before: String,
     pub found: String,
     pub after: String,
+    /// Groups of a regular-expression match (0 = the whole match).
+    pub captures: Vec<String>,
 }
 
 /// The editable text of a page (0-based).
@@ -556,14 +568,34 @@ pub fn find_text(input: &Path, password: Option<&str>, query: &str, opts: FindOp
     if query.is_empty() {
         return Ok(Vec::new());
     }
+    find_text_with(input, password, query, opts, &StyleFilter::default(), pdfium_path)
+}
+
+/// Finds `query` in text that looks like `style` (font, bold, italic, size,
+/// colour). With an empty query, finds all text of that look.
+pub fn find_text_with(input: &Path, password: Option<&str>, query: &str, opts: FindOptions, style: &StyleFilter, pdfium_path: Option<&Path>) -> anyhow::Result<Vec<Match>> {
+    if query.is_empty() && style.is_empty() {
+        return Ok(Vec::new());
+    }
+    let finder = search::Finder::new(query, opts)?;
     let pdfium = crate::load_pdfium(pdfium_path)?;
     let document = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
     let mut out = Vec::new();
     for (page, p) in document.pages().iter().enumerate() {
         let a = analyse(&p)?;
         for (pi, para) in a.paras.iter().enumerate() {
-            for (start, end) in find_in(&para.text, query, opts) {
-                let chars: Vec<char> = para.text.chars().collect();
+            let styles = (!style.is_empty()).then(|| search::char_styles(&a, &para.src, style));
+            let found: Vec<(usize, usize, Vec<String>)> = match (&finder, &styles) {
+                (search::Finder::Style, Some(st)) => search::style_spans(&para.text, st).into_iter().map(|(s, e)| (s, e, Vec::new())).collect(),
+                (_, Some(st)) => finder
+                    .find(&para.text)
+                    .into_iter()
+                    .filter(|(s, e, _)| st[*s..(*e).min(st.len())].iter().all(|x| *x != Some(false)) && st[*s..(*e).min(st.len())].contains(&Some(true)))
+                    .collect(),
+                (_, None) => finder.find(&para.text),
+            };
+            let chars: Vec<char> = para.text.chars().collect();
+            for (start, end, captures) in found {
                 let b = start.saturating_sub(30);
                 let e = (end + 30).min(chars.len());
                 out.push(Match {
@@ -574,6 +606,7 @@ pub fn find_text(input: &Path, password: Option<&str>, query: &str, opts: FindOp
                     before: chars[b..start].iter().collect(),
                     found: chars[start..end].iter().collect(),
                     after: chars[end..e].iter().collect(),
+                    captures,
                 });
             }
         }
@@ -581,12 +614,27 @@ pub fn find_text(input: &Path, password: Option<&str>, query: &str, opts: FindOp
     Ok(out)
 }
 
-/// Replaces the given matches (from [`find_text`] on the same file) with `replacement`.
+/// Replaces the given matches (from [`find_text`] on the same file) with
+/// `replacement` (with `$1` for groups of a regular-expression match).
 pub fn replace_matches(
     input: &Path,
     password: Option<&str>,
     matches: &[Match],
     replacement: &str,
+    output: &Path,
+    pdfium_path: Option<&Path>,
+) -> anyhow::Result<EditReport> {
+    replace_matches_styled(input, password, matches, replacement, &StyleChange::default(), output, pdfium_path)
+}
+
+/// Like [`replace_matches`], giving the replacement text a look of its own
+/// (`change`: bold, colour, size … relative to the text it replaces).
+pub fn replace_matches_styled(
+    input: &Path,
+    password: Option<&str>,
+    matches: &[Match],
+    replacement: &str,
+    change: &StyleChange,
     output: &Path,
     pdfium_path: Option<&Path>,
 ) -> anyhow::Result<EditReport> {
@@ -610,7 +658,7 @@ pub fn replace_matches(
                 if let Src::Run(r, i) = para.src[pos] {
                     removed.entry(r).or_default().insert(i);
                     if first {
-                        inserted.entry(r).or_default().insert(i, replacement.to_string());
+                        inserted.entry(r).or_default().insert(i, search::expand(replacement, &m.captures));
                         first = false;
                     }
                 }
@@ -625,17 +673,31 @@ pub fn replace_matches(
         runs.sort_unstable();
         for r in runs {
             let mut text = String::new();
+            let mut spans = Vec::new();
+            let mut len = 0;
             for (i, c) in a.texts[r].chars().enumerate() {
                 if let Some(s) = inserted.get(&r).and_then(|m| m.get(&i)) {
                     text.push_str(s);
+                    let n = s.chars().count();
+                    if n > 0 && !change.is_empty() {
+                        spans.push(StyledSpan { start: len, end: len + n, change: change.clone() });
+                    }
+                    len += n;
                 }
                 if !removed[&r].contains(&i) {
                     text.push(c);
+                    len += 1;
                 }
             }
             let objects = a.run_paths(r);
             let fit = inserted.contains_key(&r);
-            edits.push(if text.trim().is_empty() { TextEdit::Delete { page, objects } } else { TextEdit::Replace { page, objects, text, fit } });
+            edits.push(if text.trim().is_empty() {
+                TextEdit::Delete { page, objects }
+            } else if spans.is_empty() {
+                TextEdit::Replace { page, objects, text, fit }
+            } else {
+                TextEdit::StyledRun { page, objects, text, spans, fit }
+            });
         }
     }
     drop(document);
@@ -1332,6 +1394,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 | TextEdit::Restyle { objects, .. }
                 | TextEdit::Move { objects, .. }
                 | TextEdit::Paragraph { objects, .. }
+                | TextEdit::StyledRun { objects, .. }
                 | TextEdit::Cell { objects, .. } => objects,
                 TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } => &[],
             };
@@ -1350,7 +1413,8 @@ impl<'a, 'b> Session<'a, 'b> {
                 }
                 TextEdit::Delete { objects, .. } => self.delete(&mut plan, &a, objects)?,
                 TextEdit::Insert { x, y, text, size, color, style, .. } => self.insert(&mut plan, &a, *x, *y, text, *size, *color, style)?,
-                TextEdit::Restyle { objects, text, change, fit, .. } => self.restyle(&mut plan, &a, objects, text.as_deref(), change, *fit)?,
+                TextEdit::Restyle { objects, text, change, fit, .. } => self.restyle(&mut plan, &a, objects, text.as_deref(), change, &[], *fit)?,
+                TextEdit::StyledRun { objects, text, spans, fit, .. } => self.restyle(&mut plan, &a, objects, Some(text), &StyleChange::default(), spans, *fit)?,
                 TextEdit::Move { objects, dx, dy, .. } => {
                     let v = display_to_page_vec(&a.tf, *dx as f64 * a.tf.width() as f64, *dy as f64 * a.tf.height() as f64);
                     self.move_objects(&mut plan, &a, objects, v)?
@@ -1993,7 +2057,10 @@ impl<'a, 'b> Session<'a, 'b> {
         self.draw_text(plan, a, bx[0] as f64 * dw, baseline as f64 * dh, text, size, color, style, max_width)
     }
 
-    fn restyle(&mut self, plan: &mut PagePlan, a: &Analysis, objects: &[ObjPath], text: Option<&str>, change: &StyleChange, fit: bool) -> anyhow::Result<()> {
+    /// Redraws a run with new text and look; `spans` give parts of the text
+    /// (char offsets) a look of their own on top of `change`.
+    #[allow(clippy::too_many_arguments)]
+    fn restyle(&mut self, plan: &mut PagePlan, a: &Analysis, objects: &[ObjPath], text: Option<&str>, change: &StyleChange, spans: &[StyledSpan], fit: bool) -> anyhow::Result<()> {
         let (c, shows) = self.shows_of(plan, a, objects)?;
         let page = plan.page;
         let first = plan.containers[c].scan.shows[shows[0]].clone();
@@ -2005,7 +2072,7 @@ impl<'a, 'b> Session<'a, 'b> {
         }
         if first.vertical {
             let font_change = change.family.is_some() || change.bold.is_some() || change.italic.is_some() || change.underline.is_some() || change.strike.is_some() || change.script.is_some() || change.letter_spacing.is_some() || change.scale.is_some();
-            if font_change {
+            if font_change || !spans.is_empty() {
                 bail!("vertical text can change its size and colour, not its font or decoration");
             }
             return self.replace_vertical(plan, a, objects, &text, fit, change.size.map(|s| s as f64), change.color);
@@ -2034,57 +2101,98 @@ impl<'a, 'b> Session<'a, 'b> {
             font_bold,
             font_italic,
         };
-        let st = self.derive_style(plan, &base, change, &text);
-        let (fb, pieces) = match st.forced {
-            Some(fb) => (Some(fb), fallback_pieces(&mut self.ctx, fb, &text)),
-            None => self.pieces_for(page, plan, c, &first, o, &text)?,
-        };
-        let size = st.size;
-        let mut tm = first.tm();
-        if o.skewed() && !st.skew {
-            // Undo a synthetic slant: make the vertical axis perpendicular again.
-            let len_ab = (tm[0] * tm[0] + tm[1] * tm[1]).sqrt().max(1e-9);
-            let len_cd = (tm[2] * tm[2] + tm[3] * tm[3]).sqrt();
-            tm[2] = -tm[1] / len_ab * len_cd;
-            tm[3] = tm[0] / len_ab * len_cd;
+        // Parts of the text with one look each.
+        let n = text.chars().count();
+        let mut per_char: Vec<StyleChange> = vec![change.clone(); n];
+        for sp in spans {
+            for c in per_char.iter_mut().take(sp.end.min(n)).skip(sp.start) {
+                *c = c.merged(&sp.change);
+            }
         }
-        if st.skew && !o.skewed() {
-            tm = mul(&[1.0, 0.0, 0.2126, 1.0, 0.0, 0.0], &tm);
+        let chars: Vec<char> = text.chars().collect();
+        let mut parts: Vec<(String, StyleChange)> = Vec::new();
+        for (ch, c) in chars.iter().zip(per_char) {
+            match parts.last_mut() {
+                Some((t, last)) if *last == c => t.push(*ch),
+                _ => parts.push((ch.to_string(), c)),
+            }
         }
-        let tc = change.letter_spacing.map(|l| l as f64 * size);
-        let tw = if fb.is_some() { 0.0 } else { first.tw };
-        let th = first.th * st.scale;
-        let new_adv = pieces_advance(&pieces, size, tc.unwrap_or(first.tc), tw, th);
+        let multi = parts.len() > 1;
+        struct Part {
+            st: compose::PStyle,
+            fb: Option<usize>,
+            pieces: Vec<Piece>,
+            tc: Option<f64>,
+            th: f64,
+            adv: f64,
+            change: StyleChange,
+        }
+        let mut drawn: Vec<Part> = Vec::new();
+        for (t, ch) in parts {
+            let st = self.derive_style(plan, &base, &ch, &t);
+            let (fb, pieces) = match st.forced {
+                Some(fb) => (Some(fb), fallback_pieces(&mut self.ctx, fb, &t)),
+                None => self.pieces_for(page, plan, c, &first, o, &t)?,
+            };
+            let tc = ch.letter_spacing.map(|l| l as f64 * st.size).or(multi.then_some(first.tc));
+            let tw = if fb.is_some() { 0.0 } else { first.tw };
+            let th = first.th * st.scale;
+            let adv = pieces_advance(&pieces, st.size, tc.unwrap_or(first.tc), tw, th);
+            drawn.push(Part { st, fb, pieces, tc, th, adv, change: ch });
+        }
+        let new_adv: f64 = drawn.iter().map(|p| p.adv).sum();
         let m = mul(&first.tm(), &first.ctm);
         let pobjs: Vec<&PObj> = shows.iter().filter_map(|k| a.po.find(&objects_path(&plan.containers[c], *k))).collect();
         let ext = pobjs.iter().map(|oo| objects::extent(o, oo)).fold(0.0f64, f64::max);
         let old_adv = ext / x_scale(&m).max(1e-9);
-        let fitted = fit_scale(fit, th, old_adv, new_adv);
-        let tz = fitted.or(((st.scale - 1.0).abs() > 1e-9).then_some(th));
-        let shown = new_adv * fitted.map(|t| t / th).unwrap_or(1.0);
-        let tm = mul(&translate(anchor_shift(a, Some(r), &text, old_adv, shown), st.rise), &tm);
-        let mut deco = Vec::new();
-        if st.underline {
-            deco.push(Deco { x0: 0.0, x1: shown, y: -0.12 * size - st.rise, thick: 0.055 * size, color: st.color });
+        // With fit, all parts are condensed alike.
+        let f = fit_scale(fit, 1.0, old_adv, new_adv).unwrap_or(1.0);
+        let shown_total = new_adv * f;
+        let shift = anchor_shift(a, Some(r), &text, old_adv, shown_total);
+        let stroked_before = o.fill_stroke || drawn.iter().any(|p| p.st.stroke);
+        let mut runs = Vec::new();
+        let mut x = 0.0;
+        for p in drawn {
+            let st = &p.st;
+            let size = st.size;
+            let mut tm = first.tm();
+            if o.skewed() && !st.skew {
+                // Undo a synthetic slant: make the vertical axis perpendicular again.
+                let len_ab = (tm[0] * tm[0] + tm[1] * tm[1]).sqrt().max(1e-9);
+                let len_cd = (tm[2] * tm[2] + tm[3] * tm[3]).sqrt();
+                tm[2] = -tm[1] / len_ab * len_cd;
+                tm[3] = tm[0] / len_ab * len_cd;
+            }
+            if st.skew && !o.skewed() {
+                tm = mul(&[1.0, 0.0, 0.2126, 1.0, 0.0, 0.0], &tm);
+            }
+            let tz = if (f - 1.0).abs() > 1e-9 || multi { Some(p.th * f) } else { ((st.scale - 1.0).abs() > 1e-9).then_some(p.th) };
+            let shown = p.adv * f;
+            let tm = mul(&translate(shift + x, st.rise), &tm);
+            let mut deco = Vec::new();
+            if st.underline {
+                deco.push(Deco { x0: 0.0, x1: shown, y: -0.12 * size - st.rise, thick: 0.055 * size, color: st.color });
+            }
+            if st.strike {
+                deco.push(Deco { x0: 0.0, x1: shown, y: 0.28 * size, thick: 0.05 * size, color: st.color });
+            }
+            runs.push(SegRun {
+                font: Some(p.fb.map(RunFont::Fallback).unwrap_or(RunFont::Res(first.font.clone()))),
+                size,
+                color: (multi || p.change.color.is_some() || st.stroke).then_some(st.color),
+                stroke: st.stroke.then(|| 0.03 * size * x_scale(&tm)),
+                render: ((o.fill_stroke || (multi && stroked_before)) && !st.stroke).then_some(0),
+                tz,
+                tc: p.tc,
+                tm: Some(tm),
+                items: p.pieces.into_iter().map(Item::Piece).collect(),
+                base_rise: first.rise,
+                deco,
+                ..Default::default()
+            });
+            x += shown;
         }
-        if st.strike {
-            deco.push(Deco { x0: 0.0, x1: shown, y: 0.28 * size, thick: 0.05 * size, color: st.color });
-        }
-        let run = SegRun {
-            font: Some(fb.map(RunFont::Fallback).unwrap_or(RunFont::Res(first.font.clone()))),
-            size,
-            color: (change.color.is_some() || st.stroke).then_some(st.color),
-            stroke: st.stroke.then(|| 0.03 * size * x_scale(&tm)),
-            render: (o.fill_stroke && !st.stroke).then_some(0),
-            tz,
-            tc,
-            tm: Some(tm),
-            items: pieces.into_iter().map(Item::Piece).collect(),
-            base_rise: first.rise,
-            deco,
-            ..Default::default()
-        };
-        self.place_segment(plan, c, &shows, Segment { prefix: quote_prefix(&first, false), reset: false, runs: vec![run], resume: resume(&first), moved: false })
+        self.place_segment(plan, c, &shows, Segment { prefix: quote_prefix(&first, false), reset: false, runs, resume: resume(&first), moved: false })
     }
 
     /// Moves objects by `v` (page space), keeping their glyphs and spacing exactly.

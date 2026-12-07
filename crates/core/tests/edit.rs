@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use lopdf::{dictionary, Document, Object, Stream};
 use pdf2word_core::edit::{
-    annotation_texts, apply_edits, compact, find_replace, find_text, outlined_text, page_text, replace_matches, text_items, Align, FindOptions, ImageChange, NewTextStyle, ParagraphFormat,
+    annotation_texts, apply_edits, compact, find_replace, find_text, find_text_with, replace_matches_styled, spell_check, StyleFilter, outlined_text, page_text, replace_matches, text_items, Align, FindOptions, ImageChange, NewTextStyle, ParagraphFormat,
     AnnotKind, Script, StyleChange, StyledSpan, TextEdit, TextItem,
 };
 
@@ -1394,4 +1394,81 @@ fn vertical_text_is_edited_down_its_column() {
     // A font change is refused.
     let edit = TextEdit::Restyle { page: 0, objects: v.objects.clone(), text: None, change: StyleChange { bold: Some(true), ..Default::default() }, fit: false };
     assert!(apply_edits(&input, None, &[edit], &tmp("vertical-bad.pdf"), None).is_err());
+}
+
+/// A page using Helvetica (/F1) and Helvetica-Bold (/F2).
+fn two_font_pdf(name: &str, content: &str) -> PathBuf {
+    let path = make_pdf(name, content, 0);
+    let mut doc = Document::load(&path).unwrap();
+    let page = *doc.get_pages().values().next().unwrap();
+    let bold = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica-Bold", "Encoding" => "WinAnsiEncoding" });
+    let res = doc.get_dictionary_mut(page).unwrap().get_mut(b"Resources").unwrap().as_dict_mut().unwrap();
+    res.get_mut(b"Font").unwrap().as_dict_mut().unwrap().set("F2", bold);
+    doc.save(&path).unwrap();
+    path
+}
+
+#[test]
+fn regular_expressions_and_styles_are_found_and_replaced() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = two_font_pdf(
+        "find-styles.pdf",
+        "BT /F1 12 Tf 72 700 Td (Invoice dated 2024-05-17, due 2024-06-30.) Tj ET BT /F2 12 Tf 72 680 Td (Important:) Tj /F1 12 Tf ( read the terms, the whole terms.) Tj ET",
+    );
+    // Regular expression with groups in the replacement.
+    let opts = FindOptions { regex: true, ..Default::default() };
+    let found = find_text(&input, None, r"(\d{4})-(\d{2})-(\d{2})", opts, None).unwrap();
+    assert_eq!(found.iter().map(|m| m.found.as_str()).collect::<Vec<_>>(), vec!["2024-05-17", "2024-06-30"]);
+    let out = tmp("find-regex.pdf");
+    let (n, _) = find_replace(&input, None, r"(\d{4})-(\d{2})-(\d{2})", "$3/$2/$1", opts, &out, None).unwrap();
+    assert_eq!(n, 2);
+    let words = texts(&text_items(&out, None, 0, None).unwrap()).join(" ");
+    assert!(words.contains("Invoice dated 17/05/2024, due 30/06/2024."), "{words}");
+
+    // By look: all bold text, and a word only where it is not bold.
+    let bold = StyleFilter { bold: Some(true), ..Default::default() };
+    let found = find_text_with(&input, None, "", FindOptions::default(), &bold, None).unwrap();
+    assert_eq!(found.iter().map(|m| m.found.as_str()).collect::<Vec<_>>(), vec!["Important:"]);
+    let regular = StyleFilter { bold: Some(false), font: Some("Helvetica".into()), ..Default::default() };
+    assert_eq!(find_text_with(&input, None, "Important", FindOptions::default(), &regular, None).unwrap().len(), 0);
+    assert_eq!(find_text_with(&input, None, "terms", FindOptions::default(), &regular, None).unwrap().len(), 2);
+    let big = StyleFilter { min_size: Some(14.0), ..Default::default() };
+    assert!(find_text_with(&input, None, "terms", FindOptions::default(), &big, None).unwrap().is_empty());
+
+    // Replacing with a look of its own: only the new words are bold and red.
+    let matches = find_text(&input, None, "whole terms", FindOptions::default(), None).unwrap();
+    let out = tmp("find-styled.pdf");
+    let change = StyleChange { bold: Some(true), color: Some([200, 0, 0]), ..Default::default() };
+    replace_matches_styled(&input, None, &matches, "full conditions", &change, &out, None).unwrap();
+    let items = text_items(&out, None, 0, None).unwrap();
+    let all = texts(&items).join("|");
+    assert!(all.contains("full conditions"), "{all}");
+    let new = items.iter().find(|i| i.text.contains("full conditions")).unwrap();
+    assert!(new.bold && new.color == [200, 0, 0] && !new.text.contains("read"), "{new:?}");
+    let rest = items.iter().find(|i| i.text.contains("read the terms")).unwrap();
+    assert!(!rest.bold && rest.color == [0, 0, 0], "{rest:?}");
+    // On one line, in order, without overlapping.
+    assert!((new.baseline - rest.baseline).abs() < 0.002 && new.x >= rest.x + rest.w - 0.002, "{rest:?} {new:?}");
+}
+
+#[test]
+fn spelling_is_checked_with_dictionaries() {
+    if !pdfium_available() || !pdf2word_core::edit::dictionaries().iter().any(|(n, _)| n.starts_with("en")) {
+        return;
+    }
+    let input = make_pdf("spelling.pdf", "BT /F1 12 Tf 72 700 Td (This sentense has a mispelled word, but NASA and iPhone are fine.) Tj ET", 0);
+    let report = spell_check(&input, None, None, &[], None).unwrap();
+    let words: Vec<&str> = report.misspellings.iter().map(|m| m.found.found.as_str()).collect();
+    assert_eq!(words, vec!["sentense", "mispelled"]);
+    assert!(report.misspellings[0].suggestions.iter().any(|s| s == "sentence"), "{:?}", report.misspellings[0].suggestions);
+    assert!(report.misspellings[1].suggestions.iter().any(|s| s == "misspelled"));
+    // Ignored words, and a fix applied with the match.
+    let report = spell_check(&input, None, None, &["Sentense".into()], None).unwrap();
+    assert_eq!(report.misspellings.len(), 1);
+    let out = tmp("spelling-fixed.pdf");
+    let m = &report.misspellings[0];
+    pdf2word_core::edit::replace_matches(&input, None, std::slice::from_ref(&m.found), &m.suggestions[0], &out, None).unwrap();
+    assert!(texts(&text_items(&out, None, 0, None).unwrap()).join(" ").contains("a misspelled word"));
 }

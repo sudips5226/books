@@ -285,6 +285,19 @@ start and end of the line are kept as they were too.
   in the PDF's font when it has the characters, else in an installed font
   set vertically with its vertical forms; `fit` keeps the column's length,
   and its size and colour can be changed.
+* **Search.** `find_text_with()` searches literally or with regular
+  expressions (`FindOptions::regex`, groups usable as `$1` in the
+  replacement) and only in text of a given look (`StyleFilter`: font,
+  bold, italic, size range, colour; with an empty query, all text of that
+  look). `replace_matches_styled()` gives the replacement a look of its own
+  (bold, colour, size …) while the rest of the line keeps its own, using
+  `TextEdit::StyledRun` (a run with styled parts, not rewrapped).
+* **Spell check.** `spell_check()` checks each paragraph against the
+  installed Hunspell dictionary of its language (`/usr/share/hunspell`,
+  `~/Library/Spelling`, a `dictionaries` folder next to the program, or
+  `PDF2WORD_DICTIONARIES`), skipping abbreviations, names in mixed case,
+  numbers and addresses, and returns matches with suggestions that
+  `replace_matches()` applies.
 * **Joining and splitting paragraphs.** A paragraph edit rewraps exactly
   the lines whose objects it is given: the objects of two paragraphs join
   them into one, the objects of some lines of a paragraph split those lines
@@ -310,6 +323,9 @@ pdf2word a.pdf b.pdf c.pdf -o converted/    # batch
 pdf2word big.pdf -p 1-5,10-                 # page selection
 pdf2word in.pdf --replace "2023=2024" --replace "Acme=Acme Ltd" -o fixed.pdf
                                             # correct the PDF's text (no conversion)
+pdf2word in.pdf --regex --replace '(\d{4})-(\d\d)-(\d\d)=$3/$2/$1'
+pdf2word form.pdf --fill name=Ada --fill agree=on   # fill in form fields
+pdf2word in.pdf --spell-check               # list unknown words with suggestions
 ```
 
 Run `pdf2word --help` for all options. Content: `--no-images`, `--no-figures`,
@@ -321,7 +337,8 @@ document among the installed languages), `--ocr-dpi`, `--ocr-font`,
 `--tessdata`, `--no-straighten`, `--no-picture-text`, `--threads`. Also
 `--password` and `--pdfium`. With `--replace OLD=NEW` (repeatable) the PDF's
 text is corrected and a PDF is written instead (default `<input>-edited.pdf`);
-`--match-case` and `--whole-word` narrow the matches, and `--keep-history`
+`--match-case` and `--whole-word` narrow the matches, `--regex` makes OLD a
+regular expression (NEW can use its groups as `$1`), and `--keep-history`
 writes an incremental update instead of a compacted file.
 
 ### Library

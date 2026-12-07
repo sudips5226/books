@@ -138,6 +138,17 @@ struct Args {
     #[arg(long)]
     whole_word: bool,
 
+    /// With --replace: OLD is a regular expression; NEW can use its groups
+    /// as $1, ${2}.
+    #[arg(long)]
+    regex: bool,
+
+    /// Check the spelling of the PDF's text with the installed Hunspell
+    /// dictionaries and list the unknown words with suggestions (nothing is
+    /// converted or written).
+    #[arg(long)]
+    spell_check: bool,
+
     /// With --replace: keep the earlier revisions in the file (an incremental
     /// update, faster for big files) instead of rewriting it without them.
     #[arg(long)]
@@ -222,7 +233,7 @@ fn pdf_tools(args: &Args) -> anyhow::Result<()> {
     for (i, pair) in args.replace.iter().enumerate() {
         let Some((old, new)) = pair.split_once('=') else { bail!("--replace expects OLD=NEW, got '{pair}'") };
         let next = tmp.join(format!("step{i}.pdf"));
-        let opts = pdf2word_core::edit::FindOptions { match_case: args.match_case, whole_word: args.whole_word };
+        let opts = pdf2word_core::edit::FindOptions { match_case: args.match_case, whole_word: args.whole_word, regex: args.regex };
         let (n, report) = pdf2word_core::edit::find_replace(&current, pw, old, new, opts, &next, args.pdfium.as_deref())?;
         for note in report.notes {
             log::warn!("{note}");
@@ -290,6 +301,24 @@ fn pdf_tools(args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Lists the words of each input the dictionaries do not know.
+fn spell_check(args: &Args) -> anyhow::Result<()> {
+    for input in &args.inputs {
+        let report = pdf2word_core::edit::spell_check(input, args.password.as_deref(), None, &[], args.pdfium.as_deref())?;
+        for m in &report.misspellings {
+            let f = &m.found;
+            println!("{}:{}: {} — …{}[{}]{}… → {}", input.display(), f.page + 1, f.found, f.before, f.found, f.after, if m.suggestions.is_empty() { "(no suggestion)".to_string() } else { m.suggestions.join(", ") });
+        }
+        for lang in &report.missing_dictionaries {
+            log::warn!("{}: no dictionary for text in '{lang}' (install a Hunspell dictionary or set PDF2WORD_DICTIONARIES)", input.display());
+        }
+        if !args.quiet {
+            log::info!("{}: {} unknown word(s)", input.display(), report.misspellings.len());
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     pdf2word_core::ocr::limit_openmp_threads();
     let args = Args::parse();
@@ -305,6 +334,9 @@ fn main() {
 
 fn run(args: Args) -> anyhow::Result<()> {
     let page_tools = args.merge || args.split.is_some() || args.extract_pages.is_some() || args.delete_pages.is_some() || !args.rotate.is_empty() || args.page_order.is_some();
+    if args.spell_check {
+        return spell_check(&args);
+    }
     if !args.replace.is_empty() || !args.fill.is_empty() || page_tools {
         return pdf_tools(&args);
     }

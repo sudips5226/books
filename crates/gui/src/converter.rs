@@ -1669,7 +1669,7 @@ impl qobject::Converter {
         self.as_mut().set_find_busy(true);
         let qt_thread = self.qt_thread();
         std::thread::spawn(move || {
-            let opts = pdf2word_core::edit::FindOptions { match_case, whole_word };
+            let opts = pdf2word_core::edit::FindOptions { match_case, whole_word, ..Default::default() };
             let result = pdf2word_core::edit::find_text(&source, password.as_deref(), &query, opts, None);
             let _ = qt_thread.queue(move |mut obj| {
                 obj.as_mut().set_find_busy(false);
