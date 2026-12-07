@@ -783,7 +783,8 @@ fn parse_color(s: &str) -> Option<[u8; 3]> {
 
 /// A style change from the editor's JSON (`bold`, `italic`, `underline`,
 /// `strike`, `size`, `color` "#rrggbb", `family`, `script` "super"/"sub"/
-/// "normal", `spacing` em, `scale`).
+/// "normal", `spacing` em, `scale`, `features` OpenType features like
+/// "onum -liga", `smallCaps`).
 fn parse_change(st: &Value) -> pdf2word_core::edit::StyleChange {
     use pdf2word_core::edit::Script;
     let f = |k: &str| st.get(k).and_then(Value::as_f64).map(|v| v as f32);
@@ -802,6 +803,9 @@ fn parse_change(st: &Value) -> pdf2word_core::edit::StyleChange {
         }),
         letter_spacing: f("spacing"),
         scale: f("scale").filter(|v| *v > 0.0),
+        features: st.get("features").and_then(Value::as_str).map(str::to_string),
+        small_caps: st.get("smallCaps").and_then(Value::as_bool),
+        size_scale: None,
     }
 }
 
@@ -929,6 +933,8 @@ fn new_text_edit(page: usize, it: &Value) -> Option<pdf2word_core::edit::TextEdi
             width: st.get("width").and_then(Value::as_f64).filter(|w| *w > 0.0).map(|w| w as f32),
             align: st.get("align").and_then(Value::as_str).and_then(parse_align),
             tabs: st.get("tabs").and_then(Value::as_str).map(pdf2word_core::edit::TabStop::parse_list).unwrap_or_default(),
+            features: st.get("features").and_then(Value::as_str).unwrap_or("").to_string(),
+            small_caps: flag("smallCaps"),
         },
     })
 }

@@ -301,11 +301,30 @@ pub(crate) struct Ctx {
     pub fallbacks: Vec<Fallback>,
     pub additions: HashMap<ObjectId, Additions>,
     pub rankings: HashMap<String, std::rc::Rc<Vec<(String, f64)>>>,
+    /// OpenType features for the text being shaped now (see [`parse_features`]).
+    pub features: Vec<rustybuzz::Feature>,
+}
+
+/// OpenType features from a list like "onum tnum -liga ss01 salt=2": a tag
+/// turns a feature on, "-tag" off, "tag=n" picks alternate n.
+pub(crate) fn parse_features(s: &str) -> Vec<rustybuzz::Feature> {
+    s.split([' ', ',', ';'])
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| {
+            let (t, value) = match t.split_once('=') {
+                Some((t, v)) => (t, v.parse().ok()?),
+                None => t.strip_prefix('-').map(|t| (t, 0)).unwrap_or((t.strip_prefix('+').unwrap_or(t), 1)),
+            };
+            let b = t.as_bytes();
+            (b.len() == 4 && b.iter().all(|c| c.is_ascii_alphanumeric())).then(|| rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(&[b[0], b[1], b[2], b[3]]), value, ..))
+        })
+        .collect()
 }
 
 impl Ctx {
     pub fn new() -> Self {
         Ctx {
+            features: Vec::new(),
             learned: HashMap::new(),
             learned_pages: BTreeSet::new(),
             lib: FontLibrary::new(true),
@@ -684,7 +703,7 @@ pub(crate) struct Shaped {
 
 /// Shapes `text` with `font` (kerning, ligatures, contextual forms,
 /// right-to-left runs), glyphs in display order.
-pub(crate) fn shape(font: &FontData, text: &str) -> Vec<Shaped> {
+pub(crate) fn shape(font: &FontData, text: &str, features: &[rustybuzz::Feature]) -> Vec<Shaped> {
     let Some(face) = rustybuzz::Face::from_slice(font.bytes(), font.face_index()) else { return Vec::new() };
     let upem = face.units_per_em().max(1) as f64;
     let info = unicode_bidi::BidiInfo::new(text, None);
@@ -700,7 +719,7 @@ pub(crate) fn shape(font: &FontData, text: &str) -> Vec<Shaped> {
             let mut buf = rustybuzz::UnicodeBuffer::new();
             buf.push_str(sub);
             buf.set_direction(if rtl { rustybuzz::Direction::RightToLeft } else { rustybuzz::Direction::LeftToRight });
-            let glyphs = rustybuzz::shape(&face, &[], buf);
+            let glyphs = rustybuzz::shape(&face, features, buf);
             let mut starts: Vec<usize> = glyphs.glyph_infos().iter().map(|g| g.cluster as usize).collect();
             starts.sort_unstable();
             starts.dedup();
@@ -745,7 +764,7 @@ pub(crate) fn shape_vertical(font: &FontData, text: &str) -> Vec<Shaped> {
 /// Pieces of `text` in fallback font `fb` (registering the glyphs it uses).
 pub(crate) fn fallback_pieces(ctx: &mut Ctx, fb: usize, text: &str) -> Vec<Piece> {
     let font = ctx.fallbacks[fb].font.clone();
-    let shaped = if ctx.fallbacks[fb].vertical { shape_vertical(&font, text) } else { shape(&font, text) };
+    let shaped = if ctx.fallbacks[fb].vertical { shape_vertical(&font, text) } else { shape(&font, text, &ctx.features) };
     let mut out = Vec::with_capacity(shaped.len());
     for g in shaped {
         let entry = ctx.fallbacks[fb].glyphs.entry(g.gid).or_default();

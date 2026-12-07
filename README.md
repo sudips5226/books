@@ -224,7 +224,10 @@ for a **text box** whose text wraps inside it, left, centred or right.
 Tab types a tab: it goes to the next **tab stop** (left, right, centred or
 on the decimal point, with dot or other leaders: "300r." is a right tab at
 300 pt with dots), so contents pages and price lists line up; in a box,
-tabs without stops go to its right edge with dot leaders. **Recognise outlined text** appears on pages whose
+tabs without stops go to its right edge with dot leaders. The **ﬁ ▾** menu
+of the line, paragraph and new-text editors sets **small capitals** and
+OpenType features: old-style or tabular figures, fractions, ligatures off or
+rare ones, kerning off, or any other tags ("ss01 salt=2"). **Recognise outlined text** appears on pages whose
 letters are drawn as shapes, and makes them editable too. Ctrl-click
 paragraphs and **Join paragraphs** rewraps them as one; select lines and
 **Make a paragraph** splits them off the paragraph they are in (or joins
@@ -318,6 +321,13 @@ start and end of the line are kept as they were too.
 * **Tab stops.** New text can contain tabs: `NewTextStyle::tabs` holds
   `TabStop`s (left, right, centre, decimal, with an optional leader
   character; `TabStop::parse_list("300r.")`), every half inch without them.
+* **OpenType features.** `StyleChange::features` and `NewTextStyle::features`
+  take a list like "onum tnum -liga ss01 salt=2" (a tag turns a feature on,
+  "-tag" off, "tag=n" picks an alternate). The text is shaped with them in the
+  installed font of its family (a PDF's embedded subset rarely has the
+  alternate glyphs). `small_caps` draws lowercase letters as capitals at
+  78 % of the size, which works in any font; `size_scale` makes text a
+  share of its size. Variable fonts are used at their default instance.
 * Text inside **form XObjects** is edited in a copy of the form used only at
   that place, so other pages using the same form keep it.
 * **Outlined text** (letters converted to vector shapes, common in print and

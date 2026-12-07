@@ -402,6 +402,8 @@ ApplicationWindow {
             var st = { family: fam, bold: insertBold.checked, italic: insertItalic.checked,
                        underline: insertUnderline.checked, strike: insertStrike.checked, color: pickedColor }
             if (pw > 0) { st.width = pw; st.align = ["left", "center", "right"][insertAlign.currentIndex] }
+            if (insertFeatures.features) st.features = insertFeatures.features
+            if (insertFeatures.smallCaps) st.smallCaps = true
             if (insertTabs.text.trim()) st.tabs = insertTabs.text
             // Tabs and no stops in a box: a right tab with dot leaders at its
             // right edge, as in a list of contents or prices.
@@ -424,6 +426,7 @@ ApplicationWindow {
                     font.italic: insertItalic.checked
                     font.underline: insertUnderline.checked
                     font.strikeout: insertStrike.checked
+                    font.capitalization: insertFeatures.smallCaps ? Font.SmallCaps : Font.MixedCase
                     color: insertDialog.pickedColor
                     Keys.onReturnPressed: (event) => {
                         if (event.modifiers & Qt.ControlModifier) insertDialog.accept(); else event.accepted = false
@@ -457,6 +460,7 @@ ApplicationWindow {
                 ToolButton { id: insertItalic; text: "I"; font.italic: true; checkable: true; ToolTip.text: "Italic"; ToolTip.visible: hovered }
                 ToolButton { id: insertUnderline; text: "U"; font.underline: true; checkable: true; ToolTip.text: "Underline"; ToolTip.visible: hovered }
                 ToolButton { id: insertStrike; text: "S"; font.strikeout: true; checkable: true; ToolTip.text: "Strike through"; ToolTip.visible: hovered }
+                FeaturesButton { id: insertFeatures }
                 ComboBox {
                     id: insertAlign
                     visible: insertDialog.pw > 0
@@ -1114,6 +1118,49 @@ ApplicationWindow {
                         z: 16
                     }
 
+                    // Small capitals and OpenType features ("onum -liga ss01"), in a menu.
+                    component FeaturesButton: ToolButton {
+                        id: fbtn
+                        property string features: ""
+                        property bool smallCaps: false
+                        signal opening()
+                        signal edited()
+                        text: "ﬁ ▾"
+                        highlighted: smallCaps || features.length > 0
+                        ToolTip.text: "Small capitals and OpenType features: figures, ligatures, kerning, stylistic sets"
+                        ToolTip.visible: hovered && !fmenu.visible
+                        function has(t) { return (" " + features + " ").indexOf(" " + t + " ") >= 0 }
+                        // Turns tags on, or off when the first is on.
+                        function flip(tags) {
+                            var on = has(tags[0])
+                            var list = features.split(/\s+/).filter((s) => s.length > 0 && tags.indexOf(s) < 0)
+                            if (!on) list = list.concat(tags)
+                            features = list.join(" ")
+                            edited()
+                        }
+                        function mark(on) { return on ? "✓ " : "    " }
+                        onClicked: { opening(); fmenu.open() }
+                        Menu {
+                            id: fmenu
+                            y: fbtn.height
+                            MenuItem { text: fbtn.mark(fbtn.smallCaps) + "Small capitals"; onTriggered: { fbtn.smallCaps = !fbtn.smallCaps; fbtn.edited() } }
+                            MenuSeparator {}
+                            MenuItem { text: fbtn.mark(fbtn.has("onum")) + "Old-style figures"; onTriggered: fbtn.flip(["onum"]) }
+                            MenuItem { text: fbtn.mark(fbtn.has("tnum")) + "Tabular figures"; onTriggered: fbtn.flip(["tnum"]) }
+                            MenuItem { text: fbtn.mark(fbtn.has("frac")) + "Fractions"; onTriggered: fbtn.flip(["frac"]) }
+                            MenuItem { text: fbtn.mark(fbtn.has("-liga")) + "No ligatures"; onTriggered: fbtn.flip(["-liga", "-clig"]) }
+                            MenuItem { text: fbtn.mark(fbtn.has("dlig")) + "Rare ligatures"; onTriggered: fbtn.flip(["dlig"]) }
+                            MenuItem { text: fbtn.mark(fbtn.has("-kern")) + "No kerning"; onTriggered: fbtn.flip(["-kern"]) }
+                            MenuSeparator {}
+                            TextField {
+                                width: 220
+                                text: fbtn.features
+                                placeholderText: "Other features: ss01 salt=2 …"
+                                onEditingFinished: { if (text.trim() !== fbtn.features) { fbtn.features = text.trim(); fbtn.edited() } }
+                            }
+                        }
+                    }
+
                     // Wavy red lines under the words of an editor (`parent`, a TextInput
                     // or TextEdit) the dictionary does not know, checked a moment after
                     // typing stops; right-click one for suggestions.
@@ -1271,6 +1318,7 @@ ApplicationWindow {
                             font.underline: underlineBtn.checked
                             font.strikeout: strikeBtn.checked
                             font.letterSpacing: runSpacing.value / 100 * Math.max(4, sizeBox.value * inPlace.k)
+                            font.capitalization: runFeatures.smallCaps ? Font.SmallCaps : Font.MixedCase
                             // Until the text changes the page shows it; then this draws it.
                             color: !inPlace.rendered && (editor.text() !== editor.item.text || editor.styleJson() !== "{}")
                                    ? (editor.pickedColor || editor.item.color || "#000000") : "transparent"
@@ -1532,6 +1580,8 @@ ApplicationWindow {
                             runFamily.currentIndex = 0
                             runSpacing.value = 0
                             runScale.value = 100
+                            runFeatures.features = ""
+                            runFeatures.smallCaps = false
                             sizeBox.value = Math.round(t.size || 11)
                             if (para) {
                                 var first = t.items && t.items.length > 0 ? window.textItems[t.items[0]] : null
@@ -1575,6 +1625,8 @@ ApplicationWindow {
                             if (runFamily.currentIndex > 0) st.family = runFamily.currentText
                             if (runSpacing.value !== 0) st.spacing = runSpacing.value / 100
                             if (runScale.value !== 100) st.scale = runScale.value / 100
+                            if (runFeatures.features) st.features = runFeatures.features
+                            if (runFeatures.smallCaps) st.smallCaps = true
                             if (sizeTouched) st.size = sizeBox.value
                             if (pickedColor.length > 0) st.color = pickedColor
                             return JSON.stringify(st)
@@ -1598,6 +1650,7 @@ ApplicationWindow {
                                 if (st.family) css.push("font-family:'" + st.family.replace(/'/g, "") + "'")
                                 if (st.script) css.push("vertical-align:" + st.script)
                                 if (st.spacing) css.push("letter-spacing:" + Math.round(st.spacing * 100) + "%")
+                                if (st.smallCaps) css.push("font-variant:small-caps")
                                 var seg = window.esc(plain.substring(i, j)).replace(/\n/g, "<br>")
                                 h += css.length ? "<span style=\"" + css.join(";") + "\">" + seg + "</span>" : seg
                                 i = j
@@ -1633,8 +1686,8 @@ ApplicationWindow {
                             var a = paraField.selectionStart, b = paraField.selectionEnd
                             return a === b ? [0, plain.length] : [a, b]
                         }
-                        function setStyle(key, value) {
-                            var r = range(), cs = charStyles.slice()
+                        function setStyle(key, value, at) {
+                            var r = at || range(), cs = charStyles.slice()
                             for (var i = r[0]; i < r[1]; i++) {
                                 var o = Object.assign({}, cs[i] || {})
                                 if (value === undefined || value === null) delete o[key]; else o[key] = value
@@ -1864,6 +1917,7 @@ ApplicationWindow {
                                     }
                                 }
                                 ToolButton { text: "…"; onClicked: { colorDialog.target = "run"; colorDialog.open() } ToolTip.text: "Other colour"; ToolTip.visible: hovered }
+                                FeaturesButton { id: runFeatures; onEdited: editor.schedulePreview() }
                             }
                             // Character formatting of the selection (or the whole paragraph).
                             Flow {
@@ -1908,6 +1962,19 @@ ApplicationWindow {
                                     }
                                 }
                                 ToolButton { text: "…"; onClicked: { colorDialog.target = "span"; colorDialog.open() } ToolTip.text: "Other colour"; ToolTip.visible: hovered }
+                                FeaturesButton {
+                                    property var span: [0, 0]
+                                    onOpening: {
+                                        span = editor.range()
+                                        var st = editor.styleOf(span[0])
+                                        features = st.features || ""
+                                        smallCaps = !!st.smallCaps
+                                    }
+                                    onEdited: {
+                                        editor.setStyle("features", features || undefined, span)
+                                        editor.setStyle("smallCaps", smallCaps || undefined, span)
+                                    }
+                                }
                                 ToolButton { text: "⌫"; onClicked: { var r = editor.range(); var cs = editor.charStyles.slice(); for (var i = r[0]; i < r[1]; i++) cs[i] = {}; editor.charStyles = cs; editor.rerender(); editor.schedulePreview() } ToolTip.text: "Clear the formatting of the selection"; ToolTip.visible: hovered }
                             }
                             // Paragraph formatting.
@@ -3110,7 +3177,28 @@ ApplicationWindow {
     // "rich:" formats part of the longest paragraph and centres it.
     readonly property bool richDemo: conv.editDemo.startsWith("rich:")
     // The demos above; any other text is the plain replace-and-edit demo.
-    readonly property bool namedDemo: conv.editDemo === "ocr" || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look):/.test(conv.editDemo)
+    // "feat:features" sets the title in small capitals with the features
+    // and opens the features menu ("feat0:" leaves it closed).
+    readonly property bool featDemo: /^feat0?:/.test(conv.editDemo)
+    Timer {
+        running: window.featDemo
+        interval: 4000
+        onTriggered: {
+            var k = 0
+            for (var i = 0; i < window.textItems.length; i++)
+                if (window.textItems[i].text.indexOf("Quarterly Business") === 0) { k = i; break }
+            window.openEditor(k)
+            runFeatures.smallCaps = true
+            runFeatures.features = conv.editDemo.substring(conv.editDemo.indexOf(":") + 1)
+            editor.schedulePreview()
+        }
+    }
+    Timer {
+        running: window.featDemo
+        interval: 8000
+        onTriggered: if (conv.editDemo.startsWith("feat:")) runFeatures.clicked()
+    }
+    readonly property bool namedDemo: conv.editDemo === "ocr" || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?):/.test(conv.editDemo)
     Timer {
         running: window.richDemo
         interval: 4000

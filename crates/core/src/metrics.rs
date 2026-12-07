@@ -284,7 +284,9 @@ fn font_dirs() -> Vec<PathBuf> {
     v
 }
 
-type SystemIndex = HashMap<(String, bool, bool), (PathBuf, u32)>;
+/// Faces by (family, bold, italic): the file, the face in it, and how far
+/// its weight is from the usual one (400 regular, 700 bold).
+type SystemIndex = HashMap<(String, bool, bool), (PathBuf, u32, u16)>;
 
 fn system_index() -> &'static SystemIndex {
     static INDEX: OnceLock<SystemIndex> = OnceLock::new();
@@ -321,8 +323,14 @@ fn scan_dir(dir: &Path, depth: usize, idx: &mut SystemIndex) {
         for i in 0..n {
             let Ok(face) = ttf_parser::Face::parse(&data, i) else { continue };
             let (bold, italic) = (face.is_bold(), face.is_italic());
+            // Regular is the face nearest 400 (not Thin or Light, which also
+            // call themselves regular), bold the one nearest 700.
+            let off = face.weight().to_number().abs_diff(if bold { 700 } else { 400 });
             for family in face_families(&face) {
-                idx.entry((family.to_ascii_lowercase(), bold, italic)).or_insert_with(|| (p.clone(), i));
+                let e = idx.entry((family.to_ascii_lowercase(), bold, italic)).or_insert_with(|| (p.clone(), i, off));
+                if off < e.2 || (off == e.2 && p < e.0) {
+                    *e = (p.clone(), i, off);
+                }
             }
         }
     }
@@ -347,7 +355,7 @@ pub fn face_families(face: &ttf_parser::Face) -> Vec<String> {
 
 /// Installed faces: family (lower case), bold, italic, file and index in it.
 pub fn installed_faces() -> Vec<(String, bool, bool, PathBuf, u32)> {
-    system_index().iter().map(|((f, b, i), (p, n))| (f.clone(), *b, *i, p.clone(), *n)).collect()
+    system_index().iter().map(|((f, b, i), (p, n, _))| (f.clone(), *b, *i, p.clone(), *n)).collect()
 }
 
 /// Installed family names (lower case).
@@ -372,12 +380,12 @@ fn system_font(family: &str, bold: bool, italic: bool) -> Option<Arc<FontData>> 
         .find_map(|(b, i)| idx.get(&(family.to_ascii_lowercase(), b, i)))?;
     let loaded = LOADED.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = loaded.lock().ok()?;
-    if let Some(f) = map.get(key) {
+    if let Some(f) = map.get(&(key.0.clone(), key.1)) {
         return Some(f.clone());
     }
     let data = std::fs::read(&key.0).ok()?;
     let f = Arc::new(FontData::new(data, key.1)?);
-    map.insert(key.clone(), f.clone());
+    map.insert((key.0.clone(), key.1), f.clone());
     Some(f)
 }
 

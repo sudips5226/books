@@ -159,6 +159,10 @@ pub struct NewTextStyle {
     /// Tab stops for tab characters in the text (lines with tabs are not
     /// wrapped). Without stops, tabs go to every half inch.
     pub tabs: Vec<TabStop>,
+    /// OpenType features (see [`StyleChange::features`]).
+    pub features: String,
+    /// Small capitals: lowercase letters drawn as smaller capitals.
+    pub small_caps: bool,
 }
 
 /// How text after a tab is aligned on its stop.
@@ -236,6 +240,14 @@ pub struct StyleChange {
     pub letter_spacing: Option<f32>,
     /// Horizontal scale of the letters (1 = unchanged).
     pub scale: Option<f32>,
+    /// OpenType features, like "onum tnum -liga ss01 salt=2": a tag turns a
+    /// feature on, "-tag" off, "tag=n" picks alternate n. The text is set in
+    /// the installed font of its family, which has the features.
+    pub features: Option<String>,
+    /// Small capitals: lowercase letters drawn as smaller capitals.
+    pub small_caps: Option<bool>,
+    /// Size relative to the current one (1 = unchanged).
+    pub size_scale: Option<f32>,
 }
 
 impl StyleChange {
@@ -257,6 +269,12 @@ impl StyleChange {
             script: other.script.or(self.script),
             letter_spacing: other.letter_spacing.or(self.letter_spacing),
             scale: other.scale.or(self.scale),
+            features: other.features.clone().or_else(|| self.features.clone()),
+            small_caps: other.small_caps.or(self.small_caps),
+            size_scale: match (self.size_scale, other.size_scale) {
+                (Some(a), Some(b)) => Some(a * b),
+                (a, b) => b.or(a),
+            },
         }
     }
 }
@@ -552,6 +570,27 @@ pub fn apply_edits(input: &Path, password: Option<&str>, edits: &[TextEdit], out
     r?;
     Ok(report)
 }
+
+/// Lowercase letters with small caps on become capitals drawn smaller.
+fn small_caps(chars: &mut [char], changes: &mut [StyleChange]) {
+    for (c, ch) in chars.iter_mut().zip(changes.iter_mut()) {
+        if ch.small_caps != Some(true) {
+            continue;
+        }
+        ch.small_caps = None;
+        let mut up = c.to_uppercase();
+        if let (true, Some(u), None) = (c.is_lowercase(), up.next(), up.next()) {
+            *c = u;
+            ch.size_scale = Some(ch.size_scale.unwrap_or(1.0) * SMALL_CAPS);
+        }
+    }
+}
+
+/// A part of new text: installed font, pieces, advance and size.
+type NewPart = (usize, Vec<Piece>, f64, f64);
+
+/// Size of synthetic small capitals relative to capitals.
+const SMALL_CAPS: f32 = 0.78;
 
 /// Whether a run is a leader: dots, dashes or rules between an entry and its
 /// page number or price.
@@ -1466,6 +1505,14 @@ fn xobject_names(doc: &lopdf::Document, res: &Dictionary, subtype: &[u8]) -> Has
 }
 
 impl<'a, 'b> Session<'a, 'b> {
+    /// `text` shaped in installed font `fb` with OpenType `features`.
+    fn featured_pieces(&mut self, fb: usize, text: &str, features: &str) -> Vec<Piece> {
+        self.ctx.features = fonts::parse_features(features);
+        let p = fallback_pieces(&mut self.ctx, fb, text);
+        self.ctx.features.clear();
+        p
+    }
+
     fn new(pdoc: &'a PdfDocument<'b>, doc: lopdf::Document) -> anyhow::Result<Self> {
         let page_ids: Vec<ObjectId> = doc.get_pages().into_values().collect();
         if page_ids.len() != pdoc.pages().len() as usize {
@@ -1918,12 +1965,8 @@ impl<'a, 'b> Session<'a, 'b> {
         let (dw, dh) = (a.tf.width() as f64, a.tf.height() as f64);
         let size = size as f64;
         let max = style.width.filter(|w| *w > 0.0).map(|w| w as f64 * dw);
-        let (family, serif, mono) = new_text_family(style);
         let page = plan.page;
-        let mut measure = |t: &str| -> anyhow::Result<f64> {
-            let (_, pieces) = fallback_text(&mut self.ctx, page, None, &family, "", style.bold, style.italic, serif, mono, t, None)?;
-            Ok(pieces_advance(&pieces, size, 0.0, 0.0, 1.0))
-        };
+        let mut measure = |t: &str| -> anyhow::Result<f64> { Ok(self.new_text_parts(page, style, size, t)?.iter().map(|p| p.2).sum()) };
         // Lines: those of the text, wrapped at word boundaries in a box.
         let mut lines: Vec<(String, f64)> = Vec::new();
         for para in text.split('\n') {
@@ -2012,19 +2055,13 @@ impl<'a, 'b> Session<'a, 'b> {
         if text.trim().is_empty() {
             return Ok(());
         }
-        let (family, serif, mono) = new_text_family(style);
-        let (fb, pieces) = fallback_text(&mut self.ctx, plan.page, None, &family, "", style.bold, style.italic, serif, mono, text, None)?;
-        let used = self.ctx.fallbacks[fb].family.clone();
-        let generic = matches!(style.family.to_ascii_lowercase().as_str(), "" | "sans" | "sans-serif" | "serif" | "mono" | "monospace");
-        if !generic && !used.eq_ignore_ascii_case(&family) {
-            self.ctx.note(format!("Page {}: {family} is not installed; the new text uses {used}.", plan.page + 1));
-        }
+        let parts = self.new_text_parts(plan.page, style, size, text)?;
         let tf = &a.tf;
         let o = tf.to_user(px as f32, baseline as f32);
         let r = tf.to_user(px as f32 + 1.0, baseline as f32);
         let u = tf.to_user(px as f32, baseline as f32 - 1.0);
         let m: Mat = [(r.0 - o.0) as f64, (r.1 - o.1) as f64, (u.0 - o.0) as f64, (u.1 - o.1) as f64, o.0 as f64, o.1 as f64];
-        let width = pieces_advance(&pieces, size, 0.0, 0.0, 1.0);
+        let width: f64 = parts.iter().map(|p| p.2).sum();
         let tz = max_width.filter(|w| *w > 0.0 && width > *w * 1.01).map(|w| (w / width).max(0.5));
         let c = self.container(plan, &a.po, &[])?;
         let shown = width * tz.unwrap_or(1.0);
@@ -2035,9 +2072,51 @@ impl<'a, 'b> Session<'a, 'b> {
         if style.strike {
             deco.push(Deco { x0: 0.0, x1: shown, y: 0.28 * size, thick: 0.05 * size, color });
         }
-        let run = SegRun { font: Some(RunFont::Fallback(fb)), size, color: Some(color), tz, tm: Some(m), items: pieces.into_iter().map(Item::Piece).collect(), deco, ..Default::default() };
-        plan.containers[c].appended.push(Out::Block(Segment { prefix: String::new(), reset: false, runs: vec![run], resume: String::new(), moved: false }));
+        // Each part (small capitals are smaller) is set where the one before ends.
+        let mut runs = Vec::new();
+        let mut x = 0.0;
+        for (k, (fb, pieces, adv, sz)) in parts.into_iter().enumerate() {
+            let mut mk = m;
+            mk[4] += m[0] * x;
+            mk[5] += m[1] * x;
+            x += adv * tz.unwrap_or(1.0);
+            let deco = if k == 0 { std::mem::take(&mut deco) } else { Vec::new() };
+            runs.push(SegRun { font: Some(RunFont::Fallback(fb)), size: sz, color: Some(color), tz, tm: Some(mk), items: pieces.into_iter().map(Item::Piece).collect(), deco, ..Default::default() });
+        }
+        plan.containers[c].appended.push(Out::Block(Segment { prefix: String::new(), reset: false, runs, resume: String::new(), moved: false }));
         Ok(())
+    }
+
+    /// New text in installed fonts: parts with their font, pieces, advance
+    /// and size (small capitals make parts of their own).
+    fn new_text_parts(&mut self, page: usize, style: &NewTextStyle, size: f64, text: &str) -> anyhow::Result<Vec<NewPart>> {
+        let (family, serif, mono) = new_text_family(style);
+        let mut chunks: Vec<(String, bool)> = Vec::new();
+        for ch in text.chars() {
+            let mut up = ch.to_uppercase();
+            let (c, small) = match (style.small_caps && ch.is_lowercase(), up.next(), up.next()) {
+                (true, Some(u), None) => (u, true),
+                _ => (ch, false),
+            };
+            match chunks.last_mut() {
+                Some((t, s)) if *s == small => t.push(c),
+                _ => chunks.push((c.to_string(), small)),
+            }
+        }
+        let mut out = Vec::new();
+        for (t, small) in chunks {
+            let (fb, _) = fallback_text(&mut self.ctx, page, None, &family, "", style.bold, style.italic, serif, mono, &t, None)?;
+            let used = self.ctx.fallbacks[fb].family.clone();
+            let generic = matches!(style.family.to_ascii_lowercase().as_str(), "" | "sans" | "sans-serif" | "serif" | "mono" | "monospace");
+            if out.is_empty() && !generic && !used.eq_ignore_ascii_case(&family) {
+                self.ctx.note(format!("Page {}: {family} is not installed; the new text uses {used}.", page + 1));
+            }
+            let pieces = self.featured_pieces(fb, &t, &style.features);
+            let sz = if small { size * SMALL_CAPS as f64 } else { size };
+            let adv = pieces_advance(&pieces, sz, 0.0, 0.0, 1.0);
+            out.push((fb, pieces, adv, sz));
+        }
+        Ok(out)
     }
 
     /// Permanently removes what lies in `region` (page space) and covers it.
@@ -2386,6 +2465,7 @@ impl<'a, 'b> Session<'a, 'b> {
             family,
             font_bold,
             font_italic,
+            features: String::new(),
         };
         // Parts of the text with one look each.
         let n = text.chars().count();
@@ -2395,7 +2475,8 @@ impl<'a, 'b> Session<'a, 'b> {
                 *c = c.merged(&sp.change);
             }
         }
-        let chars: Vec<char> = text.chars().collect();
+        let mut chars: Vec<char> = text.chars().collect();
+        small_caps(&mut chars, &mut per_char);
         let mut parts: Vec<(String, StyleChange)> = Vec::new();
         for (ch, c) in chars.iter().zip(per_char) {
             match parts.last_mut() {
@@ -2417,7 +2498,7 @@ impl<'a, 'b> Session<'a, 'b> {
         for (t, ch) in parts {
             let st = self.derive_style(plan, &base, &ch, &t);
             let (fb, pieces) = match st.forced {
-                Some(fb) => (Some(fb), fallback_pieces(&mut self.ctx, fb, &t)),
+                Some(fb) => (Some(fb), self.featured_pieces(fb, &t, &st.features)),
                 None => self.pieces_for(page, plan, c, &first, o, &t)?,
             };
             let tc = ch.letter_spacing.map(|l| l as f64 * st.size).or(multi.then_some(first.tc));

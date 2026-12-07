@@ -1738,3 +1738,40 @@ fn tabs_in_new_text_go_to_their_stops_with_leaders() {
     assert!(((a.x + a.w) * w - right).abs() < 2.0 && ((b.x + b.w) * w - right).abs() < 2.0, "right edges on the stop: {a:?} {b:?}");
     assert!(a.text.contains("....") && b.text.contains("...."), "dot leaders on both lines");
 }
+
+#[test]
+fn opentype_features_and_small_caps() {
+    if !pdfium_available() {
+        return;
+    }
+    // Kerning off makes "AVAV" wider; small capitals are capitals, smaller.
+    let input = make_pdf("feat.pdf", "", 0);
+    let out = tmp("feat-out.pdf");
+    let ins = |y: f32, text: &str, style: NewTextStyle| TextEdit::Insert { page: 0, x: 0.1, y, text: text.into(), size: 20.0, color: [0, 0, 0], style };
+    let edits = [
+        ins(0.1, "AVAVAVAV", NewTextStyle::default()),
+        ins(0.2, "WAVAWAVA", NewTextStyle { features: "-kern".into(), ..Default::default() }),
+        ins(0.3, "Small Caps", NewTextStyle { small_caps: true, ..Default::default() }),
+        ins(0.4, "SMALL CAPS", NewTextStyle::default()),
+    ];
+    apply_edits(&input, None, &edits, &out, None).unwrap();
+    let items = text_items(&out, None, 0, None).unwrap();
+    let find = |t: &str| items.iter().find(|i| i.text.replace(' ', "") == t.replace(' ', "")).unwrap_or_else(|| panic!("{t} in {:?}", items.iter().map(|i| &i.text).collect::<Vec<_>>()));
+    let (kerned, plain) = (find("AVAVAVAV"), find("WAVAWAVA"));
+    assert!(plain.w > kerned.w * 1.01, "kerning off: {} vs {}", plain.w, kerned.w);
+    let caps = items.iter().filter(|i| i.y > 0.28 && i.y < 0.36).map(|i| i.text.clone()).collect::<String>();
+    assert_eq!(caps.replace(' ', ""), "SMALLCAPS");
+    let small_w: f32 = items.iter().filter(|i| i.y > 0.28 && i.y < 0.36).map(|i| i.w).sum();
+    let full = find("SMALL CAPS");
+    assert!(small_w < full.w * 0.95, "small caps are smaller: {small_w} vs {}", full.w);
+
+    // A run restyled with small caps.
+    let input = make_pdf("feat2.pdf", LINES, 0);
+    let items = text_items(&input, None, 0, None).unwrap();
+    let hello = item(&items, "Hello world");
+    let out = tmp("feat2-out.pdf");
+    let change = StyleChange { small_caps: Some(true), ..Default::default() };
+    apply_edits(&input, None, &[TextEdit::Restyle { page: 0, objects: hello.objects.clone(), text: None, change, fit: false }], &out, None).unwrap();
+    let text = page_text(&out, None, 0, None).unwrap().items.iter().map(|i| i.text.replace(' ', "")).collect::<String>();
+    assert!(text.contains("HELLOWORLD"), "{text}");
+}
