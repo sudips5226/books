@@ -258,6 +258,18 @@ start and end of the line are kept as they were too.
   those letters and writes real text in an installed font of the recognised
   style, size and colour.
 * Text in OCR text layers (invisible text) can be corrected the same way.
+* **Tagged PDFs** keep their logical structure: text redrawn on its own is
+  closed and reopened in its marked-content sequences, the pieces get
+  marked-content ids that are added to the original structure element, a
+  stale /ActualText is removed, new text becomes a paragraph element of
+  the page and drawn lines are artifacts, so screen readers and reflow see
+  the edited text.
+* **PDF/A** files stay conformant: fonts are embedded as subsets with a
+  CID set, the document information and XMP dates are updated together
+  (the metadata stays uncompressed), and pictures added to PDF/A-1 files
+  are flattened (no transparency). `edit::document_status()` reports
+  whether a file is tagged, its PDF/A level and its **signatures**; editing
+  a signed file says that the signatures will not cover the edits.
 * Edits are saved as **incremental updates** (fast, the original bytes are
   kept); **Save PDF…** writes a compacted file without the earlier revisions,
   so removed text is really gone.

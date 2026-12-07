@@ -896,3 +896,128 @@ fn runs_get_lines_scripts_spacing_and_families() {
     assert!(s.size < second.size * 0.8 && s.baseline > second.baseline, "subscript: {s:?} {second:?}");
     assert!(page_content(&out).matches(" h f Q").count() >= 2, "underline and strike-through drawn");
 }
+
+/// Makes the one-page PDF at `path` tagged: a Document element holding one P
+/// element for marked-content id 0 of the page.
+fn tag_pdf(path: &Path) {
+    let mut doc = Document::load(path).unwrap();
+    let page = *doc.get_pages().values().next().unwrap();
+    let root_id = doc.new_object_id();
+    let docel = doc.new_object_id();
+    let p = doc.add_object(dictionary! { "Type" => "StructElem", "S" => "P", "P" => docel, "Pg" => page, "K" => 0 });
+    doc.objects.insert(docel, Object::Dictionary(dictionary! { "Type" => "StructElem", "S" => "Document", "P" => root_id, "K" => vec![Object::Reference(p)] }));
+    let arr = doc.add_object(Object::Array(vec![Object::Reference(p)]));
+    doc.objects.insert(
+        root_id,
+        Object::Dictionary(dictionary! { "Type" => "StructTreeRoot", "K" => docel, "ParentTree" => dictionary! { "Nums" => vec![0.into(), Object::Reference(arr)] }, "ParentTreeNextKey" => 1 }),
+    );
+    doc.get_dictionary_mut(page).unwrap().set("StructParents", 0);
+    let cat = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    let c = doc.get_dictionary_mut(cat).unwrap();
+    c.set("StructTreeRoot", root_id);
+    c.set("MarkInfo", dictionary! { "Marked" => true });
+    doc.save(path).unwrap();
+}
+
+/// Checks that marked-content sequences opened inside a text object end in it.
+fn assert_nesting(content: &str) {
+    let mut stack: Vec<bool> = Vec::new();
+    let mut in_bt = false;
+    for tok in content.split_whitespace() {
+        match tok {
+            "BT" => in_bt = true,
+            "ET" => {
+                assert!(!stack.iter().any(|t| *t), "marked content open at ET: {content}");
+                in_bt = false;
+            }
+            "BDC" | "BMC" => stack.push(in_bt),
+            "EMC" => {
+                assert!(stack.pop().is_some(), "unbalanced EMC: {content}");
+            }
+            _ => {}
+        }
+    }
+    assert!(stack.is_empty(), "unclosed marked content: {content}");
+}
+
+#[test]
+fn tagged_pdfs_keep_their_structure() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = make_pdf("tagged.pdf", "BT /F1 12 Tf 72 700 Td /P <</MCID 0 /ActualText (Hello world)>> BDC (Hello world) Tj EMC 0 -20 Td (Untagged) Tj ET", 0);
+    tag_pdf(&input);
+    let items = text_items(&input, None, 0, None).unwrap();
+    let hello = item(&items, "Hello world");
+    let out = tmp("tagged-out.pdf");
+    let edits = [
+        TextEdit::Restyle { page: 0, objects: hello.objects.clone(), text: Some("Hello brave new world".into()), change: StyleChange { bold: Some(true), ..Default::default() }, fit: false },
+        TextEdit::Insert { page: 0, x: 0.1, y: 0.5, text: "Added text".into(), size: 12.0, color: [0, 0, 0], style: NewTextStyle::default() },
+    ];
+    apply_edits(&input, None, &edits, &out, None).unwrap();
+    let content = page_content(&out);
+    assert_nesting(&content);
+    assert!(!content.contains("ActualText"), "stale ActualText kept: {content}");
+    let after = texts(&text_items(&out, None, 0, None).unwrap()).join(" ");
+    assert!(after.contains("Hello brave new world") && after.contains("Added text"), "{after}");
+    // The P element now holds the new pieces too, and the new text has an element of its own.
+    let doc = Document::load(&out).unwrap();
+    let page = *doc.get_pages().values().next().unwrap();
+    let cat = doc.catalog().unwrap();
+    let root = doc.get_dictionary(cat.get(b"StructTreeRoot").unwrap().as_reference().unwrap()).unwrap();
+    let nums = root.get(b"ParentTree").unwrap().as_dict().unwrap().get(b"Nums").unwrap().as_array().unwrap();
+    let arr = doc.get_object(nums[1].as_reference().unwrap()).unwrap().as_array().unwrap();
+    assert!(arr.len() >= 4, "{arr:?}");
+    let p_elem = doc.get_dictionary(arr[0].as_reference().unwrap()).unwrap();
+    let kids = p_elem.get(b"K").unwrap().as_array().unwrap();
+    assert!(kids.len() >= 3, "{kids:?}");
+    for k in kids {
+        let id = k.as_i64().unwrap();
+        assert!(content.contains(&format!("/MCID {id}")), "MCID {id} not in the content: {content}");
+    }
+    let last = doc.get_dictionary(arr.last().unwrap().as_reference().unwrap()).unwrap();
+    assert_eq!(last.get(b"S").unwrap().as_name().unwrap(), b"P");
+    assert_eq!(last.get(b"Pg").unwrap().as_reference().unwrap(), page);
+}
+
+#[test]
+fn pdfa_and_signed_files() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = make_pdf("pdfa.pdf", LINES, 0);
+    {
+        let mut doc = Document::load(&input).unwrap();
+        let xmp = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" pdfaid:part="1" pdfaid:conformance="B" xmp:ModifyDate="2020-01-01T00:00:00Z" xmp:MetadataDate="2020-01-01T00:00:00Z"/></rdf:RDF></x:xmpmeta><?xpacket end="w"?>"#;
+        let meta = doc.add_object(Stream::new(dictionary! { "Type" => "Metadata", "Subtype" => "XML" }, xmp.as_bytes().to_vec()));
+        let info = doc.add_object(dictionary! { "ModDate" => Object::string_literal("D:20200101000000Z") });
+        doc.trailer.set("Info", info);
+        let sig = doc.add_object(dictionary! { "FT" => "Sig", "T" => Object::string_literal("Approval"), "V" => dictionary! { "Type" => "Sig" } });
+        let cat = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        let c = doc.get_dictionary_mut(cat).unwrap();
+        c.set("Metadata", meta);
+        c.set("AcroForm", dictionary! { "Fields" => vec![Object::Reference(sig)], "SigFlags" => 3 });
+        doc.save(&input).unwrap();
+    }
+    let status = pdf2word_core::edit::document_status(&input, None).unwrap();
+    assert_eq!(status.pdfa.as_deref(), Some("PDF/A-1b"));
+    assert_eq!(status.signatures, vec!["Approval".to_string()]);
+    assert!(!status.tagged);
+    let out = tmp("pdfa-out.pdf");
+    let insert = TextEdit::Insert { page: 0, x: 0.1, y: 0.5, text: "Ünïcödé added".into(), size: 12.0, color: [0, 0, 0], style: NewTextStyle::default() };
+    let report = apply_edits(&input, None, &[insert], &out, None).unwrap();
+    let notes = report.notes.join(" ");
+    assert!(notes.contains("signed (Approval)") && notes.contains("PDF/A-1b"), "{notes}");
+    let doc = Document::load(&out).unwrap();
+    let info = doc.get_dictionary(doc.trailer.get(b"Info").unwrap().as_reference().unwrap()).unwrap();
+    let mod_date = String::from_utf8_lossy(info.get(b"ModDate").unwrap().as_str().unwrap()).into_owned();
+    assert!(!mod_date.starts_with("D:2020"), "{mod_date}");
+    let meta_id = doc.catalog().unwrap().get(b"Metadata").unwrap().as_reference().unwrap();
+    let meta = doc.get_object(meta_id).unwrap().as_stream().unwrap();
+    assert!(!meta.dict.has(b"Filter"), "PDF/A metadata is not compressed");
+    let xmp = String::from_utf8_lossy(&meta.content).into_owned();
+    let ymd = format!("{}-{}-{}", &mod_date[2..6], &mod_date[6..8], &mod_date[8..10]);
+    assert!(xmp.contains(&format!("xmp:ModifyDate=\"{ymd}")), "{xmp} {mod_date}");
+    // The embedded font subset lists its CIDs.
+    assert!(doc.objects.values().any(|o| o.as_dict().is_ok_and(|d| d.has(b"CIDSet"))));
+}

@@ -422,6 +422,98 @@ pub(crate) struct Show {
     /// Advance from the first glyph to the end of the operator (text space),
     /// when a following operator continues from there.
     pub advance: Option<f64>,
+    /// Marked-content sequences it is in (outermost first).
+    pub marked: Vec<Marked>,
+}
+
+/// An open marked-content sequence (`BMC` or `BDC` … `EMC`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Marked {
+    /// The `BMC`/`BDC` operator.
+    pub op: usize,
+    /// Opened inside the current text object (so it has to be closed before `ET`).
+    pub in_text: bool,
+    /// Its marked-content id (tagged PDF), when the properties are written inline.
+    pub mcid: Option<i64>,
+    /// Its properties replace the text with /ActualText.
+    pub actual_text: bool,
+}
+
+/// Tag and inline properties of a `BMC`/`BDC` operator (properties: `None`
+/// for `BMC`, the text of the dictionary or the resource name for `BDC`).
+pub(crate) fn marked_parts(content: &[u8], op: &Op) -> (String, Option<String>) {
+    let tag = match op.args.first() {
+        Some(Arg::Name(n)) => String::from_utf8_lossy(n).into_owned(),
+        _ => "Span".into(),
+    };
+    if op.name != b"BDC" {
+        return (tag, None);
+    }
+    let raw = String::from_utf8_lossy(&content[op.start..op.end]).into_owned();
+    let body = raw.trim_end().strip_suffix("BDC").unwrap_or(&raw).trim();
+    // Skip the tag name.
+    let rest = body.strip_prefix('/').map(|b| b.find(|c: char| c.is_whitespace() || "<[(/".contains(c)).map(|i| &b[i..]).unwrap_or("")).unwrap_or(body);
+    (tag, Some(rest.trim().to_string()))
+}
+
+/// The value of `/MCID` in properties written inline.
+pub(crate) fn props_mcid(props: &str) -> Option<i64> {
+    let i = props.find("/MCID")?;
+    let rest = props[i + 5..].trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+/// Inline properties with `/MCID` set to `mcid` (removed when `None`) and
+/// without `/ActualText`.
+pub(crate) fn props_with(props: &str, mcid: Option<i64>) -> String {
+    let mut p = props.to_string();
+    if let Some(i) = p.find("/ActualText") {
+        // The value: a string (literal or hex) after the key.
+        let after = &p[i + 11..];
+        let lead = after.len() - after.trim_start().len();
+        let v = &after[lead..];
+        let len = if v.starts_with('(') {
+            let mut depth = 0;
+            let mut esc = false;
+            let mut n = 0;
+            for (k, ch) in v.char_indices() {
+                if esc {
+                    esc = false;
+                    continue;
+                }
+                match ch {
+                    '\\' => esc = true,
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            n = k + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            n
+        } else if v.starts_with('<') {
+            v.find('>').map(|k| k + 1).unwrap_or(0)
+        } else {
+            0
+        };
+        p.replace_range(i..i + 11 + lead + len, "");
+    }
+    if let Some(i) = p.find("/MCID") {
+        let rest = &p[i + 5..];
+        let lead = rest.len() - rest.trim_start().len();
+        let digits = rest[lead..].find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len() - lead);
+        let range = i..i + 5 + lead + digits;
+        match mcid {
+            Some(m) => p.replace_range(range, &format!("/MCID {m}")),
+            None => p.replace_range(range, ""),
+        }
+    }
+    p
 }
 
 impl Show {
@@ -616,6 +708,8 @@ pub(crate) fn scan(content: &[u8], objs: &[(usize, (f64, f64))], forms: &HashSet
     let mut form_dos = Vec::new();
     let mut image_ops = Vec::new();
     let tol = |p: (f64, f64)| 0.6 + 1e-4 * (p.0.abs() + p.1.abs());
+    let mut marked: Vec<Marked> = Vec::new();
+    let mut in_bt = false;
 
     for (i, op) in ops.iter().enumerate() {
         let a = &op.args;
@@ -653,15 +747,26 @@ pub(crate) fn scan(content: &[u8], objs: &[(usize, (f64, f64))], forms: &HashSet
                 }
             }
             b"BI" => image_ops.push(i),
+            b"BMC" | b"BDC" => {
+                let props = marked_parts(content, op).1;
+                let mcid = props.as_deref().and_then(props_mcid);
+                let actual_text = props.as_deref().is_some_and(|p| p.contains("/ActualText"));
+                marked.push(Marked { op: i, in_text: in_bt, mcid, actual_text });
+            }
+            b"EMC" => {
+                marked.pop();
+            }
             b"BT" => {
                 tlm = IDENTITY;
                 s = 0.0;
                 known = true;
                 pending = None;
+                in_bt = true;
             }
             b"ET" => {
                 known = true;
                 pending = None;
+                in_bt = false;
             }
             b"Tm" if a.len() >= 6 => {
                 tlm = [num(0), num(1), num(2), num(3), num(4), num(5)];
@@ -783,6 +888,7 @@ pub(crate) fn scan(content: &[u8], objs: &[(usize, (f64, f64))], forms: &HashSet
                     s,
                     parts,
                     advance: None,
+                    marked: marked.clone(),
                 });
                 pending = Some(shows.len() - 1);
                 extra = 0.0;
@@ -925,6 +1031,19 @@ pub(crate) fn resume(sh: &Show) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marked_content_properties() {
+        let content = b"/P <</MCID 3 /ActualText (hy\\)phen)>> BDC BT (x) Tj ET EMC /Artifact BMC EMC";
+        let ops = parse_content(content).unwrap();
+        let (tag, props) = marked_parts(content, &ops[0]);
+        assert_eq!(tag, "P");
+        let props = props.unwrap();
+        assert_eq!(props_mcid(&props), Some(3));
+        let p = props_with(&props, Some(7));
+        assert!(p.contains("/MCID 7") && !p.contains("ActualText") && !p.contains("phen"), "{p}");
+        assert_eq!(marked_parts(content, &ops[5]), ("Artifact".to_string(), None));
+    }
 
     #[test]
     fn lexes_operators_and_operands() {

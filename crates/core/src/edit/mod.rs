@@ -17,11 +17,13 @@
 //! rewrites a file without its earlier revisions.
 
 mod compose;
+mod conform;
 mod content;
 mod flow;
 mod fonts;
 mod objects;
 mod tables;
+mod tags;
 mod typeset;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -36,6 +38,7 @@ use fonts::{deref, encode_in_font, fallback_pieces, fallback_text, installed_var
 use objects::{group_lines, group_lines_of, group_paragraphs, group_runs, page_objects, run_geom, run_text, Line, PObj, PageObjects, Para, RunGeom, Src};
 
 pub use objects::{Align, ObjPath};
+pub use conform::{document_status, DocumentStatus};
 pub use tables::{TableCell, TableInfo};
 
 use crate::extract::PageTransform;
@@ -419,7 +422,9 @@ pub fn apply_edits(input: &Path, password: Option<&str>, edits: &[TextEdit], out
     let bytes = std::fs::read(input).with_context(|| format!("could not read {}", input.display()))?;
     let pdoc = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
     let prev = load_lopdf(&bytes, password)?;
+    let status = conform::status_of(&prev);
     let mut s = Session::new(&pdoc, prev.clone())?;
+    s.pdfa1 = status.pdfa.as_deref().is_some_and(|p| p.starts_with("PDF/A-1"));
     let mut by_page: BTreeMap<usize, Vec<&TextEdit>> = BTreeMap::new();
     for e in edits {
         if e.page() >= s.page_ids.len() {
@@ -444,8 +449,19 @@ pub fn apply_edits(input: &Path, password: Option<&str>, edits: &[TextEdit], out
         page += 1;
     }
     s.flow_new_pages()?;
-    let report = EditReport { notes: s.ctx.notes.clone() };
-    let doc = s.finish()?;
+    let mut notes = s.ctx.notes.clone();
+    if !status.signatures.is_empty() {
+        notes.push(format!(
+            "This PDF is digitally signed ({}): the signatures do not cover the edits, so checking them will report that the document was changed after signing.",
+            status.signatures.join(", ")
+        ));
+    }
+    if let Some(p) = &status.pdfa {
+        notes.push(format!("The edited PDF keeps {p} conformance: new fonts are embedded, dates and metadata are updated together."));
+    }
+    let report = EditReport { notes };
+    let mut doc = s.finish()?;
+    conform::touch(&mut doc);
     save_incremental(bytes, prev, doc, output)?;
     drop(pdoc);
     pdfium.load_pdf_from_file(output, password).map_err(|e| anyhow!("the edited PDF could not be read back ({e})"))?;
@@ -928,6 +944,8 @@ struct Segment {
     runs: Vec<SegRun>,
     /// Back to the text position the replaced operator left (see [`resume`]).
     resume: String,
+    /// The same glyphs, only moved (their text is unchanged).
+    moved: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -962,6 +980,13 @@ struct CPlan {
     res_dirty: bool,
     splices: Vec<(usize, usize, Out)>,
     appended: Vec<Out>,
+    /// Tagged PDF: the page's content belongs to the logical structure.
+    tagged: bool,
+    /// Next free marked-content id; ids given to pieces of split sequences
+    /// (original, new); ids of new content.
+    next_mcid: i64,
+    splits: Vec<(i64, i64)>,
+    fresh: Vec<i64>,
 }
 
 impl CPlan {
@@ -1007,6 +1032,8 @@ struct Session<'a, 'b> {
     learning: bool,
     /// Lines that flow on to the next page.
     carry: Option<flow::Carry>,
+    /// PDF/A-1 (no transparency: pictures are flattened).
+    pdfa1: bool,
 }
 
 /// The page's resource dictionary (inherited ones included).
@@ -1046,7 +1073,7 @@ impl<'a, 'b> Session<'a, 'b> {
         if page_ids.len() != pdoc.pages().len() as usize {
             bail!("this PDF cannot be edited (its page tree is damaged)");
         }
-        Ok(Session { pdoc, doc, page_ids, ctx: Ctx::new(), plans: Vec::new(), learning: false, carry: None })
+        Ok(Session { pdoc, doc, page_ids, ctx: Ctx::new(), plans: Vec::new(), learning: false, carry: None, pdfa1: false })
     }
 
     /// Builds (or finds) the plan for content stream `path` of a page.
@@ -1122,6 +1149,10 @@ impl<'a, 'b> Session<'a, 'b> {
             res_dirty: false,
             splices: Vec::new(),
             appended: Vec::new(),
+            tagged: false,
+            next_mcid: 0,
+            splits: Vec::new(),
+            fresh: Vec::new(),
         });
         Ok(plan.containers.len() - 1)
     }
@@ -1313,7 +1344,7 @@ impl<'a, 'b> Session<'a, 'b> {
             base_rise: first.rise,
             ..Default::default()
         };
-        self.place_segment(plan, c, &shows, Segment { prefix: quote_prefix(&first, false), reset: false, runs: vec![run], resume: resume(&first) })
+        self.place_segment(plan, c, &shows, Segment { prefix: quote_prefix(&first, false), reset: false, runs: vec![run], resume: resume(&first), moved: false })
     }
 
     /// Replaces only the changed middle of one operator's text.
@@ -1467,7 +1498,7 @@ impl<'a, 'b> Session<'a, 'b> {
             deco.push(Deco { x0: 0.0, x1: shown, y: 0.28 * size, thick: 0.05 * size, color });
         }
         let run = SegRun { font: Some(RunFont::Fallback(fb)), size, color: Some(color), tz, tm: Some(m), items: pieces.into_iter().map(Item::Piece).collect(), deco, ..Default::default() };
-        plan.containers[c].appended.push(Out::Block(Segment { prefix: String::new(), reset: false, runs: vec![run], resume: String::new() }));
+        plan.containers[c].appended.push(Out::Block(Segment { prefix: String::new(), reset: false, runs: vec![run], resume: String::new(), moved: false }));
         Ok(())
     }
 
@@ -1698,7 +1729,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 placed(&rect_map(&m_page, img.rect, target), &original)?
             }
             ImageChange::Replace { file } => {
-                let (id, (iw, ih)) = add_image_file(&mut self.doc, file)?;
+                let (id, (iw, ih)) = add_image_file(&mut self.doc, file, self.pdfa1)?;
                 let name = plan.containers[c].resource_name(&self.doc, b"XObject", id);
                 // Fit inside the old box, keeping the new picture's proportions.
                 let (bw, bh) = (img.rect[2] - img.rect[0], img.rect[3] - img.rect[1]);
@@ -1715,7 +1746,7 @@ impl<'a, 'b> Session<'a, 'b> {
 
     /// Adds a picture in a box of the displayed page.
     fn insert_image(&mut self, plan: &mut PagePlan, a: &Analysis, bx: [f32; 4], file: &Path) -> anyhow::Result<()> {
-        let (id, _) = add_image_file(&mut self.doc, file)?;
+        let (id, _) = add_image_file(&mut self.doc, file, self.pdfa1)?;
         let c = self.container(plan, &a.po, &[])?;
         let name = plan.containers[c].resource_name(&self.doc, b"XObject", id);
         let (dw, dh) = (a.tf.width(), a.tf.height());
@@ -1858,7 +1889,7 @@ impl<'a, 'b> Session<'a, 'b> {
             deco,
             ..Default::default()
         };
-        self.place_segment(plan, c, &shows, Segment { prefix: quote_prefix(&first, false), reset: false, runs: vec![run], resume: resume(&first) })
+        self.place_segment(plan, c, &shows, Segment { prefix: quote_prefix(&first, false), reset: false, runs: vec![run], resume: resume(&first), moved: false })
     }
 
     /// Moves objects by `v` (page space), keeping their glyphs and spacing exactly.
@@ -1875,7 +1906,7 @@ impl<'a, 'b> Session<'a, 'b> {
             let tm = mul(&sh.tm(), &translate(vt.0, vt.1));
             let run = SegRun { font: None, size: sh.size, tm: Some(tm), items: sh.raw_tokens().into_iter().map(Item::Tok).collect(), base_rise: sh.rise, ..Default::default() };
             let op = &cp.scan.ops[sh.op];
-            cp.splices.push((op.start, op.end, Out::Seg(Segment { prefix: quote_prefix(&sh, false), reset: false, runs: vec![run], resume: resume(&sh) })));
+            cp.splices.push((op.start, op.end, Out::Seg(Segment { prefix: quote_prefix(&sh, false), reset: false, runs: vec![run], resume: resume(&sh), moved: true })));
         }
         Ok(())
     }
@@ -1883,7 +1914,7 @@ impl<'a, 'b> Session<'a, 'b> {
     /// Writes the lines of a laid-out paragraph in place of the old ones.
     fn place_wrapped(&mut self, plan: &mut PagePlan, w: &Wrapped) -> anyhow::Result<()> {
         let runs: Vec<SegRun> = w.lines.iter().flatten().cloned().collect();
-        self.place_segment(plan, w.c, &w.shows, Segment { prefix: quote_prefix(&w.anchor, false), reset: true, runs, resume: resume(&w.anchor) })
+        self.place_segment(plan, w.c, &w.shows, Segment { prefix: quote_prefix(&w.anchor, false), reset: true, runs, resume: resume(&w.anchor), moved: false })
     }
 
     /// The displayed-page vector of moving a laid-out line by `dy` (anchor text space).
@@ -1987,7 +2018,23 @@ impl<'a, 'b> Session<'a, 'b> {
         let additions = std::mem::take(&mut self.ctx.additions);
         fonts::apply_additions(&mut self.doc, &additions)?;
         let plans = std::mem::take(&mut self.plans);
+        let tagged = tags::is_tagged(&self.doc);
         for mut plan in plans {
+            if tagged {
+                let known = tags::page_max_mcid(&mut self.doc, plan.page_id);
+                for cp in plan.containers.iter_mut().filter(|c| c.path.is_empty()) {
+                    cp.tagged = true;
+                    let in_content = cp
+                        .scan
+                        .ops
+                        .iter()
+                        .filter(|o| o.name == b"BDC")
+                        .filter_map(|o| content::marked_parts(&cp.content, o).1.as_deref().and_then(content::props_mcid))
+                        .max()
+                        .unwrap_or(-1);
+                    cp.next_mcid = in_content.max(known) + 1;
+                }
+            }
             // Deepest content streams first: a changed form gets a new name in its parent.
             let mut order: Vec<usize> = (0..plan.containers.len()).collect();
             order.sort_by_key(|i| std::cmp::Reverse(plan.containers[*i].path.len()));
@@ -2031,6 +2078,14 @@ impl<'a, 'b> Session<'a, 'b> {
                     let op = &pc.scan.ops[op_index];
                     let (s, e) = (op.start, op.end);
                     pc.splices.push((s, e, Out::Parts(vec![Part::Raw(format!("{} Do", write_name(&name)))])));
+                }
+            }
+            for cp in plan.containers.iter().filter(|c| c.path.is_empty()) {
+                for &(orig, new) in &cp.splits {
+                    tags::add_split(&mut self.doc, plan.page_id, orig, new);
+                }
+                for &n in &cp.fresh {
+                    tags::add_new(&mut self.doc, plan.page_id, n, "P");
                 }
             }
         }
@@ -2152,8 +2207,67 @@ impl<'a, 'b> Session<'a, 'b> {
         })
     }
 
+    /// A segment drawn in its own text object while the replaced operator is
+    /// inside marked-content sequences opened in the text object: they are
+    /// closed before it and opened again for it and for the rest (with new
+    /// marked-content ids, added to the structure element).
+    fn render_seg_marked(&self, cp: &mut CPlan, o: &Out, marked: &[content::Marked], content: &[u8]) -> anyhow::Result<String> {
+        let Out::Seg(seg) = o else { return self.render_out(cp, o) };
+        let body = self.render_runs(cp, seg)?;
+        let close = "EMC ".repeat(marked.len());
+        let open = |cp: &mut CPlan| -> String {
+            let mut s = String::new();
+            for m in marked {
+                let (tag, props) = content::marked_parts(content, &cp.scan.ops[m.op]);
+                match props {
+                    None => s.push_str(&format!("/{tag} BMC ")),
+                    Some(p) if !p.starts_with("<<") => s.push_str(&format!("/{tag} {p} BDC ")),
+                    Some(p) => {
+                        let mcid = match m.mcid {
+                            Some(orig) if cp.tagged => {
+                                let n = cp.next_mcid;
+                                cp.next_mcid += 1;
+                                cp.splits.push((orig, n));
+                                Some(n)
+                            }
+                            _ => None,
+                        };
+                        s.push_str(&format!("/{tag} {} BDC ", content::props_with(&p, mcid)));
+                    }
+                }
+            }
+            s
+        };
+        let first = open(cp);
+        let rest = open(cp);
+        let deco = render_deco(seg);
+        let deco = if cp.tagged && !deco.is_empty() { format!("/Artifact BMC {deco}EMC ") } else { deco };
+        Ok(format!("{}{close}ET q BT {first}{body}{close}ET {deco}Q {} {rest}", seg.prefix, seg.resume))
+    }
+
     fn render(&self, cp: &mut CPlan) -> anyhow::Result<Vec<u8>> {
         let mut splices = std::mem::take(&mut cp.splices);
+        // Changed text inside marked content that gives its text with
+        // /ActualText: that text is no longer true, so it goes.
+        let show_at: HashMap<usize, usize> = cp.scan.shows.iter().enumerate().map(|(k, sh)| (cp.scan.ops[sh.op].start, k)).collect();
+        let mut fixed: HashSet<usize> = HashSet::new();
+        let mut extra = Vec::new();
+        for (start, _, o) in &splices {
+            let Some(&k) = show_at.get(start) else { continue };
+            if matches!(o, Out::Seg(seg) if seg.moved) {
+                continue;
+            }
+            for m in &cp.scan.shows[k].marked {
+                if m.actual_text && fixed.insert(m.op) {
+                    let op = &cp.scan.ops[m.op];
+                    let (tag, props) = content::marked_parts(&cp.content, op);
+                    if let Some(p) = props.filter(|p| p.starts_with("<<")) {
+                        extra.push((op.start, op.end, Out::Parts(vec![Part::Raw(format!("/{tag} {} BDC", content::props_with(&p, m.mcid)))])));
+                    }
+                }
+            }
+        }
+        splices.extend(extra);
         splices.sort_by_key(|s| s.0);
         let appended = std::mem::take(&mut cp.appended);
         let mut out: Vec<u8> = Vec::with_capacity(cp.content.len() + 256);
@@ -2169,7 +2283,11 @@ impl<'a, 'b> Session<'a, 'b> {
                 bail!("overlapping edits");
             }
             out.extend_from_slice(&content[pos..*start]);
-            let text = self.render_out(cp, o)?;
+            let marked: Vec<content::Marked> = match (o, show_at.get(start)) {
+                (Out::Seg(_), Some(&k)) => cp.scan.shows[k].marked.iter().filter(|m| m.in_text).cloned().collect(),
+                _ => Vec::new(),
+            };
+            let text = if marked.is_empty() { self.render_out(cp, o)? } else { self.render_seg_marked(cp, o, &marked, &content)? };
             if !text.is_empty() {
                 // Operators written right after another token need a separator.
                 out.push(b' ');
@@ -2186,6 +2304,21 @@ impl<'a, 'b> Session<'a, 'b> {
             }
             for o in &appended {
                 let text = self.render_out(cp, o)?;
+                // Tagged pages: new text is a paragraph of the structure,
+                // boxes and pictures are artifacts.
+                let text = match o {
+                    _ if !cp.tagged => text,
+                    Out::Block(seg) => {
+                        let n = cp.next_mcid;
+                        cp.next_mcid += 1;
+                        cp.fresh.push(n);
+                        let body = self.render_runs(cp, seg)?;
+                        let deco = render_deco(seg);
+                        let deco = if deco.is_empty() { String::new() } else { format!("/Artifact BMC q {deco}Q EMC\n") };
+                        format!("/P <</MCID {n}>> BDC q BT {body}ET Q EMC\n{deco}")
+                    }
+                    _ => format!("/Artifact BMC {text} EMC\n"),
+                };
                 out.extend_from_slice(text.as_bytes());
             }
         }
@@ -2319,8 +2452,8 @@ fn image_stream(mut dict: Dictionary, img: &image::DynamicImage, jpeg: bool) -> 
 }
 
 /// Adds an image file to the document as an image XObject; returns it and its size in pixels.
-fn add_image_file(doc: &mut lopdf::Document, file: &Path) -> anyhow::Result<(ObjectId, (u32, u32))> {
-    let (mut stream, mask, size) = load_image_file(file)?;
+fn add_image_file(doc: &mut lopdf::Document, file: &Path, flatten: bool) -> anyhow::Result<(ObjectId, (u32, u32))> {
+    let (mut stream, mask, size) = load_image_file(file, flatten)?;
     if let Some(mask) = mask {
         let mid = doc.add_object(mask);
         stream.dict.set("SMask", mid);
@@ -2329,9 +2462,19 @@ fn add_image_file(doc: &mut lopdf::Document, file: &Path) -> anyhow::Result<(Obj
 }
 
 /// An image file as an image XObject (and its soft mask), and its size in pixels.
-fn load_image_file(file: &Path) -> anyhow::Result<(Stream, Option<Stream>, (u32, u32))> {
+/// With `flatten`, transparent pictures are put on white (no soft mask).
+fn load_image_file(file: &Path, flatten: bool) -> anyhow::Result<(Stream, Option<Stream>, (u32, u32))> {
     let bytes = std::fs::read(file).with_context(|| format!("could not read {}", file.display()))?;
-    let img = image::load_from_memory(&bytes).with_context(|| format!("{} is not a picture this program can read", file.display()))?;
+    let mut img = image::load_from_memory(&bytes).with_context(|| format!("{} is not a picture this program can read", file.display()))?;
+    if flatten && img.color().has_alpha() {
+        let mut rgb = image::RgbImage::new(img.width(), img.height());
+        for (x, y, p) in img.to_rgba8().enumerate_pixels() {
+            let a = p.0[3] as u32;
+            let mix = |c: u8| ((c as u32 * a + 255 * (255 - a)) / 255) as u8;
+            rgb.put_pixel(x, y, image::Rgb([mix(p.0[0]), mix(p.0[1]), mix(p.0[2])]));
+        }
+        img = image::DynamicImage::ImageRgb8(rgb);
+    }
     let (w, h) = (img.width(), img.height());
     let is_jpeg = bytes.starts_with(&[0xFF, 0xD8]);
     let mut dict = Dictionary::new();

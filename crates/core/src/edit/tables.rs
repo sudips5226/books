@@ -274,7 +274,7 @@ impl Session<'_, '_> {
             };
             let tz = (width > room && room > 0.0).then(|| (room / width).max(0.5));
             let run = SegRun { font: Some(font), size, color: Some(o.color), render: Some(0), tz, tm: Some(m), items: pieces.into_iter().map(Item::Piece).collect(), ..Default::default() };
-            plan.containers[c].appended.push(Out::Block(Segment { prefix: String::new(), reset: true, runs: vec![run], resume: String::new() }));
+            plan.containers[c].appended.push(Out::Block(Segment { prefix: String::new(), reset: true, runs: vec![run], resume: String::new(), moved: false }));
         }
         Ok(())
     }

@@ -805,6 +805,15 @@ pub(crate) fn embed_fallback(doc: &mut lopdf::Document, fb: &mut Fallback) -> an
     let _ = to_unicode.compress();
     let glyph_bytes: Vec<u8> = order.iter().flat_map(|g| g.to_be_bytes()).collect();
     let text_joined = texts.join("\u{1f}");
+    // The CIDs in the subset (PDF/A-1 requires the set; it is correct for any PDF).
+    let max_cid = fb.map.values().copied().max().unwrap_or(0) as usize;
+    let mut bits = vec![0u8; max_cid / 8 + 1];
+    bits[0] |= 0x80;
+    for cid in fb.map.values() {
+        bits[*cid as usize / 8] |= 0x80 >> (*cid as usize % 8);
+    }
+    let mut cidset = Stream::new(Dictionary::new(), bits);
+    let _ = cidset.compress();
 
     if let Some(id) = existing {
         let (desc_id, fd_id) = {
@@ -815,9 +824,11 @@ pub(crate) fn embed_fallback(doc: &mut lopdf::Document, fb: &mut Fallback) -> an
         };
         let file_id = doc.add_object(file);
         let tu_id = doc.add_object(to_unicode);
+        let cidset_id = doc.add_object(cidset);
         if let Some(fd) = fd_id {
             let fdd = doc.get_dictionary_mut(fd)?;
             fdd.set(if cff { "FontFile3" } else { "FontFile2" }, file_id);
+            fdd.set("CIDSet", cidset_id);
             fdd.set("FontName", Object::Name(base.clone().into_bytes()));
         }
         if let Some(desc) = desc_id {
@@ -866,6 +877,7 @@ pub(crate) fn embed_fallback(doc: &mut lopdf::Document, fb: &mut Fallback) -> an
     fd.set("CapHeight", scale(face.capital_height().unwrap_or(face.ascender()) as f64));
     fd.set("StemV", if face.is_bold() { 140i64 } else { 80i64 });
     fd.set(if cff { "FontFile3" } else { "FontFile2" }, file_id);
+    fd.set("CIDSet", doc.add_object(cidset));
     let fd_id = doc.add_object(fd);
     let mut info = Dictionary::new();
     info.set("Registry", Object::string_literal("Adobe"));

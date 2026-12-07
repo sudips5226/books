@@ -321,7 +321,7 @@ impl Session<'_, '_> {
                             r
                         })
                         .collect();
-                    plan.containers[c0].appended.push(Out::Block(Segment { prefix: String::new(), reset: true, runs, resume: String::new() }));
+                    plan.containers[c0].appended.push(Out::Block(Segment { prefix: String::new(), reset: true, runs, resume: String::new(), moved: false }));
                 }
             }
         }
