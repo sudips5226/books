@@ -267,6 +267,181 @@ fn dictionary_for(lang: &str, installed: &[(String, PathBuf)]) -> Option<PathBuf
         .map(|(_, p)| p.clone())
 }
 
+/// The user's own words, one per line, added with "Add to dictionary":
+/// `$XDG_CONFIG_HOME/pdf2word/words.txt` (Linux), `%APPDATA%\pdf2word\words.txt`
+/// (Windows), `~/Library/Application Support/pdf2word/words.txt` (macOS), or
+/// `PDF2WORD_PERSONAL_WORDS`.
+pub fn personal_words_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("PDF2WORD_PERSONAL_WORDS") {
+        return Some(PathBuf::from(p));
+    }
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    }?;
+    Some(base.join("pdf2word").join("words.txt"))
+}
+
+fn personal_words() -> Vec<String> {
+    personal_words_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// A spell checker for text being typed: dictionaries are loaded once per
+/// language and kept, with the user's own words and the words ignored in
+/// this session.
+pub struct Speller {
+    installed: Vec<(String, PathBuf)>,
+    dicts: HashMap<String, Option<spellbook::Dictionary>>,
+    ignored: std::collections::HashSet<String>,
+    personal: Vec<String>,
+}
+
+impl Default for Speller {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Speller {
+    pub fn new() -> Speller {
+        Speller { installed: dictionaries(), dicts: HashMap::new(), ignored: Default::default(), personal: personal_words() }
+    }
+
+    /// The language to check a text in: detected when it is long enough to
+    /// tell, else `fallback` (or English).
+    pub fn language_of(text: &str, fallback: Option<&str>) -> String {
+        (text.chars().count() >= 40)
+            .then(|| super::typeset::iso_language_of(text).map(|c| String::from_utf8_lossy(c).into_owned()))
+            .flatten()
+            .or_else(|| fallback.map(str::to_string))
+            .unwrap_or_else(|| "en".into())
+    }
+
+    fn dict(&mut self, lang: &str) -> Option<&spellbook::Dictionary> {
+        let installed = &self.installed;
+        let personal = &self.personal;
+        self.dicts
+            .entry(lang.to_string())
+            .or_insert_with(|| {
+                let dic = dictionary_for(lang, installed)?;
+                let aff = std::fs::read_to_string(dic.with_extension("aff")).ok()?;
+                let dic = std::fs::read_to_string(&dic).ok()?;
+                let mut d = spellbook::Dictionary::new(&aff, &dic).ok()?;
+                for w in personal {
+                    let _ = d.add(w);
+                }
+                Some(d)
+            })
+            .as_ref()
+    }
+
+    /// Whether a dictionary is installed for the language.
+    pub fn has_dictionary(&mut self, lang: &str) -> bool {
+        self.dict(lang).is_some()
+    }
+
+    fn known(&mut self, lang: &str, w: &str) -> bool {
+        let lower = w.to_lowercase();
+        if self.ignored.contains(&lower) {
+            return true;
+        }
+        let plain = w.replace('’', "'");
+        self.dict(lang).is_none_or(|d| d.check(&plain))
+    }
+
+    /// The words of `text` the dictionary does not know, as char ranges.
+    /// `skip(start, end)` can exempt more words (parts of formulas).
+    pub fn unknown_words_with(&mut self, text: &str, lang: &str, mut skip: impl FnMut(usize, usize) -> bool) -> Vec<(usize, usize)> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = Vec::new();
+        for (s, e, w) in words(text) {
+            if skip_word(&w, &chars, s, e) || skip(s, e) {
+                continue;
+            }
+            if !self.known(lang, &w) {
+                out.push((s, e));
+            }
+        }
+        out
+    }
+
+    /// The words of `text` the dictionary does not know, as char ranges.
+    pub fn unknown_words(&mut self, text: &str, lang: &str) -> Vec<(usize, usize)> {
+        self.unknown_words_with(text, lang, |_, _| false)
+    }
+
+    /// Up to eight words the dictionary suggests instead of `word`.
+    pub fn suggest(&mut self, word: &str, lang: &str) -> Vec<String> {
+        let word = word.replace('’', "'");
+        let Some(d) = self.dict(lang) else { return Vec::new() };
+        // Two letters typed the wrong way round ("teh", "reveiw") is the
+        // commonest slip: those words come first.
+        let chars: Vec<char> = word.chars().collect();
+        let mut out: Vec<String> = Vec::new();
+        // The first letter is usually right: swaps after it come first.
+        for i in (1..chars.len().saturating_sub(1)).chain(0..1.min(chars.len().saturating_sub(1))) {
+            if chars[i] == chars[i + 1] {
+                continue;
+            }
+            let mut c = chars.clone();
+            c.swap(i, i + 1);
+            // Keep a capital first letter at the front.
+            if i == 0 && c[1].is_uppercase() && c[0].is_lowercase() {
+                c[0] = c[0].to_uppercase().next().unwrap_or(c[0]);
+                c[1] = c[1].to_lowercase().next().unwrap_or(c[1]);
+            }
+            let w: String = c.into_iter().collect();
+            if !out.contains(&w) && d.check(&w) {
+                out.push(w);
+            }
+        }
+        let mut more = Vec::new();
+        d.suggest(&word, &mut more);
+        for w in more {
+            if !out.contains(&w) {
+                out.push(w);
+            }
+        }
+        out.truncate(8);
+        out
+    }
+
+    /// Stops flagging `word` in this session.
+    pub fn ignore(&mut self, word: &str) {
+        self.ignored.insert(word.to_lowercase());
+    }
+
+    /// Adds `word` to the user's word list (kept for later sessions) and to
+    /// the loaded dictionaries.
+    pub fn add_to_dictionary(&mut self, word: &str) -> anyhow::Result<()> {
+        let word = word.trim();
+        if word.is_empty() || word.contains(char::is_whitespace) {
+            anyhow::bail!("not a single word: {word:?}");
+        }
+        if let Some(path) = personal_words_path() {
+            if !self.personal.iter().any(|w| w == word) {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+                writeln!(f, "{word}")?;
+            }
+        }
+        self.personal.push(word.to_string());
+        for d in self.dicts.values_mut().flatten() {
+            let _ = d.add(word);
+        }
+        Ok(())
+    }
+}
+
 /// Words of a text: (char start, char end, word). Letters, with apostrophes
 /// inside words; hyphenated words are checked part by part.
 fn words(text: &str) -> Vec<(usize, usize, String)> {
@@ -353,9 +528,10 @@ fn touches_script(a: &super::Analysis, src: &[super::objects::Src], s: usize, e:
 pub fn spell_check(input: &Path, password: Option<&str>, page: Option<usize>, ignore: &[String], pdfium_path: Option<&Path>) -> anyhow::Result<SpellCheck> {
     let pdfium = crate::load_pdfium(pdfium_path)?;
     let document = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
-    let installed = dictionaries();
-    let ignore: std::collections::HashSet<String> = ignore.iter().map(|w| w.to_lowercase()).collect();
-    let mut dicts: HashMap<String, Option<spellbook::Dictionary>> = HashMap::new();
+    let mut speller = Speller::new();
+    for w in ignore {
+        speller.ignore(w);
+    }
     let mut out = SpellCheck::default();
     let mut pages: Vec<(usize, super::Analysis)> = Vec::new();
     for (i, p) in document.pages().iter().enumerate() {
@@ -366,42 +542,21 @@ pub fn spell_check(input: &Path, password: Option<&str>, page: Option<usize>, ig
     }
     // The document's language, for paragraphs too short to tell.
     let sample: String = pages.iter().flat_map(|(_, a)| a.paras.iter().map(|p| p.text.as_str())).take(200).collect::<Vec<_>>().join(" ");
-    let doc_lang = super::typeset::iso_language_of(&sample).map(|c| String::from_utf8_lossy(c).into_owned()).unwrap_or_else(|| "en".into());
-    let mut cache: HashMap<(String, String), Option<Vec<String>>> = HashMap::new();
+    let doc_lang = Speller::language_of(&sample, None);
+    let mut cache: HashMap<(String, String), Vec<String>> = HashMap::new();
     for (page, a) in &pages {
         for (pi, para) in a.paras.iter().enumerate() {
-            let lang = if para.text.chars().count() >= 40 { super::typeset::iso_language_of(&para.text).map(|c| String::from_utf8_lossy(c).into_owned()) } else { None }.unwrap_or_else(|| doc_lang.clone());
-            let dict = dicts.entry(lang.clone()).or_insert_with(|| {
-                let dic = dictionary_for(&lang, &installed)?;
-                let aff = std::fs::read_to_string(dic.with_extension("aff")).ok()?;
-                let dic = std::fs::read_to_string(&dic).ok()?;
-                spellbook::Dictionary::new(&aff, &dic).ok()
-            });
-            let Some(dict) = dict.as_ref() else {
+            let lang = Speller::language_of(&para.text, Some(&doc_lang));
+            if !speller.has_dictionary(&lang) {
                 if !out.missing_dictionaries.contains(&lang) {
                     out.missing_dictionaries.push(lang.clone());
                 }
                 continue;
-            };
+            }
             let chars: Vec<char> = para.text.chars().collect();
-            for (s, e, w) in words(&para.text) {
-                if skip_word(&w, &chars, s, e)
-                    || ignore.contains(&w.to_lowercase())
-                    || touches_script(a, &para.src, s, e)
-                {
-                    continue;
-                }
-                let w_plain = w.replace('’', "'");
-                let verdict = cache.entry((lang.clone(), w_plain.clone())).or_insert_with(|| {
-                    if dict.check(&w_plain) {
-                        return None;
-                    }
-                    let mut sugg = Vec::new();
-                    dict.suggest(&w_plain, &mut sugg);
-                    sugg.truncate(8);
-                    Some(sugg)
-                });
-                let Some(suggestions) = verdict.clone() else { continue };
+            for (s, e) in speller.unknown_words_with(&para.text, &lang, |s, e| touches_script(a, &para.src, s, e)) {
+                let w: String = chars[s..e].iter().collect();
+                let suggestions = cache.entry((lang.clone(), w.clone())).or_insert_with(|| speller.suggest(&w, &lang)).clone();
                 let b = s.saturating_sub(30);
                 let ee = (e + 30).min(chars.len());
                 out.misspellings.push(Misspelling {
@@ -411,7 +566,7 @@ pub fn spell_check(input: &Path, password: Option<&str>, page: Option<usize>, ig
                         start: s,
                         end: e,
                         before: chars[b..s].iter().collect(),
-                        found: w.clone(),
+                        found: w,
                         after: chars[e..ee].iter().collect(),
                         captures: Vec::new(),
                     },

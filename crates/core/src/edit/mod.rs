@@ -47,7 +47,7 @@ pub use annots::{annotation_texts, AnnotItem, AnnotKind};
 pub use conform::{document_status, DocumentStatus};
 pub use history::History;
 pub use quality::{check_edits, EditQuality, PageQuality};
-pub use search::{dictionaries, spell_check, Misspelling, SpellCheck, StyleFilter};
+pub use search::{dictionaries, personal_words_path, spell_check, Misspelling, SpellCheck, Speller, StyleFilter};
 pub use tables::{TableCell, TableInfo};
 
 use crate::extract::PageTransform;

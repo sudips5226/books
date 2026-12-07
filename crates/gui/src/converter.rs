@@ -240,6 +240,23 @@ pub mod qobject {
         #[cxx_name = "checkSpelling"]
         fn check_spelling(self: Pin<&mut Converter>);
 
+        /// The words of `text` (being typed) the dictionary does not know:
+        /// JSON array of `[start, end]` in UTF-16 positions.
+        #[qinvokable]
+        #[cxx_name = "spellMarks"]
+        fn spell_marks(self: Pin<&mut Converter>, text: &QString) -> QString;
+
+        /// Words the dictionary suggests instead of `word` (JSON array).
+        #[qinvokable]
+        #[cxx_name = "spellSuggest"]
+        fn spell_suggest(self: Pin<&mut Converter>, word: &QString) -> QString;
+
+        /// Stops marking `word` in this session, or (`remember`) adds it
+        /// to the user's dictionary.
+        #[qinvokable]
+        #[cxx_name = "spellAccept"]
+        fn spell_accept(self: Pin<&mut Converter>, word: &QString, remember: bool);
+
         /// Says which characters of `text` the font of run `index` lacks (in `glyphHint`).
         #[qinvokable]
         #[cxx_name = "checkGlyphs"]
@@ -475,6 +492,10 @@ pub struct ConverterRust {
     annots: Vec<pdf2word_core::edit::AnnotItem>,
     /// Notes of the edit shown as a preview (kept when it is applied).
     preview_notes: Vec<String>,
+    /// Spell checker for text being typed, loaded on first use.
+    speller: Option<pdf2word_core::edit::Speller>,
+    /// Language of the shown page's text, for short pieces being typed.
+    page_lang: Option<String>,
     /// Pages whose outlines are recognised (file, page).
     ocr_pages: std::collections::HashSet<(PathBuf, i32)>,
     /// Search results and the version they were found in.
@@ -642,6 +663,8 @@ impl Default for ConverterRust {
             preview_edit: None,
             annots: Vec::new(),
             preview_notes: Vec::new(),
+            speller: None,
+            page_lang: None,
             queued_preview: None,
             goto_after_edit: None,
             render_gen: 0,
@@ -1535,6 +1558,9 @@ impl qobject::Converter {
             .collect();
         let v = json!({ "w": pt.width, "h": pt.height, "outlined": pt.outlined_shapes, "recognised": !self.rust().outlined.is_empty(), "items": items,
             "paragraphs": paras, "images": images, "tables": tables, "cells": cells, "annots": annots });
+        // The page's language, for checking short pieces being typed.
+        let sample: String = self.runs().iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
+        self.as_mut().rust_mut().page_lang = (sample.chars().count() >= 40).then(|| pdf2word_core::edit::Speller::language_of(&sample, None));
         self.as_mut().set_page_text_json(QString::from(&v.to_string()));
     }
 
@@ -1977,6 +2003,47 @@ impl qobject::Converter {
                 }
             });
         });
+    }
+
+    fn speller(self: Pin<&mut Self>) -> (&mut pdf2word_core::edit::Speller, Option<String>) {
+        let r = self.rust_mut().get_mut();
+        let lang = r.page_lang.clone();
+        (r.speller.get_or_insert_with(pdf2word_core::edit::Speller::new), lang)
+    }
+
+    pub fn spell_marks(self: Pin<&mut Self>, text: &QString) -> QString {
+        let text = text.to_string();
+        let (speller, page_lang) = self.speller();
+        let lang = pdf2word_core::edit::Speller::language_of(&text, page_lang.as_deref());
+        // Char positions to the UTF-16 positions of QML strings.
+        let mut u16_at = Vec::with_capacity(text.len() + 1);
+        let mut n = 0;
+        for c in text.chars() {
+            u16_at.push(n);
+            n += c.len_utf16();
+        }
+        u16_at.push(n);
+        let marks: Vec<[usize; 2]> = speller.unknown_words(&text, &lang).into_iter().map(|(s, e)| [u16_at[s], u16_at[e]]).collect();
+        QString::from(&serde_json::to_string(&marks).unwrap_or_default())
+    }
+
+    pub fn spell_suggest(self: Pin<&mut Self>, word: &QString) -> QString {
+        let word = word.to_string();
+        let (speller, page_lang) = self.speller();
+        let lang = page_lang.unwrap_or_else(|| "en".into());
+        QString::from(&serde_json::to_string(&speller.suggest(&word, &lang)).unwrap_or_default())
+    }
+
+    pub fn spell_accept(mut self: Pin<&mut Self>, word: &QString, remember: bool) {
+        let word = word.to_string();
+        let (speller, _) = self.as_mut().speller();
+        if !remember {
+            speller.ignore(&word);
+            return;
+        }
+        if let Err(e) = speller.add_to_dictionary(&word) {
+            self.as_mut().set_status(QString::from(&format!("Could not add “{word}” to the dictionary: {e:#}")));
+        }
     }
 
     pub fn check_glyphs(mut self: Pin<&mut Self>, index: i32, text: &QString) {

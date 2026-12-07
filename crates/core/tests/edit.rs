@@ -1593,3 +1593,28 @@ fn spell_check_skips_formulas_with_raised_or_lowered_text() {
         "{words:?}"
     );
 }
+
+#[test]
+fn speller_flags_typed_words_and_learns_new_ones() {
+    use pdf2word_core::edit::Speller;
+    if pdf2word_core::edit::dictionaries().is_empty() {
+        return;
+    }
+    let words = tmp("personal-words.txt");
+    let _ = std::fs::remove_file(&words);
+    std::env::set_var("PDF2WORD_PERSONAL_WORDS", &words);
+    let mut sp = Speller::new();
+    let text = "We will recieve the Zorblat pakage on 3 May, see www.example.com.";
+    let found: Vec<String> = sp.unknown_words(text, "en").into_iter().map(|(s, e)| text.chars().skip(s).take(e - s).collect()).collect();
+    assert_eq!(found, ["recieve", "Zorblat", "pakage"]);
+    assert!(sp.suggest("recieve", "en").iter().any(|w| w == "receive"));
+    assert_eq!(sp.suggest("Teh", "en")[0], "The");
+    assert_eq!(sp.suggest("reveiw", "en")[0], "review");
+    sp.ignore("pakage");
+    sp.add_to_dictionary("Zorblat").unwrap();
+    assert_eq!(sp.unknown_words(text, "en"), [(8, 15)]);
+    // A new session knows the added word, not the ignored one.
+    let mut again = Speller::new();
+    assert_eq!(again.unknown_words(text, "en").len(), 2);
+    assert_eq!(std::fs::read_to_string(&words).unwrap().trim(), "Zorblat");
+}

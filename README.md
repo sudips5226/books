@@ -224,6 +224,11 @@ whole words, as a regular expression, or only in bold, italic, a font or a
 size) to tick before replacing, and can give the replacement its own look
 (bold, italic, underlined, coloured); **Check spelling** lists the words the
 installed Hunspell dictionaries do not know, each with suggestions to click.
+While you type, in a line or a paragraph, unknown words get a wavy red
+underline: right-click one for suggestions (a swapped pair of letters, as in
+"teh", comes first), to ignore it for the session or to add it to your
+dictionary (kept in `words.txt` in the app's settings folder; **Mark while
+typing** in Find and replace turns the underlines off).
 While a line is edited, characters its font lacks are named with the font
 that will show them. After each edit the page is compared with how it was, in the background so
 the next edit is not held up: if anything outside the edited text changed,
@@ -332,8 +337,11 @@ start and end of the line are kept as they were too.
   `~/Library/Spelling`, a `dictionaries` folder next to the program, or
   `PDF2WORD_DICTIONARIES`), skipping abbreviations, names in mixed case,
   numbers, addresses and the letters of formulas (a word touching raised or
-  lowered smaller text, like the "mc" of "E = mc²"), and returns matches with suggestions that
-  `replace_matches()` applies.
+  lowered smaller text, like the "mc" of "E = mc²"), and the user's own words
+  (`personal_words_path()`), and returns matches with suggestions that
+  `replace_matches()` applies. `Speller` checks text being typed: it keeps
+  the dictionaries loaded, returns the unknown words of a string, suggests
+  replacements, and ignores or learns words.
 * **Joining and splitting paragraphs.** A paragraph edit rewraps exactly
   the lines whose objects it is given: the objects of two paragraphs join
   them into one, the objects of some lines of a paragraph split those lines

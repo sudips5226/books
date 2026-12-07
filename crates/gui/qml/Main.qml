@@ -28,6 +28,10 @@ ApplicationWindow {
     property bool redactMode: false
     // Edit whole paragraphs instead of single lines.
     property bool paragraphMode: false
+    // Words the dictionary does not know are underlined in the editors.
+    property bool spellAsYouType: true
+    // Counts words ignored or added, so the marks are checked again.
+    property int spellingLearned: 0
     // Runs selected with Ctrl/Shift-click.
     property var selection: []
     // Copied runs with their look, for pasting with formatting.
@@ -536,6 +540,13 @@ ApplicationWindow {
                 }
             }
             RowLayout {
+                CheckBox {
+                    text: "Mark while typing"
+                    checked: window.spellAsYouType
+                    onToggled: window.spellAsYouType = checked
+                    ToolTip.text: "Underline unknown words in the text being edited; right-click one for suggestions"
+                    ToolTip.visible: hovered
+                }
                 CheckBox { id: matchCase; text: "Match case" }
                 CheckBox { id: wholeWord; text: "Whole words" }
                 CheckBox {
@@ -1001,6 +1012,76 @@ ApplicationWindow {
                         z: 16
                     }
 
+                    // Wavy red lines under the words of an editor (`parent`, a TextInput
+                    // or TextEdit) the dictionary does not know, checked a moment after
+                    // typing stops; right-click one for suggestions.
+                    component SpellMarks: Item {
+                        id: sm
+                        // The editor's plain text, in its own positions.
+                        property string plain: ""
+                        property bool active: true
+                        property var marks: []
+                        signal replaced()
+                        anchors.fill: parent
+                        onPlainChanged: spellTimer.restart()
+                        onActiveChanged: spellTimer.restart()
+                        Timer {
+                            id: spellTimer
+                            interval: 300
+                            onTriggered: sm.marks = sm.active && window.spellAsYouType && sm.plain.length > 0 ? JSON.parse(conv.spellMarks(sm.plain)) : []
+                        }
+                        Connections {
+                            target: window
+                            function onSpellAsYouTypeChanged() { spellTimer.restart() }
+                            function onSpellingLearnedChanged() { spellTimer.restart() }
+                        }
+                        function markAt(pos) {
+                            for (var i = 0; i < marks.length; i++)
+                                if (pos >= marks[i][0] && pos <= marks[i][1]) return marks[i]
+                            return null
+                        }
+                        function replace(m, word) {
+                            var t = sm.parent
+                            t.remove(m[0], m[1])
+                            t.insert(m[0], word)
+                            t.cursorPosition = m[0] + word.length
+                            sm.replaced()
+                        }
+                        Repeater {
+                            model: sm.marks
+                            delegate: Canvas {
+                                // Read the layout again when it changes (font, size, wrapping).
+                                readonly property rect a: { sm.parent.contentWidth; sm.parent.contentHeight; sm.parent.width; return sm.parent.positionToRectangle(modelData[0]) }
+                                readonly property rect b: { sm.parent.contentWidth; sm.parent.contentHeight; sm.parent.width; return sm.parent.positionToRectangle(modelData[1]) }
+                                visible: Math.abs(a.y - b.y) < 1 && Math.abs(b.x - a.x) > 1
+                                x: Math.min(a.x, b.x)
+                                y: a.y + a.height - 2
+                                width: Math.abs(b.x - a.x)
+                                height: 3
+                                onWidthChanged: requestPaint()
+                                onPaint: {
+                                    var c = getContext("2d")
+                                    c.reset()
+                                    c.strokeStyle = "#e0201b"
+                                    c.lineWidth = 1
+                                    c.beginPath()
+                                    c.moveTo(0, 2)
+                                    for (var px = 0; px <= width; px += 2) c.lineTo(px, px % 4 === 0 ? 2.5 : 0.5)
+                                    c.stroke()
+                                }
+                            }
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            acceptedButtons: Qt.RightButton
+                            onPressed: (mouse) => {
+                                var m = sm.markAt(sm.parent.positionAt(mouse.x, mouse.y))
+                                if (!m) { mouse.accepted = false; return }
+                                spellMenu.show(sm, m, mapToItem(Overlay.overlay, mouse.x, mouse.y))
+                            }
+                        }
+                    }
+
                     // A paragraph is edited in place too: its text, rewrapped at the
                     // paragraph's width, over the paragraph; the rest of the page
                     // shows the live preview (text moved down, flowed on).
@@ -1037,6 +1118,11 @@ ApplicationWindow {
                                 return al === "right" ? Text.AlignRight : al === "center" ? Text.AlignHCenter : al === "justify" ? Text.AlignJustify : Text.AlignLeft
                             }
                             onTextChanged: if (!editor.rendering) editor.syncPlain()
+                            SpellMarks {
+                                id: paraSpell
+                                plain: editor.plain
+                                active: inPlacePara.visible
+                            }
                             Keys.onEscapePressed: window.closeEditor(true)
                             Keys.onReturnPressed: (event) => {
                                 if (event.modifiers & Qt.ControlModifier) editor.apply(-1); else event.accepted = false
@@ -1089,6 +1175,11 @@ ApplicationWindow {
                             selectionColor: Qt.rgba(window.accent.r, window.accent.g, window.accent.b, 0.35)
                             selectedTextColor: color
                             onTextEdited: { lineField.text = text; editor.schedulePreview() }
+                            SpellMarks {
+                                plain: inPlaceInput.text
+                                active: inPlace.visible
+                                onReplaced: { lineField.text = inPlaceInput.text; editor.schedulePreview() }
+                            }
                             onAccepted: editor.apply(-1)
                             Keys.onEscapePressed: window.closeEditor(true)
                             Keys.onTabPressed: editor.apply(window.editIndex + 1 < window.textItems.length ? window.editIndex + 1 : -1)
@@ -2600,6 +2691,53 @@ ApplicationWindow {
 
     // Test hooks: PDF2WORD_SCREENSHOT=file.png saves the window and quits;
     // with PDF2WORD_AUTOCONVERT=1 the queue is converted first.
+    // Suggestions for a word underlined by SpellMarks.
+    Popup {
+        id: spellMenu
+        property var marks: null
+        property var mark: null
+        property string word: ""
+        property var words: []
+        parent: Overlay.overlay
+        padding: 4
+        function show(marks, mark, at) {
+            spellMenu.marks = marks
+            spellMenu.mark = mark
+            word = marks.plain.substring(mark[0], mark[1])
+            words = JSON.parse(conv.spellSuggest(word))
+            x = Math.min(at.x, window.width - 220)
+            y = Math.min(at.y + 4, window.height - 40 - 30 * (words.length + 3))
+            open()
+        }
+        function pick(w) { close(); marks.replace(mark, w) }
+        function accept(remember) {
+            close()
+            conv.spellAccept(word, remember)
+            window.spellingLearned++
+        }
+        ColumnLayout {
+            spacing: 0
+            Repeater {
+                model: spellMenu.words
+                ItemDelegate {
+                    Layout.fillWidth: true
+                    text: modelData
+                    font.bold: true
+                    onClicked: spellMenu.pick(modelData)
+                }
+            }
+            Label {
+                visible: spellMenu.words.length === 0
+                text: "No suggestions"
+                color: "#6b7280"
+                padding: 8
+            }
+            MenuSeparator { Layout.fillWidth: true }
+            ItemDelegate { Layout.fillWidth: true; text: "Ignore “" + spellMenu.word + "”"; onClicked: spellMenu.accept(false) }
+            ItemDelegate { Layout.fillWidth: true; text: "Add to dictionary"; onClicked: spellMenu.accept(true) }
+        }
+    }
+
     function screenshot() {
         window.contentItem.parent.grabToImage(function(result) {
             result.saveToFile(conv.screenshotPath)
@@ -2702,6 +2840,45 @@ ApplicationWindow {
             editor.schedulePreview()
         }
     }
+    // "typo:text" types text with mistakes into a paragraph, takes the first
+    // suggestion for the first one and opens the suggestions for the next.
+    readonly property bool typoDemo: conv.editDemo.startsWith("typo:")
+    Timer {
+        running: window.typoDemo
+        interval: 4000
+        onTriggered: {
+            window.paragraphMode = true
+            var k = 0
+            for (var i = 0; i < window.paragraphs.length; i++)
+                if (window.paragraphs[i].lines > window.paragraphs[k].lines) k = i
+            window.openEditor(k)
+            paraField.insert(0, conv.editDemo.substring(5) + " ")
+        }
+    }
+    Timer {
+        running: window.typoDemo
+        interval: 6000
+        onTriggered: {
+            var sm = paraSpell
+            if (sm.marks.length > 0) {
+                var r = paraField.positionToRectangle(sm.marks[0][0] + 1)
+                spellMenu.show(sm, sm.marks[0], paraField.mapToItem(Overlay.overlay, r.x, r.y + r.height))
+            }
+        }
+    }
+    Timer {
+        running: window.typoDemo
+        interval: 8000
+        onTriggered: {
+            spellMenu.pick(spellMenu.words[0])
+            var sm = paraSpell
+            sm.marks = JSON.parse(conv.spellMarks(sm.plain))
+            if (sm.marks.length > 0) {
+                var r = paraField.positionToRectangle(sm.marks[0][0] + 1)
+                spellMenu.show(sm, sm.marks[0], paraField.mapToItem(Overlay.overlay, r.x, r.y + r.height))
+            }
+        }
+    }
     // "clip:" copies two lines, pastes them lower down and nudges them right.
     readonly property bool clipDemo: conv.editDemo.startsWith("clip:")
     Timer {
@@ -2721,6 +2898,8 @@ ApplicationWindow {
     }
     // "rich:" formats part of the longest paragraph and centres it.
     readonly property bool richDemo: conv.editDemo.startsWith("rich:")
+    // The demos above; any other text is the plain replace-and-edit demo.
+    readonly property bool namedDemo: conv.editDemo === "ocr" || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo):/.test(conv.editDemo)
     Timer {
         running: window.richDemo
         interval: 4000
@@ -2798,7 +2977,7 @@ ApplicationWindow {
         onTriggered: window.openEditor(window.textItems.length - 1)
     }
     Timer {
-        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo && !window.boxDemo && !window.narrowDemo && !window.richDemo && !window.clipDemo && !window.formDemo && !window.joinDemo && !window.spellDemo && !window.regexDemo && !window.inplaceDemo
+        running: conv.editDemo.length > 0 && !window.namedDemo
         interval: 4000
         onTriggered: conv.editRun(0, conv.editDemo, true, "{}")
     }
@@ -2816,7 +2995,7 @@ ApplicationWindow {
         }
     }
     Timer {
-        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo && !window.boxDemo && !window.narrowDemo && !window.richDemo && !window.clipDemo && !window.formDemo && !window.joinDemo && !window.spellDemo && !window.regexDemo && !window.inplaceDemo
+        running: conv.editDemo.length > 0 && !window.namedDemo
         interval: 7500
         onTriggered: {
             if (window.textItems.length > 1) {
