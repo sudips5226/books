@@ -70,6 +70,10 @@ pub mod qobject {
         /// Named text styles (JSON array of `{name, style, format}`), kept in the settings.
         #[qproperty(QString, text_styles, cxx_name = "textStyles")]
         #[qproperty(QString, comment_author, cxx_name = "commentAuthor")]
+        #[qproperty(QString, history_json, cxx_name = "historyJson")]
+        #[qproperty(bool, auto_save, cxx_name = "autoSave")]
+        #[qproperty(QString, recoverable_json, cxx_name = "recoverableJson")]
+        #[qproperty(bool, crashed)]
         #[qproperty(QString, screenshot_path, cxx_name = "screenshotPath")]
         #[qproperty(bool, auto_convert, cxx_name = "autoConvert")]
         #[qproperty(bool, edit_mode, cxx_name = "editMode")]
@@ -450,6 +454,28 @@ pub mod qobject {
         #[cxx_name = "saveEditedPdf"]
         fn save_edited_pdf(self: Pin<&mut Converter>, url: &QUrl);
 
+        /// Goes to the version of the selected file with `applied` edits
+        /// applied (0: as it was opened), undoing or redoing in one step.
+        #[qinvokable]
+        #[cxx_name = "goToVersion"]
+        fn go_to_version(self: Pin<&mut Converter>, applied: i32);
+
+        /// Opens files with edits left from earlier runs (`paths`: JSON list),
+        /// with their edits.
+        #[qinvokable]
+        #[cxx_name = "recoverFiles"]
+        fn recover_files(self: Pin<&mut Converter>, paths: &QString);
+
+        /// Forgets the edits left from earlier runs for `paths` (JSON list).
+        #[qinvokable]
+        #[cxx_name = "discardRecoverable"]
+        fn discard_recoverable(self: Pin<&mut Converter>, paths: &QString);
+
+        /// Looks again for files with edits left from earlier runs.
+        #[qinvokable]
+        #[cxx_name = "refreshRecoverable"]
+        fn refresh_recoverable(self: Pin<&mut Converter>);
+
         #[qsignal]
         fn finished(self: Pin<&mut Converter>, success: bool, message: QString);
     }
@@ -479,6 +505,8 @@ struct QueueItem {
     history: History,
     /// The current version was saved as a PDF.
     saved: Option<PathBuf>,
+    /// Where the PDF was last saved (autosave writes there).
+    saved_to: Option<PathBuf>,
 }
 
 impl QueueItem {
@@ -505,7 +533,9 @@ impl QueueItem {
             return;
         }
         let (size, mtime) = file_stamp(&self.input).unwrap_or((0, 0));
-        let v = json!({ "input": self.input.to_string_lossy(), "size": size, "mtime": mtime });
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+        let v = json!({ "input": self.input.to_string_lossy(), "size": size, "mtime": mtime,
+            "saved": self.saved.as_deref().and_then(name), "savedTo": self.saved_to.as_ref().map(|p| p.to_string_lossy()) });
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("session.json"), v.to_string());
         let _ = self.history.save();
@@ -553,6 +583,12 @@ pub struct ConverterRust {
     ocr_engine: QString,
     text_styles: QString,
     comment_author: QString,
+    history_json: QString,
+    auto_save: bool,
+    /// Files with edits not saved as PDFs, left by earlier runs (JSON list).
+    recoverable_json: QString,
+    /// The last run did not end properly.
+    crashed: bool,
     screenshot_path: QString,
     auto_convert: bool,
     edit_mode: bool,
@@ -606,6 +642,7 @@ impl Drop for ConverterRust {
         if let Some((_, path, _)) = self.preview_edit.take() {
             let _ = std::fs::remove_file(path);
         }
+        release_run_lock();
     }
 }
 
@@ -654,6 +691,79 @@ fn history_dir(input: &Path) -> PathBuf {
         input.to_string_lossy().hash(&mut h);
         std::env::temp_dir().join(format!("pdf2word-history-{:016x}", h.finish()))
     })
+}
+
+/// The folder of this program's data (sessions, the run lock).
+fn data_dir() -> Option<PathBuf> {
+    session_dir(Path::new("")).and_then(|d| d.parent().and_then(Path::parent).map(Path::to_path_buf))
+}
+
+/// The file that says a run is going on (its process id).
+fn run_lock_file() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("running.lock"))
+}
+
+/// Whether process `pid` is running.
+fn process_alive(pid: u32) -> bool {
+    if cfg!(target_os = "linux") {
+        Path::new(&format!("/proc/{pid}")).exists()
+    } else if cfg!(windows) {
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+    } else {
+        std::process::Command::new("kill").args(["-0", &pid.to_string()]).status().is_ok_and(|s| s.success())
+    }
+}
+
+/// Marks this run as going on. True when the last run ended without
+/// removing its mark (it crashed or was killed).
+fn take_run_lock() -> bool {
+    let Some(lock) = run_lock_file() else { return false };
+    let crashed = std::fs::read_to_string(&lock).ok().and_then(|t| t.trim().parse::<u32>().ok()).is_some_and(|pid| pid != std::process::id() && !process_alive(pid));
+    // Another run still going on keeps its mark.
+    let other = std::fs::read_to_string(&lock).ok().and_then(|t| t.trim().parse::<u32>().ok()).is_some_and(|pid| pid != std::process::id() && process_alive(pid));
+    if !other {
+        let _ = lock.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(&lock, std::process::id().to_string());
+    }
+    crashed
+}
+
+/// Removes this run's mark (when the program closes normally).
+pub fn release_run_lock() {
+    if let Some(lock) = run_lock_file() {
+        if std::fs::read_to_string(&lock).is_ok_and(|t| t.trim() == std::process::id().to_string()) {
+            let _ = std::fs::remove_file(lock);
+        }
+    }
+}
+
+/// Files with edits that were not saved as PDFs, kept in sessions from
+/// earlier runs (not those in `open`): `[{path, name, edits, when}]`.
+fn recoverable_sessions(open: &[PathBuf]) -> Value {
+    let Some(dir) = data_dir().map(|d| d.join("sessions")) else { return json!([]) };
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let d = entry.path();
+        let Some(v) = std::fs::read_to_string(d.join("session.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { continue };
+        let Some(input) = v.get("input").and_then(Value::as_str).map(PathBuf::from) else { continue };
+        if open.contains(&input) || !input.is_file() {
+            continue;
+        }
+        let same = file_stamp(&input).is_some_and(|(size, mtime)| v.get("size").and_then(Value::as_u64) == Some(size) && v.get("mtime").and_then(Value::as_u64) == Some(mtime));
+        let Some(h) = History::load(&input, &d).filter(|_| same) else { continue };
+        let current = h.current().file_name().map(|n| n.to_string_lossy().into_owned());
+        if h.undo_count() == 0 || v.get("saved").and_then(Value::as_str) == current.as_deref() {
+            continue;
+        }
+        let when = h.steps().iter().filter(|s| s.done).map(|s| s.time).max().unwrap_or(0);
+        out.push(json!({ "path": input.to_string_lossy(), "name": input.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            "edits": h.undo_count(), "when": when }));
+    }
+    out.sort_by_key(|v| std::cmp::Reverse(v.get("when").and_then(Value::as_u64).unwrap_or(0)));
+    Value::Array(out)
 }
 
 /// The versions kept for `input`, when the file has not changed since.
@@ -729,6 +839,10 @@ impl Default for ConverterRust {
             ocr_engine: QString::from(&format!("Tesseract {}", pdf2word_core::ocr_version())),
             text_styles: QString::from("[]"),
             comment_author: QString::from(&std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default()),
+            history_json: QString::from("[]"),
+            auto_save: false,
+            crashed: take_run_lock(),
+            recoverable_json: QString::from(&recoverable_sessions(&[]).to_string()),
             screenshot_path: QString::from(&std::env::var("PDF2WORD_SCREENSHOT").unwrap_or_default()),
             auto_convert: std::env::var_os("PDF2WORD_AUTOCONVERT").is_some(),
             edit_mode: false,
@@ -792,6 +906,7 @@ impl ConverterRust {
             "outputFolder": self.output_folder.to_string(),
             "showStructure": self.show_structure,
             "commentAuthor": self.comment_author.to_string(),
+            "autoSave": self.auto_save,
             "textStyles": serde_json::from_str::<Value>(&self.text_styles.to_string()).unwrap_or(json!([])),
         })
     }
@@ -827,6 +942,7 @@ impl ConverterRust {
         self.embed_fonts = b("embedFonts", self.embed_fonts);
         self.keep_widths = b("keepWidths", self.keep_widths);
         self.show_structure = b("showStructure", self.show_structure);
+        self.auto_save = b("autoSave", self.auto_save);
         if let Some(f) = st("outputFolder").filter(|f| Path::new(f).is_dir()) {
             self.output_folder = QString::from(&f);
         }
@@ -1129,9 +1245,12 @@ impl qobject::Converter {
             self.as_mut().set_last_output(if q.status == ItemStatus::Done { qs(&q.output) } else { QString::default() });
             self.as_mut().set_edit_count(q.edits() as i32);
             self.as_mut().set_redo_count(q.history.redo_count() as i32);
+            let steps: Vec<Value> = q.history.steps().iter().map(|st| json!({ "label": if st.label.is_empty() { "Edit" } else { st.label.as_str() }, "time": st.time, "done": st.done })).collect();
+            self.as_mut().set_history_json(QString::from(&Value::Array(steps).to_string()));
         } else {
             self.as_mut().set_edit_count(0);
             self.as_mut().set_redo_count(0);
+            self.as_mut().set_history_json(QString::from("[]"));
         }
     }
 
@@ -1156,6 +1275,11 @@ impl qobject::Converter {
         let output = output_for(&path, self.folder().as_deref());
         let history = load_session(&path);
         let restored = history.undo_count();
+        // Where it was saved, and whether the version restored is the one saved.
+        let session = std::fs::read_to_string(history_dir(&path).join("session.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
+        let current = history.current();
+        let saved = session.get("saved").and_then(Value::as_str).filter(|n| current.file_name().is_some_and(|c| c.to_string_lossy() == *n)).map(|_| current.clone());
+        let saved_to = session.get("savedTo").and_then(Value::as_str).map(PathBuf::from);
         if restored > 0 {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             self.as_mut().set_status(QString::from(&format!("{name}: {restored} edit{} from last time restored", if restored == 1 { "" } else { "s" })));
@@ -1168,7 +1292,8 @@ impl qobject::Converter {
             progress: 0.0,
             message: String::new(),
             history,
-            saved: None,
+            saved,
+            saved_to,
         });
         self.rust().queue.len() - 1
     }
@@ -1840,7 +1965,7 @@ impl qobject::Converter {
         if let Some(item) = self.as_mut().rust_mut().queue.get_mut(index) {
             // Into the file's session folder, where it outlives this run:
             // only the bytes the edit appended are kept for undo.
-            if let Err(e) = item.history.commit(&out) {
+            if let Err(e) = item.history.commit_labelled(&out, what) {
                 failed = Some(format!("{e:#}"));
                 let _ = std::fs::remove_file(&out);
             }
@@ -1852,6 +1977,9 @@ impl qobject::Converter {
         }
         for n in notes {
             self.as_mut().append_log(&format!("  ⚠ {n}"));
+        }
+        if failed.is_none() {
+            self.as_mut().auto_save_item(index);
         }
         let msg = match (&failed, notes.first()) {
             (Some(e), _) => format!("{what} could not be kept: {e}"),
@@ -2460,7 +2588,8 @@ impl qobject::Converter {
             self.as_mut().sync_queue();
             self.as_mut().refresh_page_count();
             let page = *self.preview_page();
-            self.show_page(page);
+            self.as_mut().show_page(page);
+            self.auto_save_item(i);
         }
     }
 
@@ -2489,7 +2618,8 @@ impl qobject::Converter {
             self.as_mut().sync_queue();
             self.as_mut().refresh_page_count();
             let page = *self.preview_page();
-            self.show_page(page);
+            self.as_mut().show_page(page);
+            self.auto_save_item(i);
         }
     }
 
@@ -2503,19 +2633,35 @@ impl qobject::Converter {
             self.as_mut().set_status(QString::from("Choose another file name"));
             return;
         }
+        self.save_version(source, path, false);
+    }
+
+    /// Writes version `source` of a file as the PDF `path` (in the background).
+    fn save_version(mut self: Pin<&mut Self>, source: PathBuf, path: PathBuf, auto: bool) {
         let password = opt_string(self.password());
-        self.as_mut().set_status(QString::from("Saving the PDF…"));
+        if !auto {
+            self.as_mut().set_status(QString::from("Saving the PDF…"));
+        }
         let qt_thread = self.qt_thread();
         std::thread::spawn(move || {
             // Without the earlier revisions: removed text is really gone.
-            let result = pdf2word_core::edit::compact(&source, password.as_deref(), &path, None).or_else(|_| std::fs::copy(&source, &path).map(|_| ()).map_err(anyhow::Error::from));
+            // Written beside the target first, so a failure leaves it whole.
+            let tmp = path.with_extension("pdf2word-saving");
+            let result = pdf2word_core::edit::compact(&source, password.as_deref(), &tmp, None)
+                .or_else(|_| std::fs::copy(&source, &tmp).map(|_| ()).map_err(anyhow::Error::from))
+                .and_then(|_| std::fs::rename(&tmp, &path).map_err(anyhow::Error::from));
+            if result.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
             let _ = qt_thread.queue(move |mut obj| {
                 let msg = match result {
                     Ok(()) => {
-                        if let Some(q) = obj.as_mut().rust_mut().queue.iter_mut().find(|q| q.edits() > 0 && q.source() == source) {
+                        if let Some(q) = obj.as_mut().rust_mut().queue.iter_mut().find(|q| q.history.current() == source) {
                             q.saved = Some(source.clone());
+                            q.saved_to = Some(path.clone());
+                            q.save_session();
                         }
-                        format!("Saved {}", path.display())
+                        format!("{} {}", if auto { "Saved automatically to" } else { "Saved" }, path.display())
                     }
                     Err(e) => format!("Could not save {}: {e:#}", path.display()),
                 };
@@ -2523,6 +2669,83 @@ impl qobject::Converter {
                 obj.as_mut().set_status(QString::from(&msg));
             });
         });
+    }
+
+    /// After an edit, with autosave on: writes the new version where the file
+    /// was last saved.
+    fn auto_save_item(self: Pin<&mut Self>, index: usize) {
+        if !*self.auto_save() {
+            return;
+        }
+        let Some((source, Some(to))) = self.rust().queue.get(index).map(|q| (q.history.current(), q.saved_to.clone())) else { return };
+        if to != source {
+            self.save_version(source, to, true);
+        }
+    }
+
+    pub fn go_to_version(mut self: Pin<&mut Self>, applied: i32) {
+        if *self.edit_busy() || *self.busy() {
+            return;
+        }
+        self.as_mut().drop_pending();
+        let (Ok(i), Ok(applied)) = (usize::try_from(*self.selected()), usize::try_from(applied)) else { return };
+        let result = match self.as_mut().rust_mut().queue.get_mut(i) {
+            Some(item) => item.history.go_to(applied).map(|_| {
+                item.save_session();
+                if item.status == ItemStatus::Done {
+                    item.status = ItemStatus::Waiting;
+                    item.progress = 0.0;
+                }
+            }),
+            None => return,
+        };
+        match result {
+            Err(e) => self.as_mut().set_status(QString::from(&format!("Could not go to that version: {e:#}"))),
+            Ok(()) => {
+                let msg = if applied == 0 { "Back to the file as it was opened".to_string() } else { format!("Back to the version after edit {applied}") };
+                self.as_mut().set_status(QString::from(&msg));
+                self.as_mut().sync_queue();
+                self.as_mut().refresh_page_count();
+                let page = *self.preview_page();
+                self.as_mut().show_page(page);
+                self.auto_save_item(i);
+            }
+        }
+    }
+
+    fn open_paths(&self) -> Vec<PathBuf> {
+        self.rust().queue.iter().map(|q| q.input.clone()).collect()
+    }
+
+    pub fn refresh_recoverable(mut self: Pin<&mut Self>) {
+        let v = recoverable_sessions(&self.open_paths());
+        self.as_mut().set_recoverable_json(QString::from(&v.to_string()));
+    }
+
+    pub fn recover_files(mut self: Pin<&mut Self>, paths: &QString) {
+        let list: Vec<PathBuf> = serde_json::from_str::<Vec<String>>(&paths.to_string()).unwrap_or_default().into_iter().map(PathBuf::from).filter(|p| p.is_file()).collect();
+        let mut first = None;
+        for p in list {
+            let i = self.as_mut().add_path(p);
+            first.get_or_insert(i);
+        }
+        self.as_mut().set_crashed(false);
+        self.as_mut().refresh_recoverable();
+        self.as_mut().sync_queue();
+        if let Some(i) = first {
+            self.select_item(i as i32);
+        }
+    }
+
+    pub fn discard_recoverable(mut self: Pin<&mut Self>, paths: &QString) {
+        let open = self.open_paths();
+        for p in serde_json::from_str::<Vec<String>>(&paths.to_string()).unwrap_or_default().into_iter().map(PathBuf::from) {
+            if !open.contains(&p) {
+                let _ = std::fs::remove_dir_all(history_dir(&p));
+            }
+        }
+        self.as_mut().set_crashed(false);
+        self.refresh_recoverable();
     }
 
     fn page_ops(self: Pin<&mut Self>, what: &str, ops: Vec<pdf2word_core::pages::PageOp>) {

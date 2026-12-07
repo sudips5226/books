@@ -49,7 +49,7 @@ pub use objects::{Align, ObjPath};
 pub use annots::{annotation_texts, AnnotItem, AnnotKind};
 pub use comments::{comment_summary, page_comments, CommentChange, CommentItem, CommentKind, MarkupKind, ReviewState};
 pub use conform::{document_status, DocumentStatus};
-pub use history::History;
+pub use history::{History, Step};
 pub use links::{page_links, LinkChange, LinkItem, LinkTarget};
 pub use quality::{check_edits, EditQuality, PageQuality};
 pub use trials::{edit_trials, EditTrial};

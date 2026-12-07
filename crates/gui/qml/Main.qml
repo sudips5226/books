@@ -372,6 +372,15 @@ ApplicationWindow {
     ]
 
     property bool quitting: false
+    readonly property var recoverable: JSON.parse(conv.recoverableJson || "[]")
+    readonly property var historySteps: JSON.parse(conv.historyJson || "[]")
+    function clock(t) {
+        if (!t) return ""
+        var d = new Date(t * 1000), now = new Date()
+        var hm = d.toLocaleTimeString(Qt.locale(), "HH:mm")
+        return d.toDateString() === now.toDateString() ? hm : d.toLocaleDateString(Qt.locale(), Locale.ShortFormat) + " " + hm
+    }
+    Component.onCompleted: if (conv.crashed && recoverable.length > 0 && (conv.screenshotPath.length === 0 || conv.editDemo === "recover")) recoverDialog.open()
     onClosing: (close) => {
         conv.saveSettings()
         if (!quitting && conv.unsavedFiles() > 0) {
@@ -489,6 +498,117 @@ ApplicationWindow {
         defaultSuffix: "pdf"
         nameFilters: ["PDF documents (*.pdf)"]
         onAccepted: conv.saveEditedPdf(selectedFile)
+    }
+
+    // Every edit of the selected file: click one to go back (or forward) to it.
+    Popup {
+        id: historyPopup
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 80, 420)
+        height: Math.min(window.height - 80, 460)
+        padding: 12
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 6
+            Label { text: "History"; font.bold: true }
+            Label {
+                text: "Click a step to go back to it; later steps stay until the next edit."
+                color: window.subtle
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            ListView {
+                id: historyList
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                ScrollBar.vertical: ScrollBar {}
+                // The original first, then each edit.
+                model: [{ label: "As opened", time: 0, done: true }].concat(window.historySteps)
+                readonly property int current: conv.editCount
+                delegate: ItemDelegate {
+                    required property var modelData
+                    required property int index
+                    width: ListView.view.width
+                    highlighted: index === historyList.current
+                    enabled: !conv.editBusy && !conv.busy
+                    onClicked: { window.closeEditor(false); conv.goToVersion(index); historyPopup.close() }
+                    contentItem: RowLayout {
+                        Label {
+                            text: (index === historyList.current ? "▶ " : "    ") + (index > 0 ? index + ". " : "") + modelData.label
+                            opacity: modelData.done ? 1 : 0.45
+                            font.italic: !modelData.done
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                        }
+                        Label { text: window.clock(modelData.time); color: window.subtle }
+                    }
+                }
+            }
+            RowLayout {
+                Item { Layout.fillWidth: true }
+                Button { text: "Close"; onClicked: historyPopup.close() }
+            }
+        }
+    }
+
+    // Files with edits left from earlier runs (after a crash it opens by itself).
+    Dialog {
+        id: recoverDialog
+        title: conv.crashed ? "Recover your edits" : "Unsaved edits"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 80, 520)
+        property var picked: ({})
+        onAboutToShow: {
+            conv.refreshRecoverable()
+            var p = {}
+            for (var i = 0; i < window.recoverable.length; i++) p[window.recoverable[i].path] = true
+            picked = p
+        }
+        function chosen() {
+            var out = []
+            for (var i = 0; i < window.recoverable.length; i++) if (picked[window.recoverable[i].path]) out.push(window.recoverable[i].path)
+            return out
+        }
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 8
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: conv.crashed ? "The program did not close properly last time. These files have edits that were not saved as PDFs:"
+                                   : "These files have edits from earlier that were not saved as PDFs:"
+            }
+            Repeater {
+                model: window.recoverable
+                delegate: CheckBox {
+                    required property var modelData
+                    checked: !!recoverDialog.picked[modelData.path]
+                    text: modelData.name + " — " + modelData.edits + (modelData.edits === 1 ? " edit" : " edits") + (modelData.when ? ", " + window.clock(modelData.when) : "")
+                    onToggled: { var p = Object.assign({}, recoverDialog.picked); p[modelData.path] = checked; recoverDialog.picked = p }
+                    ToolTip.text: modelData.path
+                    ToolTip.visible: hovered
+                }
+            }
+            Label { visible: window.recoverable.length === 0; text: "Nothing to recover"; color: window.subtle }
+            RowLayout {
+                Button {
+                    text: "Discard the chosen"
+                    enabled: recoverDialog.chosen().length > 0
+                    onClicked: window.confirmDiscard("The edits of " + recoverDialog.chosen().length + " file(s) will be lost.", function() { conv.discardRecoverable(JSON.stringify(recoverDialog.chosen())); recoverDialog.close() })
+                }
+                Item { Layout.fillWidth: true }
+                Button { text: "Later"; onClicked: recoverDialog.close() }
+                Button {
+                    text: "Open with their edits"
+                    highlighted: true
+                    enabled: recoverDialog.chosen().length > 0
+                    onClicked: { conv.recoverFiles(JSON.stringify(recoverDialog.chosen())); recoverDialog.close() }
+                }
+            }
+        }
     }
 
     // A new sticky note.
@@ -3146,9 +3266,24 @@ ApplicationWindow {
                         onClicked: { window.closeEditor(false); conv.redoEdit() }
                     }
                     Button {
+                        id: historyButton
+                        text: "History"
+                        enabled: (conv.editCount > 0 || conv.redoCount > 0) && !conv.editBusy && !conv.busy
+                        onClicked: historyPopup.open()
+                        ToolTip.text: "Every edit of this file: go back to any of them"
+                        ToolTip.visible: hovered
+                    }
+                    Button {
                         text: "Save PDF…"
                         enabled: conv.editCount > 0 && !conv.editBusy
                         onClicked: savePdfDialog.open()
+                    }
+                    CheckBox {
+                        text: "Autosave"
+                        checked: conv.autoSave
+                        onToggled: { conv.autoSave = checked; conv.saveSettings() }
+                        ToolTip.text: "After each edit, write the PDF again where it was last saved"
+                        ToolTip.visible: hovered
                     }
                 }
                 Shortcut {
@@ -3468,6 +3603,14 @@ ApplicationWindow {
                                     else
                                         conv.clearQueue()
                                 }
+                            }
+                            Button {
+                                readonly property int count: window.recoverable.length
+                                visible: count > 0
+                                text: "Unsaved edits (" + count + ")…"
+                                onClicked: recoverDialog.open()
+                                ToolTip.text: "Files edited in earlier runs whose edits were not saved as PDFs"
+                                ToolTip.visible: hovered
                             }
                         }
                     }
@@ -4244,7 +4387,50 @@ ApplicationWindow {
             if (n) commentPopup.show(n)
         }
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment):/.test(conv.editDemo)
+    // "autosave:FILE": a note, saved as FILE, autosave on, a second note
+    // (FILE then holds both).
+    Timer {
+        running: conv.editDemo.startsWith("autosave:")
+        interval: 3000
+        onTriggered: conv.addNote(0.80, 0.20, "Before saving", "#ffd966")
+    }
+    Timer {
+        running: conv.editDemo.startsWith("autosave:")
+        interval: 5000
+        onTriggered: { conv.saveEditedPdf("file://" + conv.editDemo.substring(9)); conv.autoSave = true }
+    }
+    Timer {
+        running: conv.editDemo.startsWith("autosave:")
+        interval: 7000
+        onTriggered: conv.addNote(0.80, 0.40, "Saved by itself", "#9fc5e8")
+    }
+    // "history": three edits, one undone, then the history panel.
+    Timer {
+        running: conv.editDemo === "history"
+        interval: 3000
+        onTriggered: conv.addNote(0.80, 0.20, "First note", "#ffd966")
+    }
+    Timer {
+        running: conv.editDemo === "history"
+        interval: 5000
+        onTriggered: { window.selection = [0]; window.markSelection("underline") }
+    }
+    Timer {
+        running: conv.editDemo === "history"
+        interval: 7000
+        onTriggered: conv.addNote(0.80, 0.40, "Second note", "#9fc5e8")
+    }
+    Timer {
+        running: conv.editDemo === "history"
+        interval: 9000
+        onTriggered: conv.undoEdit()
+    }
+    Timer {
+        running: conv.editDemo === "history"
+        interval: 10200
+        onTriggered: historyPopup.open()
+    }
+    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment):/.test(conv.editDemo)
     Timer {
         running: window.richDemo
         interval: 4000
@@ -4354,7 +4540,7 @@ ApplicationWindow {
     }
     Timer {
         running: conv.screenshotPath.length > 0
-        interval: conv.editDemo.startsWith("comment:") ? 15000 : conv.editDemo.length > 0 ? 10500 : 6000
+        interval: conv.editDemo.startsWith("comment:") ? 15000 : conv.editDemo === "history" ? 11500 : conv.editDemo.length > 0 ? 10500 : 6000
         onTriggered: conv.autoConvert ? conv.convert() : window.screenshot()
     }
     Connections {

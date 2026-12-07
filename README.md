@@ -281,6 +281,13 @@ to the file, so long editing sessions take little disk space; they are
 restored when the file is opened again), and **Save PDF…** writes the
 corrected PDF. A file with edits shows ✎ in the list, and converting it uses the
 edited version.
+**History** lists every edit of the file by name and time; click one to go
+back (or forward) to it in one step. With **Autosave** on, each edit (and
+each undo) writes the PDF again where it was last saved, through a temporary
+file so a failed write leaves the saved PDF whole. If the program did not
+close properly, the next start offers to open the files whose edits were not
+saved as PDFs, with those edits, or to discard them; **Unsaved edits…** in
+the file list offers the same at any time.
 
 ### Editing the text of a PDF
 
@@ -383,6 +390,10 @@ start and end of the line are kept as they were too.
   appearances that follow turned pages), answers, sets review states,
   changes text and colour, and removes a comment with its answers, states and
   pop-up. `comment_summary()` writes them all out page by page.
+* **Undo history.** `History` keeps each version as the bytes its edit
+  appended; `commit_labelled` names the edit, `steps()` lists the versions
+  with their names and times, and `go_to(n)` jumps to any of them, rebuilding
+  the file once.
 * **Headers, footers and watermarks.** `page_mark_edits()` turns a
   `PageMarks` (three header and three footer texts with `{page}`, `{pages}`,
   `{bates}`, `{date}` and `{file}`, the pages, the first number, `Bates`
