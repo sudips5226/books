@@ -271,6 +271,20 @@ start and end of the line are kept as they were too.
   paragraphs by the structure (a heading set tight above its text stays a
   heading; a paragraph with a gap in it stays one) and reports each
   paragraph's role (P, H1, LI …).
+* **Form fields and free-text annotations.** `edit::annotation_texts()`
+  lists the text of free-text annotations (text boxes, callouts) and the
+  values of form fields (text fields, combo and list boxes, check boxes,
+  radio buttons) with their boxes; `TextEdit::AnnotationText` changes them.
+  The value is stored where viewers read it (/Contents and rich text; /V,
+  /I, /AS) and a new appearance is drawn in an embedded font (multi-line
+  wrapping, automatic size, comb fields, list highlights, the widget's
+  background and border; a callout keeps its frame and line). Values are
+  checked (read-only fields, maximum length, choices). On the command
+  line: `pdf2word form.pdf --fill name=Ada --fill agree=on`.
+* **Vertical text** (CJK columns in -V fonts) is replaced down its column:
+  in the PDF's font when it has the characters, else in an installed font
+  set vertically with its vertical forms; `fit` keeps the column's length,
+  and its size and colour can be changed.
 * **Joining and splitting paragraphs.** A paragraph edit rewraps exactly
   the lines whose objects it is given: the objects of two paragraphs join
   them into one, the objects of some lines of a paragraph split those lines

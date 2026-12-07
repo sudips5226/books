@@ -424,6 +424,8 @@ pub(crate) struct Show {
     pub advance: Option<f64>,
     /// Marked-content sequences it is in (outermost first).
     pub marked: Vec<Marked>,
+    /// Written vertically: `s` and `advance` are vertical offsets.
+    pub vertical: bool,
 }
 
 /// An open marked-content sequence (`BMC` or `BDC` … `EMC`).
@@ -518,12 +520,20 @@ pub(crate) fn props_with(props: &str, mcid: Option<i64>) -> String {
 
 impl Show {
     pub fn unit(&self) -> f64 {
-        self.size * self.th / 1000.0
+        if self.vertical {
+            self.size / 1000.0
+        } else {
+            self.size * self.th / 1000.0
+        }
     }
 
     /// Text matrix at the first glyph.
     pub fn tm(&self) -> Mat {
-        mul(&translate(self.s, 0.0), &self.tlm)
+        if self.vertical {
+            mul(&translate(0.0, self.s), &self.tlm)
+        } else {
+            mul(&translate(self.s, 0.0), &self.tlm)
+        }
     }
 
     pub fn bytes(&self) -> Vec<u8> {
@@ -693,7 +703,9 @@ pub(crate) fn scan_paths(ops: &[Op], ctm0: Mat) -> Vec<PathPaint> {
 /// Follows the text position through `content` and pairs every glyph-showing
 /// operator with PDFium's text object (`objs`: object index and origin, in
 /// order, in the same coordinate space as `ctm0`).
-pub(crate) fn scan(content: &[u8], objs: &[(usize, (f64, f64))], forms: &HashSet<Vec<u8>>, images: &HashSet<Vec<u8>>, ctm0: Mat) -> anyhow::Result<Scan> {
+/// `vertical`: font resources (decoded names) that write vertically; their
+/// text advances down, and a show's offset `s` is vertical.
+pub(crate) fn scan(content: &[u8], objs: &[(usize, (f64, f64))], forms: &HashSet<Vec<u8>>, images: &HashSet<Vec<u8>>, vertical: &HashSet<Vec<u8>>, ctm0: Mat) -> anyhow::Result<Scan> {
     let ops = parse_content(content)?;
     let mut st = GState { ctm: ctm0, ts: TextState { font: Vec::new(), size: 0.0, tc: 0.0, tw: 0.0, th: 1.0, tl: 0.0, rise: 0.0 } };
     let mut stack: Vec<GState> = Vec::new();
@@ -825,7 +837,9 @@ pub(crate) fn scan(content: &[u8], objs: &[(usize, (f64, f64))], forms: &HashSet
                     _ => a.iter().rev().find(|x| matches!(x, Arg::Str(_))).cloned().into_iter().collect(),
                 };
                 let glyphs = parts.iter().any(|p| matches!(p, Arg::Str(b) if !b.is_empty()));
-                let unit = st.ts.size * st.ts.th / 1000.0;
+                let vert = vertical.contains(&decode_name(&st.ts.font));
+                let unit = if vert { st.ts.size / 1000.0 } else { st.ts.size * st.ts.th / 1000.0 };
+                let pos = |s: f64| if vert { translate(0.0, s) } else { translate(s, 0.0) };
                 let mut init = 0.0;
                 for p in &parts {
                     match p {
@@ -850,21 +864,22 @@ pub(crate) fn scan(content: &[u8], objs: &[(usize, (f64, f64))], forms: &HashSet
                 cursor += 1;
                 if known {
                     s += init_disp;
-                    let m = mul(&mul(&translate(s, 0.0), &tlm), &st.ctm);
+                    let m = mul(&mul(&pos(s), &tlm), &st.ctm);
                     let o = apply(&m, 0.0, st.ts.rise);
                     if (o.0 - origin.0).hypot(o.1 - origin.1) > tol(o) {
                         bail!("could not locate text object {object} in the content");
                     }
                 } else {
                     // Continues where the previous operator ended: PDFium knows where that is.
-                    let m = mul(&mul(&translate(s, 0.0), &tlm), &st.ctm);
+                    let m = mul(&mul(&pos(s), &tlm), &st.ctm);
                     let base = apply(&m, 0.0, st.ts.rise);
-                    let uu = m[0] * m[0] + m[1] * m[1];
+                    let (ax, ay) = if vert { (m[2], m[3]) } else { (m[0], m[1]) };
+                    let uu = ax * ax + ay * ay;
                     if uu < 1e-12 {
                         bail!("degenerate text matrix");
                     }
-                    let dx = ((origin.0 - base.0) * m[0] + (origin.1 - base.1) * m[1]) / uu;
-                    let o = apply(&m, dx, st.ts.rise);
+                    let dx = ((origin.0 - base.0) * ax + (origin.1 - base.1) * ay) / uu;
+                    let o = if vert { apply(&m, 0.0, st.ts.rise + dx) } else { apply(&m, dx, st.ts.rise) };
                     if (o.0 - origin.0).hypot(o.1 - origin.1) > tol(o) {
                         bail!("could not follow the text position to object {object}");
                     }
@@ -889,6 +904,7 @@ pub(crate) fn scan(content: &[u8], objs: &[(usize, (f64, f64))], forms: &HashSet
                     parts,
                     advance: None,
                     marked: marked.clone(),
+                    vertical: vert,
                 });
                 pending = Some(shows.len() - 1);
                 extra = 0.0;
@@ -1060,14 +1076,14 @@ mod tests {
     fn follows_text_position_and_measures_advances() {
         let d = b"BT /F1 10 Tf 100 700 Td (ab) Tj [-100 (cd)] TJ 0 -12 Td (ef) Tj ET";
         let objs = vec![(0, (100.0, 700.0)), (1, (100.0 + 11.0 + 1.0, 700.0)), (2, (100.0, 688.0))];
-        let sc = scan(d, &objs, &HashSet::new(), &HashSet::new(), IDENTITY).unwrap();
+        let sc = scan(d, &objs, &HashSet::new(), &HashSet::new(), &HashSet::new(), IDENTITY).unwrap();
         assert_eq!(sc.shows.len(), 3);
         assert!((sc.shows[0].advance.unwrap() - 11.0).abs() < 1e-6);
         assert!(sc.shows[1].advance.is_none());
         assert_eq!(neutralize(&sc.shows[0]).unwrap(), "[-1100] TJ");
         assert_eq!(resume(&sc.shows[0]), "BT 1 0 0 1 100 700 Tm [-1100] TJ");
         let bad = vec![(0, (100.0, 700.0)), (1, (112.0, 700.0)), (2, (100.0, 600.0))];
-        assert!(scan(d, &bad, &HashSet::new(), &HashSet::new(), IDENTITY).is_err());
+        assert!(scan(d, &bad, &HashSet::new(), &HashSet::new(), &HashSet::new(), IDENTITY).is_err());
     }
 
     #[test]
@@ -1075,7 +1091,7 @@ mod tests {
         let d = b"q 2 0 0 2 10 20 cm /X1 Do /Im1 Do Q";
         let forms: HashSet<Vec<u8>> = [b"X1".to_vec()].into_iter().collect();
         let images: HashSet<Vec<u8>> = [b"Im1".to_vec()].into_iter().collect();
-        let sc = scan(d, &[], &forms, &images, IDENTITY).unwrap();
+        let sc = scan(d, &[], &forms, &images, &HashSet::new(), IDENTITY).unwrap();
         assert_eq!(sc.form_dos, vec![2]);
         assert_eq!(sc.image_ops, vec![3]);
         let m = [2.0, 0.0, 0.0, 2.0, 10.0, 20.0];
@@ -1106,5 +1122,20 @@ mod tests {
             tj_ops(&[Tok::Code(vec![65]), Tok::Rise(0.5), Tok::Code(vec![66]), Tok::Rise(0.0), Tok::Code(vec![67])], 10.0, 1.0),
             "[<41>] TJ 6 Ts [<42>] TJ 1 Ts [<43>] TJ"
         );
+    }
+
+    #[test]
+    fn vertical_text_continues_down() {
+        let d = b"BT /V 10 Tf 100 700 Td <0001> Tj <0002> Tj ET";
+        let objs = [(0, (100.0, 700.0)), (1, (100.0, 690.0))];
+        let vertical: HashSet<Vec<u8>> = [b"V".to_vec()].into_iter().collect();
+        let sc = scan(d, &objs, &HashSet::new(), &HashSet::new(), &vertical, IDENTITY).unwrap();
+        assert!(sc.shows.iter().all(|s| s.vertical));
+        assert!((sc.shows[0].advance.unwrap() + 10.0).abs() < 1e-6, "{:?}", sc.shows[0].advance);
+        assert!((sc.shows[1].tm()[5] - 690.0).abs() < 1e-6);
+        // Back where the first operator ended: a TJ moving 10 down in vertical mode.
+        assert!(resume(&sc.shows[0]).ends_with("[1000] TJ"), "{}", resume(&sc.shows[0]));
+        // Horizontally it cannot be followed.
+        assert!(scan(d, &objs, &HashSet::new(), &HashSet::new(), &HashSet::new(), IDENTITY).is_err());
     }
 }

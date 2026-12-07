@@ -154,12 +154,16 @@ fn sig_of_face(face: &ttf_parser::Face, family: &str) -> FontSig {
     }
 }
 
+/// An installed face: family, bold, italic, signature.
+type FaceSig = (String, bool, bool, FontSig);
+
 /// Signatures of the installed faces (family, bold, italic), computed once.
-fn installed_sigs() -> &'static Mutex<Vec<(String, bool, bool, FontSig)>> {
-    static SIGS: OnceLock<Mutex<Vec<(String, bool, bool, FontSig)>>> = OnceLock::new();
+fn installed_sigs() -> &'static Mutex<Vec<FaceSig>> {
+    static SIGS: OnceLock<Mutex<Vec<FaceSig>>> = OnceLock::new();
     SIGS.get_or_init(|| {
         let mut out = Vec::new();
-        let mut files: HashMap<(PathBuf, u32), Vec<(String, bool, bool)>> = HashMap::new();
+        type Names = Vec<(String, bool, bool)>;
+        let mut files: HashMap<(PathBuf, u32), Names> = HashMap::new();
         for (family, bold, italic, path, index) in crate::metrics::installed_faces() {
             files.entry((path, index)).or_default().push((family, bold, italic));
         }

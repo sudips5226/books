@@ -16,6 +16,7 @@
 //! Edits are saved as incremental updates (fast for big files); [`compact`]
 //! rewrites a file without its earlier revisions.
 
+mod annots;
 mod compose;
 mod conform;
 mod content;
@@ -39,6 +40,7 @@ use fonts::{deref, encode_in_font, fallback_pieces, fallback_text, installed_var
 use objects::{group_lines, group_lines_of, group_paragraphs, group_runs, page_objects, run_geom, run_text, Line, PObj, PageObjects, Para, RunGeom, Src};
 
 pub use objects::{Align, ObjPath};
+pub use annots::{annotation_texts, AnnotItem, AnnotKind};
 pub use conform::{document_status, DocumentStatus};
 pub use tables::{TableCell, TableInfo};
 
@@ -253,6 +255,12 @@ pub enum TextEdit {
     Image { page: usize, path: ObjPath, change: ImageChange },
     /// Adds a picture into a box (fractions of the displayed page).
     InsertImage { page: usize, x: f32, y: f32, w: f32, h: f32, file: std::path::PathBuf },
+    /// Sets the text of an annotation ([`annotation_texts`], by its index in
+    /// the page's annotations): a free-text annotation's text, or a form
+    /// field's value (for check boxes and radio buttons a state, or
+    /// "on"/"off"; for choices the shown text or export value). A new
+    /// appearance is drawn.
+    AnnotationText { page: usize, annot: usize, text: String },
     /// Rewrites a paragraph (all its runs) with new text, wrapping it over as
     /// many lines as it needs. With `fit` the text is made smaller instead of
     /// taking more lines; with `push_down` the text below moves down when the
@@ -279,6 +287,7 @@ impl TextEdit {
             | TextEdit::Redact { page, .. }
             | TextEdit::Image { page, .. }
             | TextEdit::InsertImage { page, .. }
+            | TextEdit::AnnotationText { page, .. }
             | TextEdit::Paragraph { page, .. }
             | TextEdit::Cell { page, .. } => *page,
         }
@@ -1154,6 +1163,8 @@ struct Session<'a, 'b> {
     carry: Option<flow::Carry>,
     /// PDF/A-1 (no transparency: pictures are flattened).
     pdfa1: bool,
+    /// Annotation appearances to draw once fonts are embedded.
+    pending_aps: Vec<annots::PendingAp>,
 }
 
 /// The page's resource dictionary (inherited ones included).
@@ -1193,7 +1204,7 @@ impl<'a, 'b> Session<'a, 'b> {
         if page_ids.len() != pdoc.pages().len() as usize {
             bail!("this PDF cannot be edited (its page tree is damaged)");
         }
-        Ok(Session { pdoc, doc, page_ids, ctx: Ctx::new(), plans: Vec::new(), learning: false, carry: None, pdfa1: false })
+        Ok(Session { pdoc, doc, page_ids, ctx: Ctx::new(), plans: Vec::new(), learning: false, carry: None, pdfa1: false, pending_aps: Vec::new() })
     }
 
     /// Builds (or finds) the plan for content stream `path` of a page.
@@ -1248,7 +1259,8 @@ impl<'a, 'b> Session<'a, 'b> {
         let forms = xobject_names(&self.doc, &resources, b"Form");
         let images = xobject_names(&self.doc, &resources, b"Image");
         let objs = po.text_in(path);
-        let (scan, scan_error) = match content::scan(&content, &objs, &forms, &images, matrix) {
+        let vertical: HashSet<Vec<u8>> = fonts.iter().filter(|(_, m)| m.vertical).map(|(k, _)| k.clone()).collect();
+        let (scan, scan_error) = match content::scan(&content, &objs, &forms, &images, &vertical, matrix) {
             Ok(s) => (s, None),
             Err(e) => (Scan::ops_only(&content, &forms, &images), Some(e.to_string())),
         };
@@ -1321,7 +1333,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 | TextEdit::Move { objects, .. }
                 | TextEdit::Paragraph { objects, .. }
                 | TextEdit::Cell { objects, .. } => objects,
-                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } => &[],
+                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } => &[],
             };
             for o in objects {
                 if !touched.insert(o.clone()) {
@@ -1358,6 +1370,10 @@ impl<'a, 'b> Session<'a, 'b> {
                 }
                 TextEdit::Image { path, change, .. } => self.image(&mut plan, &a, path, change)?,
                 TextEdit::InsertImage { x, y, w, h, file, .. } => self.insert_image(&mut plan, &a, [*x, *y, *w, *h], file)?,
+                TextEdit::AnnotationText { annot, text, .. } => {
+                    let page_id = self.page_ids[page];
+                    annots::set_text(&mut self.doc, &mut self.ctx, page, page_id, *annot, text, &mut self.pending_aps)?
+                }
                 TextEdit::Outlined { x, y, w, h, baseline, text, size, color, style, fit, .. } => {
                     self.outlined(&mut plan, &a, [*x, *y, *w, *h], *baseline, text, *size, *color, style, *fit)?
                 }
@@ -1433,6 +1449,9 @@ impl<'a, 'b> Session<'a, 'b> {
         let o = *pobjs.first().ok_or_else(|| anyhow!("text object not found"))?;
         let old_text: String = pobjs.iter().map(|o| o.text()).collect();
         let complex = |s: &str| s.chars().any(|c| is_rtl(c) || needs_shaping(c));
+        if first.vertical {
+            return self.replace_vertical(plan, a, objects, text, fit, None, None);
+        }
 
         // One operator: keep the unchanged start and end exactly as they were.
         if shows.len() == 1 && !complex(text) && !complex(&old_text) {
@@ -1465,6 +1484,53 @@ impl<'a, 'b> Session<'a, 'b> {
             base_rise: first.rise,
             ..Default::default()
         };
+        self.place_segment(plan, c, &shows, Segment { prefix: quote_prefix(&first, false), reset: false, runs: vec![run], resume: resume(&first), moved: false })
+    }
+
+    /// Replaces vertically written text (a column of CJK text): in the run's
+    /// own font when it has the characters, else in an installed font set
+    /// vertically with its vertical forms. The column keeps its top; with
+    /// `fit` a longer text is set smaller to keep its length.
+    #[allow(clippy::too_many_arguments)]
+    fn replace_vertical(&mut self, plan: &mut PagePlan, a: &Analysis, objects: &[ObjPath], text: &str, fit: bool, display_size: Option<f64>, color: Option<[u8; 3]>) -> anyhow::Result<()> {
+        let (c, shows) = self.shows_of(plan, a, objects)?;
+        let page = plan.page;
+        let first = plan.containers[c].scan.shows[shows[0]].clone();
+        let o = a.po.find(&objects_path(&plan.containers[c], shows[0])).cloned().ok_or_else(|| anyhow!("text object not found"))?;
+        let old_text: String = shows.iter().filter_map(|k| a.po.find(&objects_path(&plan.containers[c], *k))).map(|o| o.text()).collect();
+        let meta = plan.containers[c].fonts.get(&content::decode_name(&first.font)).cloned();
+        if let Some(m) = meta.as_ref().filter(|m| m.embedded) {
+            self.learn_for(&m.key.clone(), text);
+        }
+        let own = meta.as_ref().and_then(|m| encode_in_font(&mut self.ctx, &self.doc, m, text));
+        let vadv = meta.as_ref().map(|m| m.vadvance).unwrap_or(1.0);
+        let (fb, pieces, adv) = match own {
+            Some(p) => (None, p, vadv),
+            None => {
+                let (family, base, bold, italic) = meta.as_ref().map(|m| (m.family.clone(), m.base.clone(), m.bold, m.italic)).unwrap_or_else(|| ("MS Gothic".into(), String::new(), o.bold_flag, o.italic_flag));
+                let probe: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                let (used, font) = fonts::fallback_font(&family, &base, bold, italic, o.serif, o.mono, &probe, None).ok_or_else(|| anyhow!("no installed font can show “{text}”"))?;
+                self.ctx.note_substitution(page, if base.is_empty() { &family } else { &base }, &used);
+                let fb = self.ctx.fallback_in(&used, font, true);
+                (Some(fb), fonts::fallback_pieces(&mut self.ctx, fb, text), 1.0)
+            }
+        };
+        let mut size = first.size;
+        if let Some(d) = display_size {
+            if o.size > 0.0 {
+                size *= d / o.size as f64;
+            }
+        }
+        // Lengths down the column (text space at the operator's size).
+        let glyphs = |p: &[Piece]| p.iter().filter(|x| matches!(x, Piece::Glyph { .. })).count() as f64;
+        let new_len = glyphs(&pieces) * (adv * size + first.tc) + pieces.iter().map(|x| if let Piece::Gap(e) = x { e * size } else { 0.0 }).sum::<f64>();
+        let old_len = old_text.chars().filter(|c| !c.is_whitespace()).count() as f64 * (vadv * first.size + first.tc);
+        if fit && new_len > old_len && new_len > 0.0 {
+            size *= old_len / new_len;
+        }
+        // The operator's own font is set again when the size changes.
+        let font = fb.map(RunFont::Fallback).or_else(|| ((size - first.size).abs() > 1e-9).then(|| RunFont::Res(first.font.clone())));
+        let run = SegRun { font, size, color, tm: Some(first.tm()), items: pieces.into_iter().map(Item::Piece).collect(), base_rise: first.rise, ..Default::default() };
         self.place_segment(plan, c, &shows, Segment { prefix: quote_prefix(&first, false), reset: false, runs: vec![run], resume: resume(&first), moved: false })
     }
 
@@ -1937,6 +2003,13 @@ impl<'a, 'b> Session<'a, 'b> {
         if text.trim().is_empty() {
             return self.delete(plan, a, objects);
         }
+        if first.vertical {
+            let font_change = change.family.is_some() || change.bold.is_some() || change.italic.is_some() || change.underline.is_some() || change.strike.is_some() || change.script.is_some() || change.letter_spacing.is_some() || change.scale.is_some();
+            if font_change {
+                bail!("vertical text can change its size and colour, not its font or decoration");
+            }
+            return self.replace_vertical(plan, a, objects, &text, fit, change.size.map(|s| s as f64), change.color);
+        }
         let meta_info = plan.containers[c].fonts.get(&content::decode_name(&first.font)).map(|m| (m.family.clone(), m.bold, m.italic));
         let (family, font_bold, font_italic) = meta_info.unwrap_or_else(|| ("Arial".into(), o.bold_flag, o.italic_flag));
         // The run's look, changed: the font (its own, an installed face of
@@ -2053,6 +2126,11 @@ impl<'a, 'b> Session<'a, 'b> {
             bail!("no text objects given");
         }
         let para = &a.para_of_objects(objects)?;
+        if let Ok((c, shows)) = self.shows_of(plan, a, objects) {
+            if shows.iter().any(|k| plan.containers[c].scan.shows[*k].vertical) {
+                bail!("vertical text is edited by column (replace the text of each column)");
+            }
+        }
         let mut w = self.layout_paragraph(plan, a, &a.lines, para, text, &opt)?;
         for r in &w.runs {
             for p in a.run_paths(*r) {
@@ -2138,6 +2216,8 @@ impl<'a, 'b> Session<'a, 'b> {
             }
             fonts::embed_fallback(&mut self.doc, &mut self.ctx.fallbacks[i])?;
         }
+        let pending = std::mem::take(&mut self.pending_aps);
+        annots::write_pending(&mut self.doc, &self.ctx, pending)?;
         let additions = std::mem::take(&mut self.ctx.additions);
         fonts::apply_additions(&mut self.doc, &additions)?;
         let plans = std::mem::take(&mut self.plans);

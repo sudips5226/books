@@ -124,6 +124,12 @@ struct Args {
     #[arg(long = "replace", value_name = "OLD=NEW")]
     replace: Vec<String>,
 
+    /// Fill in a form field of the PDF: sets field NAME (its full name) to
+    /// VALUE (repeatable; check boxes take on/off, choices one of their
+    /// options) and writes the PDF like --replace.
+    #[arg(long = "fill", value_name = "NAME=VALUE")]
+    fill: Vec<String>,
+
     /// With --replace: only occurrences with the same upper and lower case.
     #[arg(long)]
     match_case: bool,
@@ -229,6 +235,25 @@ fn pdf_tools(args: &Args) -> anyhow::Result<()> {
             current = next;
         }
     }
+    if !args.fill.is_empty() {
+        let fields = pdf2word_core::edit::annotation_texts(&current, pw, None)?;
+        let mut edits = Vec::new();
+        for pair in &args.fill {
+            let Some((name, value)) = pair.split_once('=') else { bail!("--fill expects NAME=VALUE, got '{pair}'") };
+            let Some(f) = fields.iter().find(|f| f.name == name) else {
+                let names: std::collections::BTreeSet<&str> = fields.iter().map(|f| f.name.as_str()).filter(|n| !n.is_empty()).collect();
+                bail!("no form field '{name}' (fields: {})", names.into_iter().collect::<Vec<_>>().join(", "));
+            };
+            edits.push(pdf2word_core::edit::TextEdit::AnnotationText { page: f.page, annot: f.annot, text: value.to_string() });
+        }
+        let next = tmp.join("fill.pdf");
+        let report = pdf2word_core::edit::apply_edits(&current, pw, &edits, &next, args.pdfium.as_deref())?;
+        for note in report.notes {
+            log::warn!("{note}");
+        }
+        total += edits.len();
+        current = next;
+    }
     // Page operations, after the text changes.
     let mut ops = Vec::new();
     for r in &args.rotate {
@@ -280,7 +305,7 @@ fn main() {
 
 fn run(args: Args) -> anyhow::Result<()> {
     let page_tools = args.merge || args.split.is_some() || args.extract_pages.is_some() || args.delete_pages.is_some() || !args.rotate.is_empty() || args.page_order.is_some();
-    if !args.replace.is_empty() || page_tools {
+    if !args.replace.is_empty() || !args.fill.is_empty() || page_tools {
         return pdf_tools(&args);
     }
     let mut opts = ConvertOptions {

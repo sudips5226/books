@@ -107,7 +107,7 @@ fn civil(days: i64) -> (i64, u32, u32) {
 }
 
 /// Now, as a PDF date and as an XMP date (UTC).
-fn now() -> (String, String) {
+pub(crate) fn now() -> (String, String) {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (y, m, d) = civil(secs.div_euclid(86_400));
     let t = secs.rem_euclid(86_400);

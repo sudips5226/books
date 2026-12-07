@@ -1499,6 +1499,7 @@ impl qobject::Converter {
             italic: st.get("italic").and_then(Value::as_bool).filter(|b| *b != item.italic),
             size: st.get("size").and_then(Value::as_f64).map(|v| v as f32).filter(|v| (*v - item.size).abs() > 0.05),
             color: color.filter(|c| *c != item.color),
+            ..Default::default()
         };
         if item.outlined {
             let family = if item.font.contains("(serif)") {
@@ -1518,7 +1519,7 @@ impl qobject::Converter {
                 text,
                 size: change.size.unwrap_or(item.size),
                 color: change.color.unwrap_or(item.color),
-                style: NewTextStyle { family: family.into(), bold: change.bold.unwrap_or(item.bold), italic: change.italic.unwrap_or(item.italic) },
+                style: NewTextStyle { family: family.into(), bold: change.bold.unwrap_or(item.bold), italic: change.italic.unwrap_or(item.italic), ..Default::default() },
                 fit,
             }];
         }
@@ -1653,7 +1654,7 @@ impl qobject::Converter {
             text,
             size: size.clamp(2.0, 400.0) as f32,
             color: [0, 0, 0],
-            style: pdf2word_core::edit::NewTextStyle { family, bold, italic },
+            style: pdf2word_core::edit::NewTextStyle { family, bold, italic, ..Default::default() },
         };
         self.apply("Adding text", vec![edit], false);
     }

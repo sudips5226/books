@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use lopdf::{dictionary, Document, Object, Stream};
 use pdf2word_core::edit::{
-    apply_edits, compact, find_replace, find_text, outlined_text, page_text, replace_matches, text_items, Align, FindOptions, ImageChange, NewTextStyle, ParagraphFormat,
-    Script, StyleChange, StyledSpan, TextEdit, TextItem,
+    annotation_texts, apply_edits, compact, find_replace, find_text, outlined_text, page_text, replace_matches, text_items, Align, FindOptions, ImageChange, NewTextStyle, ParagraphFormat,
+    AnnotKind, Script, StyleChange, StyledSpan, TextEdit, TextItem,
 };
 
 fn pdfium_available() -> bool {
@@ -1149,4 +1149,249 @@ fn tagged_pages_have_the_paragraphs_of_their_structure() {
     let after = paragraph_text(&page_text(&out, None, 0, None).unwrap()).join(" | ");
     assert!(after.contains(&text) && !after.contains("still the same") && after.contains("A heading line"), "{after}");
     assert_nesting(&page_content(&out));
+}
+
+/// A page with a form (text, multi-line, comb, combo, list, check box, radio
+/// buttons) and a free-text callout.
+fn form_pdf(name: &str) -> PathBuf {
+    let path = make_pdf(name, "BT /F1 12 Tf 72 740 Td (A form) Tj ET", 0);
+    let mut doc = Document::load(&path).unwrap();
+    let page = *doc.get_pages().values().next().unwrap();
+    let helv = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
+    let rect = |x: i64, y: i64, w: i64, h: i64| Object::Array(vec![x.into(), y.into(), (x + w).into(), (y + h).into()]);
+    let mk = dictionary! { "BG" => vec![Object::Real(0.9)], "BC" => vec![0.into(), 0.into(), 1.into()] };
+    let mut annots = Vec::new();
+    let mut fields = Vec::new();
+    let mut widget = |doc: &mut Document, extra: lopdf::Dictionary| {
+        let mut d = dictionary! { "Type" => "Annot", "Subtype" => "Widget", "P" => page, "DA" => Object::string_literal("/Helv 10 Tf 0 g"), "MK" => mk.clone() };
+        for (k, v) in extra.into_iter() {
+            d.set(k, v);
+        }
+        let id = doc.add_object(d);
+        annots.push(Object::Reference(id));
+        fields.push(Object::Reference(id));
+        id
+    };
+    widget(&mut doc, dictionary! { "FT" => "Tx", "T" => Object::string_literal("name"), "Rect" => rect(72, 680, 200, 20), "V" => Object::string_literal("Old name") });
+    widget(&mut doc, dictionary! { "FT" => "Tx", "T" => Object::string_literal("notes"), "Ff" => 1 << 12, "Rect" => rect(72, 600, 200, 60), "DA" => Object::string_literal("/Helv 0 Tf 0 0 1 rg") });
+    widget(&mut doc, dictionary! { "FT" => "Tx", "T" => Object::string_literal("zip"), "Ff" => 1 << 24, "MaxLen" => 5, "Rect" => rect(72, 560, 100, 20) });
+    let opts = || Object::Array(vec![Object::string_literal("Red"), Object::Array(vec![Object::string_literal("g"), Object::string_literal("Green")]), Object::string_literal("Blue")]);
+    widget(&mut doc, dictionary! { "FT" => "Ch", "T" => Object::string_literal("colour"), "Ff" => 1 << 17, "Opt" => opts(), "Rect" => rect(300, 680, 120, 20) });
+    widget(&mut doc, dictionary! { "FT" => "Ch", "T" => Object::string_literal("list"), "Opt" => opts(), "Rect" => rect(300, 600, 120, 60) });
+    let ap = |doc: &mut Document, state: &str| {
+        let on = doc.add_object(Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 12.into(), 12.into()] }, b"0 0 12 12 re f".to_vec()));
+        let off = doc.add_object(Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 12.into(), 12.into()] }, Vec::new()));
+        let mut n = lopdf::Dictionary::new();
+        n.set(state.as_bytes().to_vec(), on);
+        n.set("Off", off);
+        dictionary! { "N" => n }
+    };
+    let ap_yes = ap(&mut doc, "Yes");
+    widget(&mut doc, dictionary! { "FT" => "Btn", "T" => Object::string_literal("agree"), "Rect" => rect(72, 520, 12, 12), "AP" => ap_yes, "AS" => "Off" });
+    // Radio buttons: a field with two widgets.
+    let radio = doc.new_object_id();
+    let mut kids = Vec::new();
+    for (i, state) in ["a", "b"].iter().enumerate() {
+        let apd = ap(&mut doc, state);
+        let id = doc.add_object(dictionary! { "Type" => "Annot", "Subtype" => "Widget", "P" => page, "Parent" => radio, "Rect" => rect(200 + 20 * i as i64, 520, 12, 12), "AP" => apd, "AS" => "Off" });
+        kids.push(Object::Reference(id));
+        annots.push(Object::Reference(id));
+    }
+    doc.objects.insert(radio, Object::Dictionary(dictionary! { "FT" => "Btn", "Ff" => 1 << 15, "T" => Object::string_literal("size"), "Kids" => kids }));
+    fields.push(Object::Reference(radio));
+    // A free-text callout with a border and a callout line in its appearance.
+    let ft_ap = doc.add_object(Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![300.into(), 400.into(), 500.into(), 480.into()], "Resources" => dictionary! { "Font" => dictionary! { "Helv" => helv } } },
+        b"1 0 0 RG 1 w 340 410 159 69 re S 300 400 m 340 420 l S BT /Helv 12 Tf 344 460 Td (Old note) Tj ET".to_vec(),
+    ));
+    let ft = doc.add_object(dictionary! {
+        "Type" => "Annot", "Subtype" => "FreeText", "Rect" => rect(300, 400, 200, 80), "RD" => vec![40.into(), 0.into(), 0.into(), 10.into()],
+        "Contents" => Object::string_literal("Old note"), "DA" => Object::string_literal("/Helv 12 Tf 1 0 0 rg"), "AP" => dictionary! { "N" => ft_ap },
+        "RC" => Object::string_literal("<body><p>Old note</p></body>"),
+    });
+    annots.push(Object::Reference(ft));
+    doc.get_dictionary_mut(page).unwrap().set("Annots", annots);
+    let form = doc.add_object(dictionary! { "Fields" => fields, "DR" => dictionary! { "Font" => dictionary! { "Helv" => helv } }, "DA" => Object::string_literal("/Helv 0 Tf 0 g") });
+    let cat = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    doc.get_dictionary_mut(cat).unwrap().set("AcroForm", form);
+    doc.save(&path).unwrap();
+    path
+}
+
+/// Text drawn by an annotation's normal appearance (state `state` for buttons).
+fn appearance_text(doc: &Document, annot: &lopdf::Dictionary) -> String {
+    let n = annot.get(b"AP").unwrap().as_dict().unwrap().get(b"N").unwrap();
+    let id = n.as_reference().unwrap();
+    let s = doc.get_object(id).unwrap().as_stream().unwrap();
+    String::from_utf8_lossy(&s.decompressed_content().unwrap_or_else(|_| s.content.clone())).into_owned()
+}
+
+#[test]
+fn form_fields_and_free_text_are_edited() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = form_pdf("form.pdf");
+    let items = annotation_texts(&input, None, Some(0)).unwrap();
+    let kinds: Vec<(AnnotKind, &str, &str)> = items.iter().map(|i| (i.kind, i.name.as_str(), i.value.as_str())).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            (AnnotKind::TextField, "name", "Old name"),
+            (AnnotKind::TextField, "notes", ""),
+            (AnnotKind::TextField, "zip", ""),
+            (AnnotKind::ComboBox, "colour", ""),
+            (AnnotKind::ListBox, "list", ""),
+            (AnnotKind::CheckBox, "agree", "Off"),
+            (AnnotKind::RadioButton, "size", "Off"),
+            (AnnotKind::RadioButton, "size", "Off"),
+            (AnnotKind::FreeText, "", "Old note"),
+        ]
+    );
+    let name = &items[0];
+    assert!((name.x - 72.0 / 612.0).abs() < 1e-4 && (name.y - (792.0 - 700.0) / 792.0).abs() < 1e-4, "{name:?}");
+    assert_eq!(items[3].options, vec!["Red", "Green", "Blue"]);
+    assert_eq!(items[5].on_state.as_deref(), Some("Yes"));
+
+    let set = |annot: usize, text: &str| TextEdit::AnnotationText { page: 0, annot, text: text.into() };
+    let out = tmp("form-out.pdf");
+    let edits = [
+        set(0, "Zoë Ångström"),
+        set(1, "A long note that has to wrap over several lines of the multi-line field to fit in it."),
+        set(2, "12345"),
+        set(3, "Green"),
+        set(4, "Blue"),
+        set(5, "on"),
+        set(7, "b"),
+        set(8, "A new note\nwith two lines"),
+    ];
+    apply_edits(&input, None, &edits, &out, None).unwrap();
+    let after = annotation_texts(&out, None, Some(0)).unwrap();
+    let values: Vec<&str> = after.iter().map(|i| i.value.as_str()).collect();
+    assert_eq!(values, vec!["Zoë Ångström", edits_text(&edits[1]), "12345", "g", "Blue", "Yes", "b", "b", "A new note\nwith two lines"]);
+
+    let doc = Document::load(&out).unwrap();
+    let page = *doc.get_pages().values().next().unwrap();
+    let annots: Vec<lopdf::Dictionary> = doc.get_dictionary(page).unwrap().get(b"Annots").unwrap().as_array().unwrap().iter().map(|o| doc.get_dictionary(o.as_reference().unwrap()).unwrap().clone()).collect();
+    // Text fields get an appearance in an embedded font, with their background and border.
+    let ap = appearance_text(&doc, &annots[0]);
+    assert!(ap.contains("/Tx BMC") && ap.contains(" re f") && ap.contains(" re S") && ap.contains("TJ"), "{ap}");
+    // The multi-line field wraps (automatic size): several lines.
+    assert!(appearance_text(&doc, &annots[1]).matches("Tm").count() >= 2);
+    // Comb: one character per cell.
+    assert_eq!(appearance_text(&doc, &annots[2]).matches("Tm").count(), 5);
+    // The list box highlights its choice.
+    assert!(appearance_text(&doc, &annots[4]).contains("0.6 0.75 0.86 rg"));
+    // Buttons: the state is set on each widget.
+    assert_eq!(annots[5].get(b"AS").unwrap().as_name().unwrap(), b"Yes");
+    assert_eq!(annots[6].get(b"AS").unwrap().as_name().unwrap(), b"Off");
+    assert_eq!(annots[7].get(b"AS").unwrap().as_name().unwrap(), b"b");
+    // The callout keeps its border and line, drops the old text, and gets two lines.
+    let ap = appearance_text(&doc, &annots[8]);
+    assert!(ap.contains(" re") && ap.contains(" l") && !ap.contains("Old note") && ap.matches("Tm").count() == 2, "{ap}");
+    assert!(!annots[8].get(b"RC").unwrap().as_str().map(|s| String::from_utf8_lossy(s).contains("Old")).unwrap(), "rich text not updated");
+
+    // Values that do not fit the field are refused.
+    for (annot, text, want) in [(2, "123456", "at most 5"), (3, "Purple", "not one of the choices"), (5, "maybe", "can be")] {
+        let err = apply_edits(&input, None, &[set(annot, text)], &tmp("form-bad.pdf"), None).unwrap_err();
+        assert!(format!("{err:#}").contains(want), "{err:#}");
+    }
+}
+
+fn edits_text(e: &TextEdit) -> &str {
+    match e {
+        TextEdit::AnnotationText { text, .. } => text,
+        _ => "",
+    }
+}
+
+/// A page with a column of vertical Japanese text (IPA Gothic, Identity-V)
+/// starting at (300, 700), and a horizontal line of the same font.
+fn vertical_pdf(name: &str, text: &str) -> Option<PathBuf> {
+    let data = std::fs::read("/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf").ok()?;
+    let face = ttf_parser::Face::parse(&data, 0).ok()?;
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let file_id = doc.add_object(Stream::new(dictionary! { "Length1" => data.len() as i64 }, data.clone()));
+    let fd_id = doc.add_object(dictionary! {
+        "Type" => "FontDescriptor", "FontName" => "IPAGothic", "Flags" => 4, "FontBBox" => vec![0.into(), (-140).into(), 1000.into(), 880.into()],
+        "ItalicAngle" => 0, "Ascent" => 880, "Descent" => -120, "CapHeight" => 700, "StemV" => 80, "FontFile2" => file_id,
+    });
+    let cid = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "CIDFontType2", "BaseFont" => "IPAGothic", "CIDToGIDMap" => "Identity", "DW" => 1000,
+        "CIDSystemInfo" => dictionary! { "Registry" => Object::string_literal("Adobe"), "Ordering" => Object::string_literal("Identity"), "Supplement" => 0 },
+        "FontDescriptor" => fd_id,
+    });
+    let mut chars: Vec<char> = text.chars().chain("横書き".chars()).collect();
+    chars.sort();
+    chars.dedup();
+    let mut cmap = String::from("/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /U def 1 begincodespacerange <0000> <FFFF> endcodespacerange\n");
+    cmap.push_str(&format!("{} beginbfchar\n", chars.len()));
+    for c in &chars {
+        let g = face.glyph_index(*c)?.0;
+        cmap.push_str(&format!("<{g:04X}> <{:04X}>\n", *c as u32));
+    }
+    cmap.push_str("endbfchar endcmap CMapName currentdict /CMap defineresource pop end end");
+    let tu = doc.add_object(Stream::new(dictionary! {}, cmap.into_bytes()));
+    let font = |doc: &mut Document, enc: &str| doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "IPAGothic", "Encoding" => enc, "DescendantFonts" => vec![cid.into()], "ToUnicode" => tu });
+    let v = font(&mut doc, "Identity-V");
+    let h = font(&mut doc, "Identity-H");
+    let hex = |s: &str| s.chars().map(|c| format!("{:04X}", face.glyph_index(c).map(|g| g.0).unwrap_or(0))).collect::<String>();
+    let content = format!("BT /FV 20 Tf 300 700 Td <{}> Tj ET BT /FH 20 Tf 72 400 Td <{}> Tj ET", hex(text), hex("横書き"));
+    let content_id = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content_id,
+        "Resources" => dictionary! { "Font" => dictionary! { "FV" => v, "FH" => h } },
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1 }));
+    let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog_id);
+    let path = tmp(name);
+    doc.save(&path).ok()?;
+    Some(path)
+}
+
+#[test]
+fn vertical_text_is_edited_down_its_column() {
+    if !pdfium_available() {
+        return;
+    }
+    let Some(input) = vertical_pdf("vertical.pdf", "縦書きの文") else { return };
+    let items = text_items(&input, None, 0, None).unwrap();
+    let v = item(&items, "縦書きの文").clone();
+    assert!(v.h > v.w * 3.0, "{v:?}");
+
+    // Letters the font has: the column grows down from the same top, same font.
+    let out = tmp("vertical-out.pdf");
+    let r = apply_edits(&input, None, &[TextEdit::Replace { page: 0, objects: v.objects.clone(), text: "縦書きの長い文章".into(), fit: false }], &out, None).unwrap();
+    assert!(r.notes.is_empty(), "{:?}", r.notes);
+    let after = text_items(&out, None, 0, None).unwrap();
+    let n = item(&after, "縦書きの長い文章");
+    assert!((n.x - v.x).abs() * 612.0 < 1.0 && (n.y - v.y).abs() * 792.0 < 1.0, "{n:?} vs {v:?}");
+    assert!(n.h > v.h * 1.4 && (n.w - v.w).abs() * 612.0 < 2.0, "{n:?}");
+    assert!(page_content(&out).contains("/FV 20 Tf"), "the column's own font is used");
+    assert!(item(&after, "横書き").w > item(&after, "横書き").h, "the horizontal line is untouched");
+
+    // With fit, the longer text keeps the column's length.
+    let out = tmp("vertical-fit.pdf");
+    apply_edits(&input, None, &[TextEdit::Replace { page: 0, objects: v.objects.clone(), text: "縦書きの長い文章".into(), fit: true }], &out, None).unwrap();
+    let n = item(&text_items(&out, None, 0, None).unwrap(), "縦書きの長い文章").clone();
+    assert!((n.h - v.h).abs() / v.h < 0.08 && (n.y - v.y).abs() * 792.0 < 1.5, "{n:?} vs {v:?}");
+
+    // A character the PDF's font lacks comes from an installed font set
+    // vertically (Identity-V); the size and colour can change.
+    let out = tmp("vertical-restyle.pdf");
+    let edit = TextEdit::Restyle { page: 0, objects: v.objects.clone(), text: Some("縦書きの我们".into()), change: StyleChange { size: Some(16.0), color: Some([200, 0, 0]), ..Default::default() }, fit: false };
+    apply_edits(&input, None, &[edit], &out, None).unwrap();
+    let doc = Document::load(&out).unwrap();
+    let fonts: Vec<&lopdf::Dictionary> = doc.objects.values().filter_map(|o| o.as_dict().ok()).filter(|d| d.has(b"P2WFont")).collect();
+    assert!(!fonts.is_empty() && fonts.iter().all(|d| d.get(b"Encoding").unwrap().as_name().unwrap() == b"Identity-V"));
+    let n = item(&text_items(&out, None, 0, None).unwrap(), "縦書きの我们").clone();
+    assert!(n.h > n.w && (n.x + n.w / 2.0 - v.x - v.w / 2.0).abs() * 612.0 < 2.0, "{n:?}");
+    assert!((n.size - 16.0).abs() < 0.5 && n.color == [200, 0, 0], "{n:?}");
+
+    // A font change is refused.
+    let edit = TextEdit::Restyle { page: 0, objects: v.objects.clone(), text: None, change: StyleChange { bold: Some(true), ..Default::default() }, fit: false };
+    assert!(apply_edits(&input, None, &[edit], &tmp("vertical-bad.pdf"), None).is_err());
 }
