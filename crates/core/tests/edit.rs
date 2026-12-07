@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use lopdf::{dictionary, Document, Object, Stream};
 use pdf2word_core::edit::{
-    annotation_texts, apply_edits, compact, find_replace, find_text, find_text_with, replace_matches_styled, spell_check, StyleFilter, outlined_text, page_text, replace_matches, text_items, Align, FindOptions, ImageChange, NewTextStyle, ParagraphFormat,
+    annotation_texts, apply_edits, check_edits, compact, find_replace, find_text, find_text_with, replace_matches_styled, spell_check, StyleFilter, outlined_text, page_text, replace_matches, text_items, Align, FindOptions, ImageChange, NewTextStyle, ParagraphFormat,
     AnnotKind, Script, StyleChange, StyledSpan, TextEdit, TextItem,
 };
 
@@ -1502,4 +1502,48 @@ fn edit_history_keeps_only_what_each_edit_added() {
     h.redo().unwrap();
     assert_eq!(texts(&text_items(&h.current(), None, 0, None).unwrap()).join(" "), texts_after[1]);
     h.clear();
+}
+
+/// Applies `edits` and checks that nothing else on the pages changed.
+fn assert_clean_edit(name: &str, input: &Path, edits: Vec<TextEdit>) {
+    let out = tmp(&format!("quality-{name}.pdf"));
+    apply_edits(input, None, &edits, &out, None).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+    let q = check_edits(input, &out, None, &edits, None).unwrap();
+    for p in &q.pages {
+        assert!(p.unexpected.is_empty() && p.text_moved.is_empty(), "{name}: page {} changed outside the edit: {:?} moved {:?}", p.page + 1, p.unexpected, p.text_moved);
+    }
+    assert!(q.score >= 99.9, "{name}: score {}", q.score);
+    assert!(q.pages.iter().any(|p| !p.changed.is_empty()), "{name}: nothing changed {q:?} {}", out.display());
+}
+
+#[test]
+fn edits_change_nothing_outside_their_place() {
+    if !pdfium_available() {
+        return;
+    }
+    let content = "BT /F1 12 Tf 72 700 Td 14 TL (The first paragraph has a line) Tj T* (that continues on a second line) Tj T* (and ends on a third line.) Tj 0 -28 Td (The second paragraph starts here) Tj T* (and ends here.) Tj ET BT /F1 10 Tf 400 700 Td (Side note) Tj ET BT /F1 9 Tf 72 100 Td (Footer text) Tj ET";
+    let input = make_pdf("quality.pdf", content, 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let it = |t: &str| item(&pt.items, t).objects.clone();
+    assert_clean_edit("replace", &input, vec![TextEdit::Replace { page: 0, objects: it("and ends here."), text: "and ends right here.".into(), fit: false }]);
+    assert_clean_edit("delete", &input, vec![TextEdit::Delete { page: 0, objects: it("Side note") }]);
+    assert_clean_edit("restyle", &input, vec![TextEdit::Restyle { page: 0, objects: it("Footer text"), text: None, change: StyleChange { bold: Some(true), color: Some([200, 0, 0]), ..Default::default() }, fit: false }]);
+    assert_clean_edit("insert", &input, vec![TextEdit::Insert { page: 0, x: 0.12, y: 0.5, text: "Inserted".into(), size: 12.0, color: [0, 0, 0], style: NewTextStyle::default() }]);
+    assert_clean_edit("redact", &input, vec![TextEdit::Redact { page: 0, x: 0.64, y: 0.1, w: 0.2, h: 0.04, fill: None }]);
+    let objects = para_objects(&pt, "The first");
+    let text = "The first paragraph, rewritten to be quite a bit longer than it was, so that it needs more lines and pushes the next one down.".to_string();
+    assert_clean_edit("paragraph", &input, vec![TextEdit::Paragraph { page: 0, objects, text, fit: false, push_down: true, flow: false, spans: Vec::new(), format: Default::default() }]);
+    let form = form_pdf("quality-form-in.pdf");
+    assert_clean_edit("form", &form, vec![TextEdit::AnnotationText { page: 0, annot: 0, text: "New name".into() }]);
+
+    // A change the edits do not account for is caught.
+    let out = tmp("quality-sneaky.pdf");
+    let moved = TextEdit::Move { page: 0, objects: it("Side note"), dx: 0.0, dy: 0.05 };
+    apply_edits(&input, None, &[moved], &out, None).unwrap();
+    let claimed = [TextEdit::Delete { page: 0, objects: it("Footer text") }];
+    let q = check_edits(&input, &out, None, &claimed, None).unwrap();
+    let p = &q.pages[0];
+    assert!(!p.unexpected.is_empty() && p.text_moved == vec!["Side note".to_string()] && q.score < 90.0, "{q:?}");
+    // The unexpected area is where the note was and went.
+    assert!(p.unexpected.iter().any(|r| r[0] < 400.0 / 612.0 + 0.02 && r[0] + r[2] > 400.0 / 612.0), "{:?}", p.unexpected);
 }

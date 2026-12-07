@@ -1,6 +1,6 @@
 //! `pdf2word` – command-line PDF to DOCX converter.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context};
@@ -149,6 +149,12 @@ struct Args {
     #[arg(long)]
     spell_check: bool,
 
+    /// With --replace/--fill: render each edited page before and after and
+    /// report anything that changed outside the edited text (and text that
+    /// moved), with a score; fails when the score is under 99.
+    #[arg(long)]
+    check: bool,
+
     /// With --replace: keep the earlier revisions in the file (an incremental
     /// update, faster for big files) instead of rewriting it without them.
     #[arg(long)]
@@ -234,9 +240,20 @@ fn pdf_tools(args: &Args) -> anyhow::Result<()> {
         let Some((old, new)) = pair.split_once('=') else { bail!("--replace expects OLD=NEW, got '{pair}'") };
         let next = tmp.join(format!("step{i}.pdf"));
         let opts = pdf2word_core::edit::FindOptions { match_case: args.match_case, whole_word: args.whole_word, regex: args.regex };
-        let (n, report) = pdf2word_core::edit::find_replace(&current, pw, old, new, opts, &next, args.pdfium.as_deref())?;
-        for note in report.notes {
-            log::warn!("{note}");
+        if old.is_empty() {
+            bail!("--replace: nothing to find in '{pair}'");
+        }
+        let matches = pdf2word_core::edit::find_text(&current, pw, old, opts, args.pdfium.as_deref())?;
+        let n = matches.len();
+        if n > 0 {
+            let edits = pdf2word_core::edit::match_edits(&current, pw, &matches, new, &Default::default(), args.pdfium.as_deref())?;
+            let report = pdf2word_core::edit::apply_edits(&current, pw, &edits, &next, args.pdfium.as_deref())?;
+            for note in report.notes {
+                log::warn!("{note}");
+            }
+            if args.check {
+                check(&current, &next, pw, &edits, args, &format!("'{old}' → '{new}'"))?;
+            }
         }
         if !args.quiet {
             log::info!("'{old}' → '{new}': {n} occurrence(s) replaced");
@@ -261,6 +278,9 @@ fn pdf_tools(args: &Args) -> anyhow::Result<()> {
         let report = pdf2word_core::edit::apply_edits(&current, pw, &edits, &next, args.pdfium.as_deref())?;
         for note in report.notes {
             log::warn!("{note}");
+        }
+        if args.check {
+            check(&current, &next, pw, &edits, args, "--fill")?;
         }
         total += edits.len();
         current = next;
@@ -302,6 +322,27 @@ fn pdf_tools(args: &Args) -> anyhow::Result<()> {
 }
 
 /// Lists the words of each input the dictionaries do not know.
+/// Checks that the edits from `before` to `after` changed nothing else.
+fn check(before: &Path, after: &Path, pw: Option<&str>, edits: &[pdf2word_core::edit::TextEdit], args: &Args, what: &str) -> anyhow::Result<()> {
+    let q = pdf2word_core::edit::check_edits(before, after, pw, edits, args.pdfium.as_deref())?;
+    for p in &q.pages {
+        let pct = |r: &[f32; 4]| format!("{:.0}%,{:.0}% {:.0}×{:.0}%", r[0] * 100.0, r[1] * 100.0, r[2] * 100.0, r[3] * 100.0);
+        if !p.unexpected.is_empty() {
+            log::warn!("{what}: page {} also changed at {}", p.page + 1, p.unexpected.iter().map(pct).collect::<Vec<_>>().join("; "));
+        }
+        if !p.text_moved.is_empty() {
+            log::warn!("{what}: page {}: text moved or changed: {}", p.page + 1, p.text_moved.join(" | "));
+        }
+    }
+    if !args.quiet {
+        println!("{what}: edit quality {:.1}/100 ({} page(s) checked)", q.score, q.pages.len());
+    }
+    if q.score < 99.0 {
+        bail!("{what}: the edit changed more than the edited text (score {:.1})", q.score);
+    }
+    Ok(())
+}
+
 fn spell_check(args: &Args) -> anyhow::Result<()> {
     for input in &args.inputs {
         let report = pdf2word_core::edit::spell_check(input, args.password.as_deref(), None, &[], args.pdfium.as_deref())?;

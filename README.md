@@ -310,6 +310,12 @@ start and end of the line are kept as they were too.
   are flattened (no transparency). `edit::document_status()` reports
   whether a file is tagged, its PDF/A level and its **signatures**; editing
   a signed file says that the signatures will not cover the edits.
+* **Edit quality check.** `edit::check_edits()` renders each edited page
+  (and, when text flowed on, the following ones) before and after, and
+  reports the regions that changed outside the places the edits account
+  for, plus any untouched text that moved or changed, with a 0–100 score.
+  The test suite runs every kind of edit through it; `--check` runs it on
+  command-line edits and fails when anything else on the page changed.
 * Edits are saved as **incremental updates** (fast, the original bytes are
   kept); **Save PDF…** writes a compacted file without the earlier revisions,
   so removed text is really gone.
@@ -327,6 +333,7 @@ pdf2word in.pdf --replace "2023=2024" --replace "Acme=Acme Ltd" -o fixed.pdf
                                             # correct the PDF's text (no conversion)
 pdf2word in.pdf --regex --replace '(\d{4})-(\d\d)-(\d\d)=$3/$2/$1'
 pdf2word form.pdf --fill name=Ada --fill agree=on   # fill in form fields
+pdf2word in.pdf --replace "Acme=Acme Ltd" --check   # …and verify nothing else changed
 pdf2word in.pdf --spell-check               # list unknown words with suggestions
 ```
 
@@ -340,7 +347,8 @@ document among the installed languages), `--ocr-dpi`, `--ocr-font`,
 `--password` and `--pdfium`. With `--replace OLD=NEW` (repeatable) the PDF's
 text is corrected and a PDF is written instead (default `<input>-edited.pdf`);
 `--match-case` and `--whole-word` narrow the matches, `--regex` makes OLD a
-regular expression (NEW can use its groups as `$1`), and `--keep-history`
+regular expression (NEW can use its groups as `$1`), `--check` compares the
+pages before and after each edit, and `--keep-history`
 writes an incremental update instead of a compacted file.
 
 ### Library

@@ -25,6 +25,7 @@ mod fontmatch;
 mod fonts;
 mod history;
 mod objects;
+mod quality;
 mod tables;
 mod search;
 mod tags;
@@ -45,6 +46,7 @@ pub use objects::{Align, ObjPath};
 pub use annots::{annotation_texts, AnnotItem, AnnotKind};
 pub use conform::{document_status, DocumentStatus};
 pub use history::History;
+pub use quality::{check_edits, EditQuality, PageQuality};
 pub use search::{dictionaries, spell_check, Misspelling, SpellCheck, StyleFilter};
 pub use tables::{TableCell, TableInfo};
 
@@ -640,6 +642,17 @@ pub fn replace_matches_styled(
     output: &Path,
     pdfium_path: Option<&Path>,
 ) -> anyhow::Result<EditReport> {
+    let edits = match_edits(input, password, matches, replacement, change, pdfium_path)?;
+    if edits.is_empty() {
+        std::fs::copy(input, output)?;
+        return Ok(EditReport::default());
+    }
+    apply_edits(input, password, &edits, output, pdfium_path)
+}
+
+/// The edits [`replace_matches_styled`] makes: one per run that holds a
+/// match (useful to check them with [`check_edits`] afterwards).
+pub fn match_edits(input: &Path, password: Option<&str>, matches: &[Match], replacement: &str, change: &StyleChange, pdfium_path: Option<&Path>) -> anyhow::Result<Vec<TextEdit>> {
     let pdfium = crate::load_pdfium(pdfium_path)?;
     let document = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
     let mut edits = Vec::new();
@@ -703,11 +716,7 @@ pub fn replace_matches_styled(
         }
     }
     drop(document);
-    if edits.is_empty() {
-        std::fs::copy(input, output)?;
-        return Ok(EditReport::default());
-    }
-    apply_edits(input, password, &edits, output, pdfium_path)
+    Ok(edits)
 }
 
 /// Replaces every occurrence of `find`. Returns the number of occurrences replaced.
