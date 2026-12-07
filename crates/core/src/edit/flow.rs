@@ -28,6 +28,46 @@ struct FLine {
     bottom: f64,
     /// Where it was (display points: left, top).
     from: (f64, f64),
+    /// The paragraph it belongs to (lines of one paragraph are kept together
+    /// at a column break: no single first or last line left alone).
+    group: Option<usize>,
+}
+
+/// Paragraph of the rewritten text, and of lines carried from the page before.
+const WRAPPED: usize = usize::MAX;
+const CARRIED: usize = usize::MAX - 1;
+
+fn para_group(a: &Analysis, l: usize) -> Option<usize> {
+    a.paras.iter().position(|p| p.lines.contains(&l))
+}
+
+/// Moves a column break (`cut`: the first line that goes on) so that a
+/// paragraph leaves neither its first line alone at the bottom of the column
+/// (orphan) nor its last line alone at the top of the next (widow).
+fn keep_together(lines: &[FLine], cut: usize, fresh: bool) -> usize {
+    if cut == 0 || cut >= lines.len() {
+        return cut;
+    }
+    let g = lines[cut].group;
+    if g.is_none() || lines[cut - 1].group != g {
+        return cut;
+    }
+    let mut s = cut;
+    while s > 0 && lines[s - 1].group == g {
+        s -= 1;
+    }
+    let mut e = cut;
+    while e < lines.len() && lines[e].group == g {
+        e += 1;
+    }
+    let (before, after) = (cut - s, e - cut);
+    if after == 1 && before >= 3 {
+        cut - 1
+    } else if before == 1 && (s > 0 || !fresh) {
+        s
+    } else {
+        cut
+    }
 }
 
 /// Lines that continue on the next page.
@@ -121,7 +161,7 @@ impl Session<'_, '_> {
         let mut start: Vec<FLine> = (0..w.lines.len())
             .map(|i| {
                 let top = b0[1] + i as f64 * step;
-                FLine { src: LineSrc::Wrapped(i), left: col_left, top, bottom: top + h0, from: (col_left, top) }
+                FLine { src: LineSrc::Wrapped(i), left: col_left, top, bottom: top + h0, from: (col_left, top), group: Some(WRAPPED) }
             })
             .collect();
         let grown = (w.lines.len() as f64 - w.old_lines as f64) * step;
@@ -131,7 +171,7 @@ impl Session<'_, '_> {
             if own.contains(&l) || b[1] < para.bottom - 1.0 || !Self::untouched(a, l, touched) {
                 continue;
             }
-            start.push(FLine { src: LineSrc::Runs(a.lines[l].runs.clone()), left: b[0], top: b[1] + grown, bottom: b[3] + grown, from: (b[0], b[1]) });
+            start.push(FLine { src: LineSrc::Runs(a.lines[l].runs.clone()), left: b[0], top: b[1] + grown, bottom: b[3] + grown, from: (b[0], b[1]), group: para_group(a, l) });
         }
         let col_top = column_lines(a, &body, col_left, col_width).first().map(|l| line_box(a, *l)[1]).unwrap_or(b0[1]);
         let gap = (step - h0).max(0.0);
@@ -169,7 +209,7 @@ impl Session<'_, '_> {
             .lines
             .iter()
             .enumerate()
-            .map(|(i, l)| FLine { src: LineSrc::Carried(i), left: left + l.dx, top: top + l.dy, bottom: top + l.dy + l.height, from: (left + l.dx, top + l.dy) })
+            .map(|(i, l)| FLine { src: LineSrc::Carried(i), left: left + l.dx, top: top + l.dy, bottom: top + l.dy + l.height, from: (left + l.dx, top + l.dy), group: Some(CARRIED) })
             .collect();
         let shift = start.last().map(|l| l.bottom + carry.gap - top).unwrap_or(0.0).max(0.0);
         for l in col {
@@ -177,7 +217,7 @@ impl Session<'_, '_> {
                 continue;
             }
             let b = line_box(a, l);
-            start.push(FLine { src: LineSrc::Runs(a.lines[l].runs.clone()), left: b[0], top: b[1] + shift, bottom: b[3] + shift, from: (b[0], b[1]) });
+            start.push(FLine { src: LineSrc::Runs(a.lines[l].runs.clone()), left: b[0], top: b[1] + shift, bottom: b[3] + shift, from: (b[0], b[1]), group: para_group(a, l) });
         }
         let mut next = Carry { col_left: left, col_top: top, col_width: carry.col_width, body_bottom, gap: carry.gap, lines: Vec::new() };
         let incoming = carry.lines;
@@ -218,6 +258,7 @@ impl Session<'_, '_> {
                 // A line taller than the column still has to go somewhere.
                 cut = 1.min(pending.len());
             }
+            let cut = keep_together(&pending, cut, fresh);
             placed.extend(pending.drain(..cut));
             if pending.is_empty() {
                 break;
@@ -238,7 +279,7 @@ impl Session<'_, '_> {
             for l in lines {
                 let b = line_box(a, l);
                 used.extend(a.lines[l].runs.first().copied());
-                pending.push(FLine { src: LineSrc::Runs(a.lines[l].runs.clone()), left: b[0], top: b[1] + shift, bottom: b[3] + shift, from: (b[0], b[1]) });
+                pending.push(FLine { src: LineSrc::Runs(a.lines[l].runs.clone()), left: b[0], top: b[1] + shift, bottom: b[3] + shift, from: (b[0], b[1]), group: para_group(a, l) });
             }
             col_left = next;
             fresh = false;
@@ -280,7 +321,7 @@ impl Session<'_, '_> {
                             r
                         })
                         .collect();
-                    plan.containers[c0].appended.push(Out::Block(Segment { prefix: String::new(), reset: true, runs, resume: String::new() }));
+                    plan.containers[c0].appended.push(Out::Block(Segment { prefix: String::new(), reset: true, runs, resume: String::new(), moved: false }));
                 }
             }
         }
@@ -354,6 +395,7 @@ impl Session<'_, '_> {
                 tm: Some(tm),
                 items: sh.raw_tokens().into_iter().map(Item::Tok).collect(),
                 base_rise: sh.rise,
+                deco: Vec::new(),
             });
             let op = &plan.containers[c].scan.ops[sh.op];
             let (s, e) = (op.start, op.end);
@@ -451,4 +493,29 @@ fn shift_runs(w: &mut Wrapped, i: usize, v: (f64, f64)) -> anyhow::Result<()> {
         r.tm = r.tm.map(|t| mul(&t, &translate(vt.0, vt.1)));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(groups: &[Option<usize>]) -> Vec<FLine> {
+        groups.iter().map(|g| FLine { src: LineSrc::Wrapped(0), left: 0.0, top: 0.0, bottom: 0.0, from: (0.0, 0.0), group: *g }).collect()
+    }
+
+    #[test]
+    fn widows_and_orphans() {
+        // A paragraph of four lines broken after its third: one more line goes along.
+        let l = lines(&[Some(1), Some(1), Some(1), Some(1), Some(2)]);
+        assert_eq!(keep_together(&l, 3, true), 2);
+        // Its first line alone at the bottom: it goes along too.
+        let l = lines(&[Some(0), Some(1), Some(1), Some(1)]);
+        assert_eq!(keep_together(&l, 2, true), 1);
+        // Two and two stays.
+        let l = lines(&[Some(1), Some(1), Some(1), Some(1)]);
+        assert_eq!(keep_together(&l, 2, true), 2);
+        // Different paragraphs are not held together.
+        let l = lines(&[Some(1), Some(2)]);
+        assert_eq!(keep_together(&l, 1, true), 1);
+    }
 }

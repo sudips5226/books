@@ -17,6 +17,7 @@ ApplicationWindow {
     readonly property color accent: "#2b579a"
     readonly property bool dark: palette.window.hslLightness < 0.5
     readonly property color subtle: dark ? "#9aa4b2" : "#5f6b7a"
+    readonly property var swatches: ["#000000", "#1f4e79", "#c00000", "#2e7d32", "#7030a0", "#808080"]
     readonly property var queue: JSON.parse(conv.queueJson)
     readonly property var structure: JSON.parse(conv.structureJson)
     readonly property var pageText: JSON.parse(conv.pageTextJson)
@@ -29,6 +30,71 @@ ApplicationWindow {
     property bool paragraphMode: false
     // Runs selected with Ctrl/Shift-click.
     property var selection: []
+    // Copied runs with their look, for pasting with formatting.
+    property var clip: []
+    property string clipText: ""
+    // Where the pointer last was on the page (fractions), for pasting.
+    property point pastePoint: Qt.point(-1, -1)
+    // Arrow-key moves of the selection not yet applied (fractions of the page).
+    property real nudgeX: 0
+    property real nudgeY: 0
+    // Alignment guides while dragging (overlay pixels, -1: none).
+    property real guideX: -1
+    property real guideY: -1
+
+    function familyOf(font) {
+        var n = String(font || "").replace(/^[A-Z]{6}\+/, "").replace(/\s*\(.*\)$/, "").split(/[-,]/)[0]
+        n = n.replace(/(PSMT|MT|PS|Bold|Italic|Oblique|Regular)+$/g, "").replace(/([a-z])([A-Z])/g, "$1 $2").trim()
+        // The standard PDF fonts: their generic families.
+        var std = { "Helvetica": "", "Arial": "", "Times": "serif", "Times Roman": "serif", "Courier": "mono" }
+        return std[n] !== undefined ? std[n] : n
+    }
+    function copySelection(cut) {
+        if (paragraphMode || selection.length === 0) return
+        var sel = selection.slice().sort((a, b) => a - b)
+        var items = [], lines = []
+        for (var k = 0; k < sel.length; k++) {
+            var t = textItems[sel[k]]
+            if (!t) continue
+            items.push({ x: t.x, y: t.y, text: t.text, size: t.size,
+                         style: { family: familyOf(t.font) || (t.serif ? "serif" : ""), bold: t.bold, italic: t.italic, color: t.color } })
+            lines.push(t.text)
+        }
+        clip = items
+        clipText = lines.join("\n")
+        clipHelper.text = clipText
+        clipHelper.selectAll()
+        clipHelper.copy()
+        if (cut) { conv.deleteItems(JSON.stringify(sel)); selection = [] }
+    }
+    function paste() {
+        clipHelper.text = ""
+        clipHelper.paste()
+        var sys = clipHelper.text
+        var at = pastePoint.x >= 0 ? pastePoint : null
+        if (clip.length > 0 && (sys.length === 0 || sys === clipText)) {
+            // Formatted: keep the pieces' places relative to each other.
+            // The group's top-left corner goes to the pointer, the group staying on the page.
+            var x0 = Math.min.apply(null, clip.map(c => c.x)), y0 = Math.min.apply(null, clip.map(c => c.y))
+            var x1 = Math.max.apply(null, clip.map(c => c.x + 0.6 * c.text.length * c.size / (pageText.w || 612)))
+            var y1 = Math.max.apply(null, clip.map(c => c.y + 1.2 * c.size / (pageText.h || 792)))
+            var tx = at ? at.x : x0 + 0.02, ty = at ? at.y : y0 + 0.02
+            tx = Math.max(0, Math.min(tx, 1 - (x1 - x0)))
+            ty = Math.max(0, Math.min(ty, 1 - (y1 - y0)))
+            var dx = tx - x0, dy = ty - y0
+            var placed = clip.map(c => Object.assign({}, c, { x: c.x + dx, y: c.y + dy }))
+            reselect = placed
+            conv.insertItems(JSON.stringify(placed))
+        } else if (sys.trim().length > 0) {
+            conv.insertItems(JSON.stringify([{ x: at ? at.x : 0.1, y: at ? at.y : 0.1, text: sys, size: 11, style: {} }]))
+        }
+    }
+    readonly property bool canNudge: conv.editMode && editIndex < 0 && selection.length > 0 && !paragraphMode && !conv.editBusy
+    function nudge(dx, dy) {
+        nudgeX += dx
+        nudgeY += dy
+        nudgeTimer.restart()
+    }
     // The run (or paragraph) in the on-page editor, -1 for none.
     property int editIndex: -1
     // Open the editor on this run once the page has been read again (Tab).
@@ -56,8 +122,37 @@ ApplicationWindow {
     function esc(t) {
         return String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     }
+    // Lines to select again once the page is read again (after a move or paste).
+    property var reselect: []
+    property int reselectTries: 0
+    function selectLike(wanted) {
+        // pageText.items, not textItems: this runs before that binding is updated.
+        var items = pageText.items || []
+        var found = []
+        for (var k = 0; k < wanted.length; k++) {
+            var w = wanted[k], best = -1, dist = 0.03
+            for (var i = 0; i < items.length; i++) {
+                var t = items[i]
+                var d = Math.abs(t.x - w.x) + Math.abs(t.y - w.y)
+                if (t.text.trim() === w.text.trim() && d < dist && found.indexOf(i) < 0) { best = i; dist = d }
+            }
+            if (best >= 0) found.push(best)
+        }
+        return found
+    }
     onPageTextChanged: {
         selection = []
+        if (reselect.length > 0 && !conv.previewing) {
+            // The page can be read more than once while an edit is applied:
+            // wait for the one that has the lines (a few tries at most).
+            var found = selectLike(reselect)
+            reselectTries += 1
+            if (found.length > 0 || reselectTries > 3) {
+                selection = found
+                reselect = []
+                reselectTries = 0
+            }
+        }
         if (nextAfterEdit >= 0) {
             var n = nextAfterEdit
             nextAfterEdit = -1
@@ -142,6 +237,23 @@ ApplicationWindow {
         discardDialog.open()
     }
 
+    // The system clipboard (QML has no clipboard API of its own).
+    TextEdit { id: clipHelper; visible: false; textFormat: TextEdit.PlainText }
+
+    Timer {
+        id: nudgeTimer
+        interval: 600
+        onTriggered: {
+            if (window.selection.length > 0 && (window.nudgeX !== 0 || window.nudgeY !== 0)) {
+                window.reselect = window.selection.map(i => window.textItems[i]).filter(t => !!t)
+                    .map(t => ({ text: t.text, x: t.x + window.nudgeX, y: t.y + window.nudgeY }))
+                conv.moveItems(JSON.stringify(window.selection), window.nudgeX, window.nudgeY)
+            }
+            window.nudgeX = 0
+            window.nudgeY = 0
+        }
+    }
+
     Converter {
         id: conv
         Component.onCompleted: openFromArguments()
@@ -185,34 +297,58 @@ ApplicationWindow {
         onAccepted: conv.saveEditedPdf(selectedFile)
     }
 
-    // Add new text where the page was clicked.
+    // Add new text where the page was clicked, or in a box drawn on it.
     Dialog {
         id: insertDialog
         property real px: 0
         property real py: 0
-        title: "Add text"
+        // Width of the text box (fraction of the page); 0 for a point.
+        property real pw: 0
+        property string pickedColor: "#000000"
+        title: pw > 0 ? "Add a text box" : "Add text"
         modal: true
         anchors.centerIn: parent
-        width: Math.min(window.width - 80, 560)
+        width: Math.min(window.width - 80, 600)
         standardButtons: Dialog.Ok | Dialog.Cancel
         onOpened: { insertField.text = ""; insertField.forceActiveFocus() }
-        onAccepted: conv.insertText(px, py, insertField.text, insertSize.value,
-                                     insertFamily.currentIndex + (insertBold.checked ? 4 : 0) + (insertItalic.checked ? 8 : 0))
+        function styleJson() {
+            var fam = ["", "serif", "mono"][insertFamily.currentIndex]
+            if (insertFamily.editText && insertFamily.find(insertFamily.editText) < 0) fam = insertFamily.editText
+            var st = { family: fam, bold: insertBold.checked, italic: insertItalic.checked,
+                       underline: insertUnderline.checked, strike: insertStrike.checked, color: pickedColor }
+            if (pw > 0) { st.width = pw; st.align = ["left", "center", "right"][insertAlign.currentIndex] }
+            return JSON.stringify(st)
+        }
+        onAccepted: conv.insertText(px, py, insertField.text, insertSize.value, styleJson())
 
         ColumnLayout {
             anchors.fill: parent
             spacing: 8
-            TextField {
-                id: insertField
+            ScrollView {
                 Layout.fillWidth: true
-                placeholderText: "New text"
-                onAccepted: insertDialog.accept()
+                Layout.preferredHeight: 110
+                TextArea {
+                    id: insertField
+                    placeholderText: insertDialog.pw > 0 ? "Text of the box: it wraps at the box's width" : "New text (Enter for a new line)"
+                    wrapMode: TextEdit.Wrap
+                    font.bold: insertBold.checked
+                    font.italic: insertItalic.checked
+                    font.underline: insertUnderline.checked
+                    font.strikeout: insertStrike.checked
+                    color: insertDialog.pickedColor
+                    Keys.onReturnPressed: (event) => {
+                        if (event.modifiers & Qt.ControlModifier) insertDialog.accept(); else event.accepted = false
+                    }
+                }
             }
             RowLayout {
-                spacing: 8
+                spacing: 6
                 ComboBox {
                     id: insertFamily
+                    editable: true
                     model: ["Sans-serif", "Serif", "Monospace"]
+                    ToolTip.text: "A generic family, or type the name of an installed font"
+                    ToolTip.visible: hovered
                 }
                 SpinBox {
                     id: insertSize
@@ -222,9 +358,48 @@ ApplicationWindow {
                     editable: true
                 }
                 Label { text: "pt" }
-                CheckBox { id: insertBold; text: "Bold" }
-                CheckBox { id: insertItalic; text: "Italic" }
+                ToolButton { id: insertBold; text: "B"; font.bold: true; checkable: true; ToolTip.text: "Bold"; ToolTip.visible: hovered }
+                ToolButton { id: insertItalic; text: "I"; font.italic: true; checkable: true; ToolTip.text: "Italic"; ToolTip.visible: hovered }
+                ToolButton { id: insertUnderline; text: "U"; font.underline: true; checkable: true; ToolTip.text: "Underline"; ToolTip.visible: hovered }
+                ToolButton { id: insertStrike; text: "S"; font.strikeout: true; checkable: true; ToolTip.text: "Strike through"; ToolTip.visible: hovered }
+                ComboBox {
+                    id: insertAlign
+                    visible: insertDialog.pw > 0
+                    model: ["Left", "Centre", "Right"]
+                }
             }
+            RowLayout {
+                spacing: 6
+                Repeater {
+                    model: window.swatches
+                    delegate: Rectangle {
+                        required property string modelData
+                        width: 18
+                        height: 18
+                        radius: 9
+                        color: modelData
+                        border.width: insertDialog.pickedColor === modelData ? 3 : 1
+                        border.color: insertDialog.pickedColor === modelData ? window.accent : "#999999"
+                        MouseArea { anchors.fill: parent; onClicked: insertDialog.pickedColor = parent.modelData }
+                    }
+                }
+                Button { text: "More…"; flat: true; onClicked: { colorDialog.target = "insert"; colorDialog.selectedColor = insertDialog.pickedColor; colorDialog.open() } }
+                Item { Layout.fillWidth: true }
+                Label { text: "Ctrl+Enter adds the text"; color: window.subtle; font.pointSize: 8 }
+            }
+        }
+    }
+
+    ColorDialog {
+        id: colorDialog
+        // Who asked: "insert", "run" or "span".
+        property string target: ""
+        onAccepted: {
+            var c = String(selectedColor).substring(0, 7)
+            if (selectedColor.a !== undefined) c = "#" + [selectedColor.r, selectedColor.g, selectedColor.b].map(v => ("0" + Math.round(v * 255).toString(16)).slice(-2)).join("")
+            if (target === "insert") insertDialog.pickedColor = c
+            else if (target === "run") { editor.pickedColor = c; editor.schedulePreview() }
+            else if (target === "span") editor.setSpanColor(c)
         }
     }
 
@@ -306,17 +481,39 @@ ApplicationWindow {
         title: "Find and replace in the PDF"
         modal: false
         anchors.centerIn: parent
-        width: Math.min(window.width - 80, 680)
-        height: Math.min(window.height - 80, 540)
+        width: Math.min(window.width - 80, 760)
+        height: Math.min(window.height - 80, 600)
         standardButtons: Dialog.Close
         readonly property var results: JSON.parse(conv.findJson)
+        // Results of a spell check (with suggestions) rather than of a search.
+        readonly property bool spelling: results.length > 0 && results[0].suggestions !== undefined
         property var unticked: ({})
         onOpened: findField.forceActiveFocus()
         onResultsChanged: unticked = ({})
-        function search() {
-            if (findField.text.length > 0)
-                conv.findText(findField.text, matchCase.checked, wholeWord.checked)
+        function options() {
+            var o = { regex: regexBox.checked }
+            if (styleBox.currentIndex === 1) o.bold = true
+            if (styleBox.currentIndex === 2) o.italic = true
+            if (styleBox.currentIndex === 3) o.bold = false
+            if (fontField.text.trim().length > 0) o.font = fontField.text
+            if (minSizeBox.value > 0) o.minSize = minSizeBox.value
+            return JSON.stringify(o)
         }
+        function hasFilter() { return styleBox.currentIndex > 0 || fontField.text.trim().length > 0 || minSizeBox.value > 0 }
+        function search() {
+            if (findField.text.length > 0 || hasFilter())
+                conv.findText(findField.text, matchCase.checked, wholeWord.checked, options())
+        }
+        // The look given to the replacement text.
+        function replaceStyle() {
+            var st = {}
+            if (repBold.checked) st.bold = true
+            if (repItalic.checked) st.italic = true
+            if (repUnderline.checked) st.underline = true
+            if (repColor.length > 0) st.color = repColor
+            return JSON.stringify(st)
+        }
+        property string repColor: ""
         function ticked() {
             var v = []
             for (var k = 0; k < results.length; k++)
@@ -329,11 +526,38 @@ ApplicationWindow {
             spacing: 8
             RowLayout {
                 TextField { id: findField; Layout.fillWidth: true; placeholderText: "Find"; onAccepted: findDialog.search() }
-                Button { text: "Find"; enabled: !conv.findBusy && findField.text.length > 0; onClicked: findDialog.search() }
+                Button { text: "Find"; enabled: !conv.findBusy && (findField.text.length > 0 || findDialog.hasFilter()); onClicked: findDialog.search() }
+                Button {
+                    text: "Check spelling"
+                    enabled: !conv.findBusy
+                    onClicked: conv.checkSpelling()
+                    ToolTip.text: "List the words the installed dictionaries do not know, with suggestions"
+                    ToolTip.visible: hovered
+                }
             }
             RowLayout {
                 CheckBox { id: matchCase; text: "Match case" }
                 CheckBox { id: wholeWord; text: "Whole words" }
+                CheckBox {
+                    id: regexBox
+                    text: "Regular expression"
+                    ToolTip.text: "Find a pattern, e.g. \\d{4}; the replacement can use its groups as $1, $2"
+                    ToolTip.visible: hovered
+                }
+            }
+            RowLayout {
+                Label { text: "In text that is"; color: window.subtle }
+                ComboBox { id: styleBox; model: ["any style", "bold", "italic", "not bold"]; implicitWidth: 120 }
+                TextField { id: fontField; placeholderText: "font (part of its name)"; Layout.preferredWidth: 170 }
+                SpinBox {
+                    id: minSizeBox
+                    from: 0
+                    to: 200
+                    editable: true
+                    implicitWidth: 130
+                    textFromValue: (v) => v === 0 ? "any size" : "≥ " + v + " pt"
+                    valueFromText: (t) => { var m = String(t).match(/\d+/); return m ? Number(m[0]) : 0 }
+                }
                 Item { Layout.fillWidth: true }
                 BusyIndicator { running: conv.findBusy; visible: running; implicitHeight: 24; implicitWidth: 24 }
                 Label {
@@ -348,6 +572,7 @@ ApplicationWindow {
                 model: findDialog.results
                 ScrollBar.vertical: ScrollBar {}
                 delegate: CheckDelegate {
+                    id: resultRow
                     required property var modelData
                     width: ListView.view.width
                     checked: !findDialog.unticked[modelData.i]
@@ -356,17 +581,50 @@ ApplicationWindow {
                         u[modelData.i] = !checked
                         findDialog.unticked = u
                     }
-                    contentItem: Label {
-                        rightPadding: 28
-                        textFormat: Text.StyledText
-                        elide: Text.ElideRight
-                        text: "<font color='" + window.subtle + "'>p. " + modelData.page + "</font>  …" + window.esc(modelData.before)
-                              + "<b>" + window.esc(modelData.found) + "</b>" + window.esc(modelData.after) + "…"
+                    contentItem: RowLayout {
+                        Label {
+                            Layout.fillWidth: true
+                            textFormat: Text.StyledText
+                            elide: Text.ElideRight
+                            text: "<font color='" + window.subtle + "'>p. " + modelData.page + "</font>  …" + window.esc(modelData.before)
+                                  + "<b>" + window.esc(modelData.found) + "</b>" + window.esc(modelData.after) + "…"
+                        }
+                        // Spell check: a click on a suggestion corrects this word.
+                        Repeater {
+                            model: (modelData.suggestions || []).slice(0, 3)
+                            delegate: Button {
+                                required property string modelData
+                                text: modelData
+                                flat: true
+                                enabled: !conv.editBusy && !conv.busy
+                                onClicked: conv.replaceFound(JSON.stringify([resultRow.modelData.i]), modelData, "{}")
+                            }
+                        }
+                        // Room for the tick box.
+                        Item { implicitWidth: 28 }
                     }
                 }
             }
             RowLayout {
-                TextField { id: replaceField; Layout.fillWidth: true; placeholderText: "Replace with" }
+                TextField { id: replaceField; Layout.fillWidth: true; placeholderText: regexBox.checked ? "Replace with ($1 for the first group)" : "Replace with" }
+                ToolButton { id: repBold; text: "B"; font.bold: true; checkable: true; ToolTip.text: "Make the replacement bold"; ToolTip.visible: hovered }
+                ToolButton { id: repItalic; text: "I"; font.italic: true; checkable: true; ToolTip.text: "Make the replacement italic"; ToolTip.visible: hovered }
+                ToolButton { id: repUnderline; text: "U"; font.underline: true; checkable: true; ToolTip.text: "Underline the replacement"; ToolTip.visible: hovered }
+                Repeater {
+                    model: ["", "#c00000", "#1f4e79", "#2e7d32"]
+                    delegate: Rectangle {
+                        required property string modelData
+                        width: 16
+                        height: 16
+                        radius: 8
+                        color: modelData === "" ? "transparent" : modelData
+                        border.width: findDialog.repColor === modelData ? 3 : 1
+                        border.color: findDialog.repColor === modelData ? window.accent : "#999999"
+                        Label { anchors.centerIn: parent; text: parent.modelData === "" ? "∅" : ""; font.pointSize: 7 }
+                        MouseArea { anchors.fill: parent; onClicked: findDialog.repColor = parent.modelData }
+                        ToolTip.text: modelData === "" ? "Keep the colour" : "Colour of the replacement"
+                    }
+                }
                 Button {
                     text: "Redact ticked"
                     enabled: findDialog.results.length > 0 && !conv.editBusy && !conv.busy
@@ -377,7 +635,7 @@ ApplicationWindow {
                 Button {
                     text: "Replace ticked"
                     enabled: findDialog.results.length > 0 && !conv.editBusy && !conv.busy
-                    onClicked: conv.replaceFound(JSON.stringify(findDialog.ticked()), replaceField.text)
+                    onClicked: conv.replaceFound(JSON.stringify(findDialog.ticked()), replaceField.text, findDialog.replaceStyle())
                 }
             }
         }
@@ -497,19 +755,45 @@ ApplicationWindow {
                         height: preview.paintedHeight
                         enabled: !conv.busy
 
-                        // A click on empty space adds text there.
+                        // A click on empty space adds text there; dragging
+                        // draws a text box the text wraps in.
                         MouseArea {
+                            id: emptyArea
                             anchors.fill: parent
                             cursorShape: Qt.IBeamCursor
-                            onClicked: (mouse) => {
+                            property point start
+                            property rect band: Qt.rect(0, 0, 0, 0)
+                            hoverEnabled: true
+                            onPressed: (m) => { start = Qt.point(m.x, m.y); band = Qt.rect(m.x, m.y, 0, 0) }
+                            onPositionChanged: (m) => {
+                                window.pastePoint = Qt.point(m.x / width, m.y / height)
+                                if (pressed && window.editIndex < 0)
+                                    band = Qt.rect(Math.min(start.x, m.x), Math.min(start.y, m.y), Math.abs(m.x - start.x), Math.abs(m.y - start.y))
+                            }
+                            onReleased: (m) => {
+                                var b = band
+                                band = Qt.rect(0, 0, 0, 0)
                                 if (window.editIndex >= 0) {
                                     window.closeEditor(true)
                                     return
                                 }
                                 window.selection = []
-                                insertDialog.px = mouse.x / width
-                                insertDialog.py = mouse.y / height
+                                var box = b.width > 12
+                                insertDialog.px = (box ? b.x : m.x) / width
+                                insertDialog.py = (box ? b.y : m.y) / height
+                                insertDialog.pw = box ? b.width / width : 0
                                 insertDialog.open()
+                            }
+                            onExited: window.pastePoint = Qt.point(-1, -1)
+                            Rectangle {
+                                x: emptyArea.band.x
+                                y: emptyArea.band.y
+                                width: emptyArea.band.width
+                                height: emptyArea.band.height
+                                visible: width > 0
+                                color: Qt.rgba(window.accent.r, window.accent.g, window.accent.b, 0.08)
+                                border.color: window.accent
+                                border.width: 1.5
                             }
                         }
 
@@ -520,12 +804,12 @@ ApplicationWindow {
                                 required property var modelData
                                 required property int index
                                 readonly property bool outlined: !window.paragraphMode && modelData.outlined === true
-                                readonly property bool selected: !window.paragraphMode && window.selection.indexOf(index) >= 0
+                                readonly property bool selected: window.selection.indexOf(index) >= 0
                                 readonly property bool current: window.editIndex === index
                                 property real dragX: 0
                                 property real dragY: 0
-                                x: modelData.x * editOverlay.width - 2 + dragX
-                                y: modelData.y * editOverlay.height - 2 + dragY
+                                x: modelData.x * editOverlay.width - 2 + dragX + (selected ? window.nudgeX * editOverlay.width : 0)
+                                y: modelData.y * editOverlay.height - 2 + dragY + (selected ? window.nudgeY * editOverlay.height : 0)
                                 width: Math.max(4, modelData.w * editOverlay.width + 4)
                                 height: Math.max(4, modelData.h * editOverlay.height + 4)
                                 radius: 2
@@ -548,9 +832,28 @@ ApplicationWindow {
                                         var dx = mouse.x - start.x, dy = mouse.y - start.y
                                         if (!dragging && Math.abs(dx) + Math.abs(dy) > 5)
                                             dragging = true
-                                        if (dragging) { box.dragX = dx; box.dragY = dy }
+                                        if (!dragging) return
+                                        // Snap to the left edges and tops of the other lines.
+                                        var W = editOverlay.width, H = editOverlay.height
+                                        var nx = box.modelData.x * W + dx, ny = box.modelData.y * H + dy
+                                        var gx = -1, gy = -1, best = 5, bestY = 4
+                                        for (var k = 0; k < window.textItems.length; k++) {
+                                            if (k === box.index) continue
+                                            var o = window.textItems[k]
+                                            var ex = Math.abs(o.x * W - nx), ey = Math.abs(o.y * H - ny)
+                                            if (ex < best) { best = ex; gx = o.x * W }
+                                            if (ey < bestY) { bestY = ey; gy = o.y * H }
+                                        }
+                                        if (gx >= 0) dx += gx - nx
+                                        if (gy >= 0) dy += gy - ny
+                                        window.guideX = gx
+                                        window.guideY = gy
+                                        box.dragX = dx
+                                        box.dragY = dy
                                     }
                                     onReleased: (mouse) => {
+                                        window.guideX = -1
+                                        window.guideY = -1
                                         if (dragging) {
                                             conv.moveText(box.index, box.dragX / editOverlay.width, box.dragY / editOverlay.height)
                                             dragging = false
@@ -560,7 +863,7 @@ ApplicationWindow {
                                     onClicked: (mouse) => {
                                         if (box.dragX !== 0 || box.dragY !== 0)
                                             return
-                                        if (!window.paragraphMode && (mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.MetaModifier))) {
+                                        if (mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.MetaModifier)) {
                                             window.toggleSelected(box.index)
                                             return
                                         }
@@ -570,11 +873,303 @@ ApplicationWindow {
                                 }
                                 ToolTip.visible: textHover.containsMouse && window.editIndex < 0
                                 ToolTip.text: window.paragraphMode
-                                              ? "Paragraph, " + modelData.lines + (modelData.lines === 1 ? " line" : " lines") + " — click to edit"
+                                              ? (modelData.role ? modelData.role + " · " : "") + "Paragraph, " + modelData.lines + (modelData.lines === 1 ? " line" : " lines") + " — click to edit, Ctrl-click to select (to join)"
                                               : modelData.font + " · " + modelData.size + " pt — click to edit, drag to move, Ctrl-click to select"
                                 ToolTip.delay: 500
                             }
                         }
+                    }
+
+                    // Form fields and free-text notes: click to fill in or change.
+                    Repeater {
+                        model: conv.editMode && !window.redactMode && preview.status === Image.Ready ? (window.pageText.annots || []) : []
+                        delegate: Rectangle {
+                            id: fieldBox
+                            required property var modelData
+                            readonly property bool toggle: modelData.kind === "CheckBox" || modelData.kind === "RadioButton"
+                            readonly property bool on: toggle && modelData.value !== "Off" && modelData.value !== "" && (modelData.kind === "CheckBox" || modelData.value === modelData.on)
+                            x: editOverlay.x + modelData.x * editOverlay.width
+                            y: editOverlay.y + modelData.y * editOverlay.height
+                            width: Math.max(8, modelData.w * editOverlay.width)
+                            height: Math.max(8, modelData.h * editOverlay.height)
+                            z: 4
+                            radius: 2
+                            color: Qt.rgba(0.56, 0.27, 0.68, fieldArea.containsMouse ? 0.2 : 0.07)
+                            border.color: "#8e44ad"
+                            border.width: fieldArea.containsMouse ? 2 : 1
+                            MouseArea {
+                                id: fieldArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                enabled: !conv.editBusy
+                                cursorShape: fieldBox.modelData.readOnly ? Qt.ForbiddenCursor : Qt.PointingHandCursor
+                                onClicked: {
+                                    var m = fieldBox.modelData
+                                    if (m.readOnly) return
+                                    window.closeEditor(true)
+                                    if (m.kind === "CheckBox") conv.setAnnotation(m.i, fieldBox.on ? "off" : "on")
+                                    else if (m.kind === "RadioButton") { if (!fieldBox.on) conv.setAnnotation(m.i, m.on) }
+                                    else fieldEditor.edit(m, fieldBox)
+                                }
+                            }
+                            ToolTip.visible: fieldArea.containsMouse
+                            ToolTip.delay: 400
+                            ToolTip.text: (modelData.kind === "FreeText" ? "Note" : (modelData.name || "Field")) + (modelData.readOnly ? " (read-only)" : "")
+                                          + (toggle ? (on ? " — on, click to clear" : " — click to select") : " — click to change")
+                        }
+                    }
+                    Popup {
+                        id: fieldEditor
+                        property var field: ({})
+                        z: 30
+                        padding: 10
+                        modal: false
+                        focus: true
+                        function edit(m, box) {
+                            field = m
+                            fieldText.text = m.value
+                            fieldArea2.text = m.value
+                            fieldChoice.currentIndex = Math.max(0, (m.options || []).indexOf(m.value))
+                            x = Math.max(4, Math.min(box.x, stage.width - width - 4))
+                            y = box.y + box.height + 6 + height > stage.height ? Math.max(4, box.y - height - 6) : box.y + box.height + 6
+                            open()
+                            if (multi) fieldArea2.forceActiveFocus(); else if (!choice) { fieldText.forceActiveFocus(); fieldText.selectAll() }
+                        }
+                        readonly property bool choice: field.kind === "ComboBox" || field.kind === "ListBox"
+                        readonly property bool multi: field.kind === "FreeText" || field.multiline === true
+                        function value() { return choice ? fieldChoice.currentText : multi ? fieldArea2.text : fieldText.text }
+                        function commit() { conv.setAnnotation(field.i, value()); close() }
+                        background: Rectangle { color: window.palette.window; border.color: "#8e44ad"; border.width: 1.5; radius: 6 }
+                        ColumnLayout {
+                            spacing: 6
+                            Label {
+                                text: fieldEditor.field.kind === "FreeText" ? "Note on the page" : (fieldEditor.field.name || "Form field")
+                                      + (fieldEditor.field.maxLen ? " · at most " + fieldEditor.field.maxLen + " characters" : "")
+                                color: window.subtle
+                                font.pointSize: 9
+                            }
+                            TextField {
+                                id: fieldText
+                                visible: !fieldEditor.choice && !fieldEditor.multi
+                                Layout.preferredWidth: 320
+                                maximumLength: fieldEditor.field.maxLen || 32767
+                                onAccepted: fieldEditor.commit()
+                                Keys.onEscapePressed: fieldEditor.close()
+                            }
+                            ScrollView {
+                                visible: fieldEditor.multi
+                                Layout.preferredWidth: 360
+                                Layout.preferredHeight: 110
+                                TextArea {
+                                    id: fieldArea2
+                                    wrapMode: TextEdit.Wrap
+                                    Keys.onEscapePressed: fieldEditor.close()
+                                    Keys.onReturnPressed: (event) => { if (event.modifiers & Qt.ControlModifier) fieldEditor.commit(); else event.accepted = false }
+                                }
+                            }
+                            ComboBox {
+                                id: fieldChoice
+                                visible: fieldEditor.choice
+                                Layout.preferredWidth: 320
+                                model: fieldEditor.field.options || []
+                            }
+                            RowLayout {
+                                Item { Layout.fillWidth: true }
+                                Button { text: "Cancel"; onClicked: fieldEditor.close() }
+                                Button { text: "Apply"; highlighted: true; enabled: !conv.editBusy; onClicked: fieldEditor.commit() }
+                            }
+                        }
+                    }
+
+                    // Alignment guides while a line is dragged.
+                    Rectangle {
+                        visible: window.guideX >= 0
+                        x: editOverlay.x + window.guideX
+                        y: editOverlay.y
+                        width: 1
+                        height: editOverlay.height
+                        color: "#e91e63"
+                        z: 16
+                    }
+                    Rectangle {
+                        visible: window.guideY >= 0
+                        x: editOverlay.x
+                        y: editOverlay.y + window.guideY
+                        width: editOverlay.width
+                        height: 1
+                        color: "#e91e63"
+                        z: 16
+                    }
+
+                    // A paragraph is edited in place too: its text, rewrapped at the
+                    // paragraph's width, over the paragraph; the rest of the page
+                    // shows the live preview (text moved down, flowed on).
+                    Rectangle {
+                        id: inPlacePara
+                        readonly property var t: window.editTarget || ({ x: 0, y: 0, w: 0, h: 0 })
+                        readonly property real k: editOverlay.height / (window.pageText.h || 792)
+                        readonly property real x0: (editor.boxLeft >= 0 ? editor.boxLeft : t.x) + (editor.fmt.indent || 0) / (window.pageText.w || 612)
+                        readonly property real x1: editor.boxRight >= 0 ? editor.boxRight : t.x + t.w
+                        visible: editor.visible && editor.para && !!window.editTarget
+                        x: editOverlay.x + x0 * editOverlay.width - 2
+                        y: editOverlay.y + (editor.boxTop >= 0 ? editor.boxTop : t.y) * editOverlay.height - 2
+                        width: Math.max(40, (x1 - x0) * editOverlay.width) + 4
+                        height: Math.max(t.h * editOverlay.height, paraField.contentHeight + 2) + 4
+                        z: 17
+                        color: "white"
+                        border.color: window.accent
+                        border.width: 1
+                        clip: true
+                        TextArea {
+                            id: paraField
+                            textFormat: TextEdit.RichText
+                            wrapMode: TextEdit.Wrap
+                            padding: 1
+                            background: null
+                            font.family: editor.baseFamily
+                            font.pixelSize: Math.max(4, editor.baseSize * inPlacePara.k)
+                            selectionColor: Qt.rgba(window.accent.r, window.accent.g, window.accent.b, 0.35)
+                            color: editor.baseColor
+                            font.bold: editor.baseBold
+                            font.italic: editor.baseItalic
+                            horizontalAlignment: {
+                                var al = editor.fmt.align || editor.item.align
+                                return al === "right" ? Text.AlignRight : al === "center" ? Text.AlignHCenter : al === "justify" ? Text.AlignJustify : Text.AlignLeft
+                            }
+                            onTextChanged: if (!editor.rendering) editor.syncPlain()
+                            Keys.onEscapePressed: window.closeEditor(true)
+                            Keys.onReturnPressed: (event) => {
+                                if (event.modifiers & Qt.ControlModifier) editor.apply(-1); else event.accepted = false
+                            }
+                            Keys.onPressed: (event) => {
+                                if (!(event.modifiers & Qt.ControlModifier)) return
+                                var key = event.key === Qt.Key_B ? "bold" : event.key === Qt.Key_I ? "italic" : event.key === Qt.Key_U ? "underline" : ""
+                                if (key) { editor.toggle(key); event.accepted = true }
+                            }
+                            anchors.fill: parent
+                            anchors.margins: 1
+                        }
+                    }
+
+                    // A line is edited in place: caret and selection on the page, the
+                    // new text drawn at once, and the real rendering shown through
+                    // as soon as it matches what is typed.
+                    Rectangle {
+                        id: inPlace
+                        readonly property var t: window.editTarget || ({ x: 0, y: 0, w: 0, h: 0 })
+                        readonly property real k: editOverlay.height / (window.pageText.h || 792)
+                        readonly property bool rendered: conv.previewing && editor.renderedKey === editor.key()
+                        visible: editor.visible && !editor.para && !!window.editTarget
+                        // Right-to-left lines grow to the left from their right edge.
+                        x: editor.item.rtl ? editOverlay.x + (t.x + t.w) * editOverlay.width + 2 - width : editOverlay.x + t.x * editOverlay.width - 2
+                        y: editOverlay.y + t.y * editOverlay.height - 2
+                        width: Math.max(t.w * editOverlay.width, inPlaceInput.contentWidth) + 6
+                        height: Math.max(t.h * editOverlay.height, inPlaceInput.contentHeight) + 4
+                        z: 19
+                        color: rendered || editor.text() === editor.item.text && editor.styleJson() === "{}" ? "transparent" : "white"
+                        border.color: window.accent
+                        border.width: 1
+                        TextInput {
+                            id: inPlaceInput
+                            anchors.fill: parent
+                            anchors.leftMargin: 2
+                            verticalAlignment: TextInput.AlignVCenter
+                            horizontalAlignment: editor.item.rtl ? TextInput.AlignRight : TextInput.AlignLeft
+                            selectByMouse: true
+                            font.family: window.familyOf(editor.item.font) || (editor.item.serif ? "serif" : "sans-serif")
+                            font.pixelSize: Math.max(4, sizeBox.value * inPlace.k)
+                            font.bold: boldBtn.checked
+                            font.italic: italicBtn.checked
+                            font.underline: underlineBtn.checked
+                            font.strikeout: strikeBtn.checked
+                            font.letterSpacing: runSpacing.value / 100 * Math.max(4, sizeBox.value * inPlace.k)
+                            // Until the text changes the page shows it; then this draws it.
+                            color: !inPlace.rendered && (editor.text() !== editor.item.text || editor.styleJson() !== "{}")
+                                   ? (editor.pickedColor || editor.item.color || "#000000") : "transparent"
+                            selectionColor: Qt.rgba(window.accent.r, window.accent.g, window.accent.b, 0.35)
+                            selectedTextColor: color
+                            onTextEdited: { lineField.text = text; editor.schedulePreview() }
+                            onAccepted: editor.apply(-1)
+                            Keys.onEscapePressed: window.closeEditor(true)
+                            Keys.onTabPressed: editor.apply(window.editIndex + 1 < window.textItems.length ? window.editIndex + 1 : -1)
+                            Keys.onBacktabPressed: editor.apply(window.editIndex > 0 ? window.editIndex - 1 : -1)
+                            Keys.onPressed: (event) => {
+                                if (!(event.modifiers & Qt.ControlModifier)) return
+                                var b = event.key === Qt.Key_B ? boldBtn : event.key === Qt.Key_I ? italicBtn : event.key === Qt.Key_U ? underlineBtn : null
+                                if (b) { b.checked = !b.checked; editor.schedulePreview(); event.accepted = true }
+                            }
+                        }
+                    }
+                    Connections {
+                        target: conv
+                        // The page shown is the preview of what was asked last.
+                        function onPreviewSourceChanged() { if (conv.previewing) editor.renderedKey = editor.pendingKey }
+                        function onPreviewingChanged() { if (!conv.previewing) editor.renderedKey = "" }
+                    }
+
+                    // The box of the paragraph being edited: drag its sides to
+                    // change the width it wraps in, its top bar to move it.
+                    Item {
+                        id: paraBox
+                        visible: conv.editMode && window.paragraphMode && editor.visible && !!window.editTarget
+                        z: 18
+                        readonly property var t: window.editTarget || ({ x: 0, y: 0, w: 0, h: 0 })
+                        x: editOverlay.x + (editor.boxLeft >= 0 ? editor.boxLeft : t.x) * editOverlay.width
+                        y: editOverlay.y + (editor.boxTop >= 0 ? editor.boxTop : t.y) * editOverlay.height
+                        width: ((editor.boxRight >= 0 ? editor.boxRight : t.x + t.w) - (editor.boxLeft >= 0 ? editor.boxLeft : t.x)) * editOverlay.width
+                        // The paragraph editor on the page grows as the text does;
+                        // the box and its handles follow it.
+                        height: inPlacePara.visible ? inPlacePara.height - 4 : t.h * editOverlay.height
+                        Rectangle {
+                            anchors.fill: parent
+                            visible: !inPlacePara.visible
+                            color: "transparent"
+                            border.color: window.accent
+                            border.width: 1
+                            opacity: 0.8
+                        }
+                        component Handle: Rectangle {
+                            id: handle
+                            // "left", "right" or "top".
+                            property string side
+                            width: side === "top" ? 28 : 8
+                            height: side === "top" ? 8 : 22
+                            radius: 2
+                            color: window.accent
+                            x: side === "left" ? -width / 2 : side === "right" ? paraBox.width - width / 2 : (paraBox.width - width) / 2
+                            y: side === "top" ? -height - 2 : (paraBox.height - height) / 2
+                            MouseArea {
+                                anchors.fill: parent
+                                anchors.margins: -4
+                                cursorShape: handle.side === "top" ? Qt.SizeAllCursor : Qt.SizeHorCursor
+                                property point start
+                                property var from
+                                onPressed: (m) => {
+                                    var p = mapToItem(editOverlay, m.x, m.y)
+                                    start = Qt.point(p.x, p.y)
+                                    from = { l: paraBox.x - editOverlay.x, r: paraBox.x - editOverlay.x + paraBox.width, t: paraBox.y - editOverlay.y }
+                                }
+                                onPositionChanged: (m) => {
+                                    if (!pressed) return
+                                    var p = mapToItem(editOverlay, m.x, m.y)
+                                    var dx = p.x - start.x, dy = p.y - start.y
+                                    var W = editOverlay.width, H = editOverlay.height
+                                    if (handle.side === "left")
+                                        editor.boxLeft = Math.max(0, Math.min(from.r - 20, from.l + dx)) / W
+                                    else if (handle.side === "right")
+                                        editor.boxRight = Math.min(W, Math.max(from.l + 20, from.r + dx)) / W
+                                    else {
+                                        editor.boxLeft = Math.max(0, from.l + dx) / W
+                                        editor.boxRight = Math.min(W, from.r + dx) / W
+                                        editor.boxTop = Math.max(0, from.t + dy) / H
+                                    }
+                                }
+                                onReleased: editor.schedulePreview()
+                            }
+                        }
+                        Handle { side: "left" }
+                        Handle { side: "right" }
+                        Handle { side: "top" }
                     }
 
                     // Pictures: drag to move, drag the corner to resize, click for more.
@@ -693,40 +1288,231 @@ ApplicationWindow {
                         property var item: ({})
                         property bool sizeTouched: false
                         property string pickedColor: ""
+                        // The paragraph's box as dragged (fractions of the page; -1: unchanged).
+                        property real boxLeft: -1
+                        property real boxRight: -1
+                        property real boxTop: -1
                         readonly property bool para: window.paragraphMode
                         readonly property real tx: editOverlay.x + (window.editTarget ? window.editTarget.x * editOverlay.width : 0)
                         readonly property real ty: editOverlay.y + (window.editTarget ? window.editTarget.y * editOverlay.height : 0)
-                        readonly property real th: window.editTarget ? window.editTarget.h * editOverlay.height : 0
+                        readonly property real th: !window.editTarget ? 0 : para ? Math.max(window.editTarget.h * editOverlay.height, inPlacePara.height) : window.editTarget.h * editOverlay.height
                         width: Math.min(stage.width - 8, Math.max(editorColumn.implicitWidth + 2 * padding, para ? 480 : 420, (window.editTarget ? window.editTarget.w * editOverlay.width : 0) + 40))
                         x: Math.max(4, Math.min(tx - 10, stage.width - width - 4))
                         // Above the text when there is room, else below it.
                         y: ty - height - 8 >= 0 ? ty - height - 8 : Math.max(4, Math.min(stage.height - height - 4, ty + th + 8))
                         background: Rectangle { color: window.palette.window; border.color: window.accent; border.width: 1.5; radius: 6 }
 
+                        // Rich paragraph editing: the plain text and a style per character
+                        // (bold, italic, underline, strike, color, size, family, script,
+                        // spacing in em, scale), shown as rich text.
+                        property string plain: ""
+                        property var charStyles: []
+                        // The edit (text and look) asked for as a preview, and the one shown.
+                        property string pendingKey: ""
+                        property string renderedKey: ""
+                        function key() { return text() + "\u0001" + (para ? paraExtra() : styleJson()) }
+                        property bool rendering: false
+                        property bool baseBold: false
+                        property bool baseItalic: false
+                        property real baseSize: 11
+                        property string baseFamily: ""
+                        property string baseColor: "#000000"
+                        // Paragraph formatting from the panel (align, lineSpacing,
+                        // indent, firstIndent, spaceBefore, spaceAfter, list).
+                        property var fmt: ({})
+
                         function load(t) {
                             item = t
                             sizeTouched = false
                             pickedColor = ""
+                            boxLeft = -1
+                            boxRight = -1
+                            boxTop = -1
                             lineField.text = t.text
-                            paraField.text = t.text
+                            if (!para) conv.checkGlyphs(window.editIndex, t.text)
                             boldBtn.checked = t.bold === true
                             italicBtn.checked = t.italic === true
+                            underlineBtn.checked = false
+                            strikeBtn.checked = false
+                            superBtn.checked = false
+                            subBtn.checked = false
+                            runFamily.currentIndex = 0
+                            runSpacing.value = 0
+                            runScale.value = 100
                             sizeBox.value = Math.round(t.size || 11)
-                            if (para) paraField.forceActiveFocus(); else { lineField.forceActiveFocus(); lineField.selectAll() }
+                            if (para) {
+                                var first = t.items && t.items.length > 0 ? window.textItems[t.items[0]] : null
+                                baseBold = !!(first && first.bold)
+                                baseItalic = !!(first && first.italic)
+                                baseSize = first ? first.size : 11
+                                baseFamily = first ? (window.familyOf(first.font) || (first.serif ? "serif" : "sans-serif")) : "sans-serif"
+                                baseColor = first && first.color ? first.color : "#000000"
+                                paraSize.value = Math.round(first ? first.size : 11)
+                                plain = t.text
+                                var cs = []
+                                for (var i = 0; i < plain.length; i++) cs.push({})
+                                charStyles = cs
+                                fmt = {}
+                                resetFormatPanel()
+                                rerender()
+                                paraField.forceActiveFocus()
+                                paraField.cursorPosition = paraField.length
+                            } else {
+                                inPlaceInput.text = t.text
+                                pendingKey = ""
+                                renderedKey = ""
+                                if (inPlace.visible) {
+                                    inPlaceInput.forceActiveFocus()
+                                    inPlaceInput.selectAll()
+                                } else {
+                                    lineField.forceActiveFocus()
+                                    lineField.selectAll()
+                                }
+                            }
                         }
-                        function text() { return para ? paraField.text : lineField.text }
+                        function text() { return para ? plain : lineField.text }
                         function styleJson() {
                             var st = {}
                             if (boldBtn.checked !== (item.bold === true)) st.bold = boldBtn.checked
                             if (italicBtn.checked !== (item.italic === true)) st.italic = italicBtn.checked
+                            if (underlineBtn.checked) st.underline = true
+                            if (strikeBtn.checked) st.strike = true
+                            if (superBtn.checked) st.script = "super"
+                            if (subBtn.checked) st.script = "sub"
+                            if (runFamily.currentIndex > 0) st.family = runFamily.currentText
+                            if (runSpacing.value !== 0) st.spacing = runSpacing.value / 100
+                            if (runScale.value !== 100) st.scale = runScale.value / 100
                             if (sizeTouched) st.size = sizeBox.value
                             if (pickedColor.length > 0) st.color = pickedColor
                             return JSON.stringify(st)
                         }
+
+                        // --- Rich paragraph text ---
+                        function styleOf(i) { return charStyles[i] || {} }
+                        function htmlOf() {
+                            var h = "", i = 0
+                            while (i < plain.length) {
+                                var k = JSON.stringify(styleOf(i)), j = i + 1
+                                while (j < plain.length && JSON.stringify(styleOf(j)) === k) j++
+                                var st = styleOf(i), css = [], deco = []
+                                if (st.bold !== undefined) css.push("font-weight:" + (st.bold ? 700 : 400))
+                                if (st.italic !== undefined) css.push("font-style:" + (st.italic ? "italic" : "normal"))
+                                if (st.underline) deco.push("underline")
+                                if (st.strike) deco.push("line-through")
+                                if (deco.length) css.push("text-decoration:" + deco.join(" "))
+                                if (st.color) css.push("color:" + st.color)
+                                if (st.size) css.push("font-size:" + Math.max(4, st.size * inPlacePara.k).toFixed(1) + "px")
+                                if (st.family) css.push("font-family:'" + st.family.replace(/'/g, "") + "'")
+                                if (st.script) css.push("vertical-align:" + st.script)
+                                if (st.spacing) css.push("letter-spacing:" + Math.round(st.spacing * 100) + "%")
+                                var seg = window.esc(plain.substring(i, j)).replace(/\n/g, "<br>")
+                                h += css.length ? "<span style=\"" + css.join(";") + "\">" + seg + "</span>" : seg
+                                i = j
+                            }
+                            return h
+                        }
+                        function rerender() {
+                            var a = paraField.selectionStart, b = paraField.selectionEnd, c = paraField.cursorPosition
+                            rendering = true
+                            paraField.text = htmlOf()
+                            rendering = false
+                            if (a !== b) paraField.select(a, b); else paraField.cursorPosition = Math.min(c, paraField.length)
+                        }
+                        // After typing: carry the styles along the text that stayed.
+                        function syncPlain() {
+                            var now = paraField.getText(0, paraField.length).replace(/\u2029/g, "\n").replace(/\u00a0/g, " ")
+                            if (now === plain) return
+                            var p = 0
+                            while (p < now.length && p < plain.length && now[p] === plain[p]) p++
+                            var e = 0
+                            while (e < now.length - p && e < plain.length - p && now[now.length - 1 - e] === plain[plain.length - 1 - e]) e++
+                            var added = now.length - p - e
+                            // New text takes the style of the text before it.
+                            var inherit = p > 0 ? styleOf(p - 1) : styleOf(p)
+                            var cs = charStyles.slice(0, p)
+                            for (var k = 0; k < added; k++) cs.push(inherit)
+                            charStyles = cs.concat(charStyles.slice(plain.length - e))
+                            plain = now
+                            schedulePreview()
+                        }
+                        // The selection, or the whole paragraph.
+                        function range() {
+                            var a = paraField.selectionStart, b = paraField.selectionEnd
+                            return a === b ? [0, plain.length] : [a, b]
+                        }
+                        function setStyle(key, value) {
+                            var r = range(), cs = charStyles.slice()
+                            for (var i = r[0]; i < r[1]; i++) {
+                                var o = Object.assign({}, cs[i] || {})
+                                if (value === undefined || value === null) delete o[key]; else o[key] = value
+                                cs[i] = o
+                            }
+                            charStyles = cs
+                            rerender()
+                            schedulePreview()
+                        }
+                        function current(key, i) {
+                            var v = styleOf(i)[key]
+                            if (v !== undefined) return v
+                            return key === "bold" ? baseBold : key === "italic" ? baseItalic : undefined
+                        }
+                        function toggle(key) {
+                            var r = range(), all = r[1] > r[0]
+                            for (var i = r[0]; i < r[1]; i++) if (!current(key, i)) { all = false; break }
+                            setStyle(key, !all)
+                        }
+                        function toggleScript(which) {
+                            var r = range(), all = r[1] > r[0]
+                            for (var i = r[0]; i < r[1]; i++) if (styleOf(i).script !== which) { all = false; break }
+                            setStyle("script", all ? undefined : which)
+                        }
+                        function setSpanColor(c) { setStyle("color", c) }
+                        // Styled ranges for the edit (runs of equal style).
+                        function spans() {
+                            var out = [], i = 0
+                            while (i < plain.length) {
+                                var k = JSON.stringify(styleOf(i)), j = i + 1
+                                while (j < plain.length && JSON.stringify(styleOf(j)) === k) j++
+                                if (k !== "{}") out.push(Object.assign({ start: i, end: j }, styleOf(i)))
+                                i = j
+                            }
+                            return out
+                        }
+                        function setFmt(key, value) {
+                            var f = Object.assign({}, fmt)
+                            if (value === undefined || value === null) delete f[key]; else f[key] = value
+                            fmt = f
+                            schedulePreview()
+                        }
+                        function resetFormatPanel() {
+                            for (var i = 0; i < alignRow.children.length; i++)
+                                if (alignRow.children[i].checkable) alignRow.children[i].checked = alignRow.children[i].value === (item.align || "left")
+                            lineSpacingBox.currentIndex = 0
+                            indentBox.value = 0
+                            firstIndentBox.value = 0
+                            beforeBox.value = 0
+                            afterBox.value = 0
+                            listBox.currentIndex = 0
+                        }
+
+                        // Paragraph formatting and styled ranges, as JSON.
+                        function paraExtra() {
+                            var f = {}
+                            for (var k in fmt) if (k !== "indent") f[k] = fmt[k]
+                            if (boxLeft >= 0) f.left = boxLeft
+                            if (boxRight >= 0) f.right = boxRight
+                            if (boxTop >= 0) f.top = boxTop
+                            if (fmt.indent !== undefined && window.pageText.w > 0)
+                                f.left = (boxLeft >= 0 ? boxLeft : item.x) + fmt.indent / window.pageText.w
+                            var sp = spans()
+                            return JSON.stringify(sp.length > 0 ? { format: f, spans: sp } : { format: f })
+                        }
                         function changed() {
+                            if (para) return text() !== item.text || paraExtra() !== JSON.stringify({ format: {} })
                             return text() !== item.text || styleJson() !== "{}"
                         }
                         function schedulePreview() {
+                            if (visible && !para) glyphTimer.restart()
                             if (visible && changed()) previewTimer.restart()
                         }
                         function apply(next) {
@@ -737,18 +1523,24 @@ ApplicationWindow {
                             }
                             window.nextAfterEdit = next
                             if (para)
-                                conv.editParagraph(window.editIndex, paraField.text, fitBox.checked, pushBox.checked, flowBox.checked)
+                                conv.editParagraph(window.editIndex, editor.plain, fitBox.checked, pushBox.checked, flowBox.checked, editor.paraExtra())
                             else
                                 conv.editRun(window.editIndex, lineField.text, fitBox.checked, styleJson())
                             if (next < 0) window.editIndex = -1
+                        }
+                        Timer {
+                            id: glyphTimer
+                            interval: 400
+                            onTriggered: if (editor.visible && !editor.para) conv.checkGlyphs(window.editIndex, lineField.text)
                         }
                         Timer {
                             id: previewTimer
                             interval: 700
                             onTriggered: {
                                 if (!editor.visible) return
+                                editor.pendingKey = editor.key()
                                 if (editor.para)
-                                    conv.previewParagraph(window.editIndex, paraField.text, fitBox.checked, pushBox.checked, flowBox.checked)
+                                    conv.previewParagraph(window.editIndex, editor.plain, fitBox.checked, pushBox.checked, flowBox.checked, editor.paraExtra())
                                 else
                                     conv.previewRun(window.editIndex, lineField.text, fitBox.checked, editor.styleJson())
                             }
@@ -765,7 +1557,7 @@ ApplicationWindow {
                                     color: window.subtle
                                     font.pointSize: 9
                                     text: editor.para
-                                          ? "Paragraph · " + (editor.item.lines || 1) + " lines · " + (editor.item.align || "")
+                                          ? (editor.item.role ? editor.item.role + " · " : "") + "Paragraph · " + (editor.item.lines || 1) + " lines · " + (editor.item.align || "")
                                           : (editor.item.font || "") + " · " + (editor.item.size || 0) + " pt" + (editor.item.outlined ? " · recognised from outlines" : "")
                                 }
                                 Label {
@@ -781,56 +1573,93 @@ ApplicationWindow {
                             }
                             TextField {
                                 id: lineField
-                                visible: !editor.para
+                                // Typed on the page when it can be, else here.
+                                visible: !editor.para && !inPlace.visible
                                 Layout.fillWidth: true
                                 Layout.preferredWidth: 380
                                 font.bold: boldBtn.checked
                                 font.italic: italicBtn.checked
+                                font.underline: underlineBtn.checked
+                                font.strikeout: strikeBtn.checked
                                 horizontalAlignment: editor.item.rtl ? Text.AlignRight : Text.AlignLeft
-                                onTextEdited: editor.schedulePreview()
+                                onTextEdited: { inPlaceInput.text = text; editor.schedulePreview() }
                                 onAccepted: editor.apply(-1)
                                 Keys.onEscapePressed: window.closeEditor(true)
                                 Keys.onTabPressed: editor.apply(window.editIndex + 1 < window.textItems.length ? window.editIndex + 1 : -1)
                                 Keys.onBacktabPressed: editor.apply(window.editIndex > 0 ? window.editIndex - 1 : -1)
-                            }
-                            ScrollView {
-                                id: paraScroll
-                                visible: editor.para
-                                Layout.fillWidth: true
-                                Layout.preferredWidth: 440
-                                Layout.preferredHeight: 130
-                                contentWidth: availableWidth
-                                TextArea {
-                                    id: paraField
-                                    wrapMode: TextEdit.Wrap
-                                    horizontalAlignment: editor.item.align === "right" ? Text.AlignRight : Text.AlignLeft
-                                    onTextChanged: editor.schedulePreview()
-                                    Keys.onEscapePressed: window.closeEditor(true)
-                                    Keys.onReturnPressed: (event) => {
-                                        if (event.modifiers & Qt.ControlModifier) editor.apply(-1); else event.accepted = false
-                                    }
+                                Keys.onPressed: (event) => {
+                                    if (!(event.modifiers & Qt.ControlModifier)) return
+                                    var b = event.key === Qt.Key_B ? boldBtn : event.key === Qt.Key_I ? italicBtn : event.key === Qt.Key_U ? underlineBtn : null
+                                    if (b) { b.checked = !b.checked; editor.schedulePreview(); event.accepted = true }
                                 }
                             }
-                            RowLayout {
+                            Label {
+                                visible: !editor.para && conv.glyphHint.length > 0
+                                Layout.fillWidth: true
+                                wrapMode: Text.WordWrap
+                                font.pointSize: 8
+                                color: "#d35400"
+                                text: "⚠ " + conv.glyphHint
+                            }
+                            // Character formatting of a line.
+                            Flow {
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 380
                                 spacing: 4
                                 visible: !editor.para
-                                ToolButton { id: boldBtn; text: "B"; font.bold: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Bold"; ToolTip.visible: hovered }
-                                ToolButton { id: italicBtn; text: "I"; font.italic: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Italic"; ToolTip.visible: hovered }
+                                ToolButton { id: boldBtn; text: "B"; font.bold: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Bold (Ctrl+B)"; ToolTip.visible: hovered }
+                                ToolButton { id: italicBtn; text: "I"; font.italic: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Italic (Ctrl+I)"; ToolTip.visible: hovered }
+                                ToolButton { id: underlineBtn; text: "U"; font.underline: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Underline (Ctrl+U)"; ToolTip.visible: hovered }
+                                ToolButton { id: strikeBtn; text: "S"; font.strikeout: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Strike through"; ToolTip.visible: hovered }
+                                ToolButton { id: superBtn; text: "x²"; checkable: true; onToggled: { if (checked) subBtn.checked = false; editor.schedulePreview() } ToolTip.text: "Superscript"; ToolTip.visible: hovered }
+                                ToolButton { id: subBtn; text: "x₂"; checkable: true; onToggled: { if (checked) superBtn.checked = false; editor.schedulePreview() } ToolTip.text: "Subscript"; ToolTip.visible: hovered }
                                 SpinBox {
                                     id: sizeBox
                                     from: 4
                                     to: 144
                                     editable: true
-                                    implicitWidth: 96
+                                    implicitWidth: 90
                                     onValueModified: { editor.sizeTouched = true; editor.schedulePreview() }
+                                    ToolTip.text: "Size in points"; ToolTip.visible: hovered
                                 }
-                                Label { text: "pt"; color: window.subtle }
+                                ComboBox {
+                                    id: runFamily
+                                    implicitWidth: 150
+                                    model: ["Same font"].concat(Qt.fontFamilies())
+                                    onActivated: editor.schedulePreview()
+                                    ToolTip.text: "Font family (an installed font)"; ToolTip.visible: hovered
+                                }
+                                SpinBox {
+                                    id: runSpacing
+                                    from: -20
+                                    to: 100
+                                    editable: true
+                                    implicitWidth: 120
+                                    textFromValue: (v) => "Spacing " + v
+                                    valueFromText: (t) => { var m = String(t).match(/-?\d+/); return m ? Number(m[0]) : 0 }
+                                    onValueModified: editor.schedulePreview()
+                                    ToolTip.text: "Letter spacing, hundredths of an em"; ToolTip.visible: hovered
+                                }
+                                SpinBox {
+                                    id: runScale
+                                    from: 50
+                                    to: 200
+                                    value: 100
+                                    stepSize: 5
+                                    editable: true
+                                    implicitWidth: 120
+                                    textFromValue: (v) => "Width " + v + "%"
+                                    valueFromText: (t) => { var m = String(t).match(/\d+/); return m ? Number(m[0]) : 100 }
+                                    onValueModified: editor.schedulePreview()
+                                    ToolTip.text: "Width of the letters, %"; ToolTip.visible: hovered
+                                }
                                 Repeater {
-                                    model: ["#000000", "#1f4e79", "#c00000", "#2e7d32", "#7030a0", "#808080"]
+                                    model: window.swatches
                                     delegate: Rectangle {
                                         required property string modelData
                                         width: 18
                                         height: 18
+                                        y: 11
                                         radius: 9
                                         color: modelData
                                         border.width: editor.pickedColor === modelData ? 3 : 1
@@ -841,6 +1670,104 @@ ApplicationWindow {
                                         }
                                     }
                                 }
+                                ToolButton { text: "…"; onClicked: { colorDialog.target = "run"; colorDialog.open() } ToolTip.text: "Other colour"; ToolTip.visible: hovered }
+                            }
+                            // Character formatting of the selection (or the whole paragraph).
+                            Flow {
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 520
+                                spacing: 4
+                                visible: editor.para
+                                ToolButton { text: "B"; font.bold: true; onClicked: editor.toggle("bold"); ToolTip.text: "Bold (Ctrl+B) — the selection, or the whole paragraph"; ToolTip.visible: hovered }
+                                ToolButton { text: "I"; font.italic: true; onClicked: editor.toggle("italic"); ToolTip.text: "Italic (Ctrl+I)"; ToolTip.visible: hovered }
+                                ToolButton { text: "U"; font.underline: true; onClicked: editor.toggle("underline"); ToolTip.text: "Underline (Ctrl+U)"; ToolTip.visible: hovered }
+                                ToolButton { text: "S"; font.strikeout: true; onClicked: editor.toggle("strike"); ToolTip.text: "Strike through"; ToolTip.visible: hovered }
+                                ToolButton { text: "x²"; onClicked: editor.toggleScript("super"); ToolTip.text: "Superscript"; ToolTip.visible: hovered }
+                                ToolButton { text: "x₂"; onClicked: editor.toggleScript("sub"); ToolTip.text: "Subscript"; ToolTip.visible: hovered }
+                                SpinBox {
+                                    id: paraSize
+                                    from: 4
+                                    to: 144
+                                    editable: true
+                                    implicitWidth: 90
+                                    onValueModified: editor.setStyle("size", value)
+                                    ToolTip.text: "Size in points of the selection"; ToolTip.visible: hovered
+                                }
+                                ComboBox {
+                                    id: paraFamily
+                                    implicitWidth: 150
+                                    model: ["Same font"].concat(Qt.fontFamilies())
+                                    onActivated: (i) => editor.setStyle("family", i > 0 ? currentText : undefined)
+                                    ToolTip.text: "Font family of the selection"; ToolTip.visible: hovered
+                                }
+                                Repeater {
+                                    model: window.swatches
+                                    delegate: Rectangle {
+                                        required property string modelData
+                                        width: 18
+                                        height: 18
+                                        y: 11
+                                        radius: 9
+                                        color: modelData
+                                        border.width: 1
+                                        border.color: "#999999"
+                                        MouseArea { anchors.fill: parent; onClicked: editor.setStyle("color", parent.modelData) }
+                                    }
+                                }
+                                ToolButton { text: "…"; onClicked: { colorDialog.target = "span"; colorDialog.open() } ToolTip.text: "Other colour"; ToolTip.visible: hovered }
+                                ToolButton { text: "⌫"; onClicked: { var r = editor.range(); var cs = editor.charStyles.slice(); for (var i = r[0]; i < r[1]; i++) cs[i] = {}; editor.charStyles = cs; editor.rerender(); editor.schedulePreview() } ToolTip.text: "Clear the formatting of the selection"; ToolTip.visible: hovered }
+                            }
+                            // Paragraph formatting.
+                            Flow {
+                                id: alignRow
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 520
+                                spacing: 4
+                                visible: editor.para
+                                ButtonGroup { id: alignButtons }
+                                component AlignButton: ToolButton {
+                                    property string value
+                                    checkable: true
+                                    ButtonGroup.group: alignButtons
+                                    onClicked: editor.setFmt("align", value === (editor.item.align || "left") ? undefined : value)
+                                    ToolTip.visible: hovered
+                                }
+                                AlignButton { value: "left"; text: "⇤"; ToolTip.text: "Align left" }
+                                AlignButton { value: "center"; text: "↔"; ToolTip.text: "Centre" }
+                                AlignButton { value: "right"; text: "⇥"; ToolTip.text: "Align right" }
+                                AlignButton { value: "justify"; text: "☰"; ToolTip.text: "Justify" }
+                                ComboBox {
+                                    id: lineSpacingBox
+                                    implicitWidth: 110
+                                    model: ["Line spacing", "1.0", "1.15", "1.5", "2.0"]
+                                    onActivated: (i) => editor.setFmt("lineSpacing", i > 0 ? Number(currentText) * 1.2 : undefined)
+                                    ToolTip.text: "Distance between lines (1.0 = single)"; ToolTip.visible: hovered
+                                }
+                                ComboBox {
+                                    id: listBox
+                                    implicitWidth: 90
+                                    model: ["No list", "•", "–", "1.", "a)"]
+                                    onActivated: (i) => editor.setFmt("list", i > 0 ? currentText : undefined)
+                                    ToolTip.text: "List marker before the paragraph"; ToolTip.visible: hovered
+                                }
+                                component PtBox: SpinBox {
+                                    property string key
+                                    property string tip
+                                    property string label
+                                    from: -200
+                                    to: 400
+                                    editable: true
+                                    implicitWidth: 120
+                                    textFromValue: (v) => label + " " + v + " pt"
+                                    valueFromText: (t) => { var m = String(t).match(/-?\d+/); return m ? Number(m[0]) : 0 }
+                                    onValueModified: editor.setFmt(key, value !== 0 ? value : undefined)
+                                    ToolTip.text: tip + " (points)"
+                                    ToolTip.visible: hovered
+                                }
+                                PtBox { id: indentBox; key: "indent"; label: "Indent"; tip: "Left indent"; from: 0 }
+                                PtBox { id: firstIndentBox; key: "firstIndent"; label: "First"; tip: "First-line indent (negative: hanging)" }
+                                PtBox { id: beforeBox; key: "spaceBefore"; label: "Before"; tip: "Space before"; from: 0 }
+                                PtBox { id: afterBox; key: "spaceAfter"; label: "After"; tip: "Space after"; from: 0 }
                             }
                             RowLayout {
                                 CheckBox {
@@ -877,7 +1804,8 @@ ApplicationWindow {
                                 wrapMode: Text.WordWrap
                                 font.pointSize: 8
                                 color: window.subtle
-                                text: editor.para ? "Ctrl+Enter applies · Esc cancels · the paragraph wraps over as many lines as it needs"
+                                text: editor.para ? "Ctrl+Enter applies · Esc cancels · Ctrl+B/I/U format the selection · the paragraph wraps over as many lines as it needs"
+                                    : inPlace.visible ? "Type on the page · Enter applies · Tab applies and edits the next line · Esc cancels"
                                                   : "Enter applies · Tab applies and edits the next line · Esc cancels"
                             }
                         }
@@ -952,14 +1880,14 @@ ApplicationWindow {
                         checkable: true
                         checked: !window.paragraphMode
                         ButtonGroup.group: unitGroup
-                        onClicked: { window.closeEditor(true); window.paragraphMode = false }
+                        onClicked: { window.closeEditor(true); window.selection = []; window.paragraphMode = false }
                     }
                     Button {
                         text: "Paragraphs"
                         checkable: true
                         checked: window.paragraphMode
                         ButtonGroup.group: unitGroup
-                        onClicked: { window.closeEditor(true); window.paragraphMode = true }
+                        onClicked: { window.closeEditor(true); window.selection = []; window.paragraphMode = true }
                     }
                     Label {
                         Layout.fillWidth: true
@@ -991,8 +1919,24 @@ ApplicationWindow {
                         onClicked: pictureDialog.open()
                     }
                     Button {
+                        text: "Join paragraphs"
+                        visible: window.paragraphMode && window.selection.length > 1
+                        enabled: !conv.editBusy
+                        onClicked: { conv.joinItems(JSON.stringify(window.selection), true); window.selection = [] }
+                        ToolTip.text: "Make one paragraph of the selected ones, rewrapped together"
+                        ToolTip.visible: hovered
+                    }
+                    Button {
+                        text: "Make a paragraph"
+                        visible: !window.paragraphMode && window.selection.length > 1
+                        enabled: !conv.editBusy
+                        onClicked: { conv.joinItems(JSON.stringify(window.selection), false); window.selection = [] }
+                        ToolTip.text: "Rewrap the selected lines as a paragraph of their own: splits them off the paragraph they are in, or joins lines the app took for separate paragraphs"
+                        ToolTip.visible: hovered
+                    }
+                    Button {
                         text: "Delete selected"
-                        visible: window.selection.length > 0
+                        visible: window.selection.length > 0 && !window.paragraphMode
                         enabled: !conv.editBusy
                         onClicked: { conv.deleteItems(JSON.stringify(window.selection)); window.selection = [] }
                     }
@@ -1028,9 +1972,98 @@ ApplicationWindow {
                     onActivated: conv.redoEdit()
                 }
                 Shortcut {
-                    sequences: [StandardKey.Delete]
+                    sequences: [StandardKey.Copy]
+                    enabled: conv.editMode && window.editIndex < 0 && window.selection.length > 0 && !window.paragraphMode
+                    onActivated: window.copySelection(false)
+                }
+                Shortcut {
+                    sequences: [StandardKey.Cut]
+                    enabled: conv.editMode && window.editIndex < 0 && window.selection.length > 0 && !window.paragraphMode && !conv.editBusy
+                    onActivated: window.copySelection(true)
+                }
+                Shortcut {
+                    sequences: [StandardKey.Paste]
+                    enabled: conv.editMode && window.editIndex < 0 && !conv.editBusy && !insertDialog.visible
+                    onActivated: window.paste()
+                }
+                Shortcut {
+                    sequences: [StandardKey.SelectAll]
+                    enabled: conv.editMode && window.editIndex < 0 && !window.paragraphMode
+                    onActivated: { var a = []; for (var i = 0; i < window.textItems.length; i++) if (!window.textItems[i].outlined) a.push(i); window.selection = a }
+                }
+                Shortcut {
+                    sequences: [StandardKey.Find]
+                    enabled: conv.editMode && conv.pageCount > 0
+                    onActivated: findDialog.open()
+                }
+                Shortcut {
+                    sequence: "Esc"
                     enabled: conv.editMode && window.editIndex < 0 && window.selection.length > 0
+                    onActivated: window.selection = []
+                }
+                // Arrow keys move the selected lines by a point (Shift: ten).
+                Shortcut {
+                    sequence: "Left"
+                    enabled: window.canNudge
+                    onActivated: window.nudge(-1 / (window.pageText.w || 612), 0 / (window.pageText.h || 792))
+                }
+                Shortcut {
+                    sequence: "Shift+Left"
+                    enabled: window.canNudge
+                    onActivated: window.nudge(-10 / (window.pageText.w || 612), 0 / (window.pageText.h || 792))
+                }
+                Shortcut {
+                    sequence: "Right"
+                    enabled: window.canNudge
+                    onActivated: window.nudge(1 / (window.pageText.w || 612), 0 / (window.pageText.h || 792))
+                }
+                Shortcut {
+                    sequence: "Shift+Right"
+                    enabled: window.canNudge
+                    onActivated: window.nudge(10 / (window.pageText.w || 612), 0 / (window.pageText.h || 792))
+                }
+                Shortcut {
+                    sequence: "Up"
+                    enabled: window.canNudge
+                    onActivated: window.nudge(0 / (window.pageText.w || 612), -1 / (window.pageText.h || 792))
+                }
+                Shortcut {
+                    sequence: "Shift+Up"
+                    enabled: window.canNudge
+                    onActivated: window.nudge(0 / (window.pageText.w || 612), -10 / (window.pageText.h || 792))
+                }
+                Shortcut {
+                    sequence: "Down"
+                    enabled: window.canNudge
+                    onActivated: window.nudge(0 / (window.pageText.w || 612), 1 / (window.pageText.h || 792))
+                }
+                Shortcut {
+                    sequence: "Shift+Down"
+                    enabled: window.canNudge
+                    onActivated: window.nudge(0 / (window.pageText.w || 612), 10 / (window.pageText.h || 792))
+                }
+                Shortcut {
+                    sequences: [StandardKey.Delete]
+                    enabled: conv.editMode && window.editIndex < 0 && window.selection.length > 0 && !window.paragraphMode
                     onActivated: { conv.deleteItems(JSON.stringify(window.selection)); window.selection = [] }
+                }
+
+                // What editing keeps or breaks in this document.
+                Label {
+                    readonly property var st: JSON.parse(conv.docStatus)
+                    readonly property bool signed: (st.signatures || []).length > 0
+                    Layout.fillWidth: true
+                    visible: conv.editMode && conv.pageCount > 0 && (signed || !!st.pdfa || st.tagged === true)
+                    wrapMode: Text.WordWrap
+                    font.pointSize: 9
+                    color: signed ? "#c0392b" : window.subtle
+                    text: {
+                        var parts = []
+                        if (signed) parts.push("⚠ Signed (" + st.signatures.join(", ") + "): the signatures will not cover your edits")
+                        if (st.pdfa) parts.push(st.pdfa + ": edits keep the file conformant")
+                        if (st.tagged) parts.push("Tagged PDF: edited text keeps its place in the structure")
+                        return parts.join(" · ")
+                    }
                 }
 
                 // Legend of the overlay.
@@ -1585,6 +2618,161 @@ ApplicationWindow {
     readonly property bool ocrDemo: conv.editDemo === "ocr"
     readonly property bool findDemo: conv.editDemo.startsWith("find:")
     readonly property bool pageDemo: conv.editDemo.startsWith("page:")
+    // "box:text" adds a text box; "narrow:" narrows the longest paragraph by its handle.
+    readonly property bool boxDemo: conv.editDemo.startsWith("box:")
+    readonly property bool narrowDemo: conv.editDemo.startsWith("narrow:")
+    // "form:value" fills in the first text field and ticks the first check box.
+    readonly property bool formDemo: conv.editDemo.startsWith("form:")
+    Timer {
+        running: window.formDemo
+        interval: 4000
+        onTriggered: {
+            var a = window.pageText.annots || []
+            for (var i = 0; i < a.length; i++)
+                if (a[i].kind === "TextField") { conv.setAnnotation(a[i].i, conv.editDemo.substring(5)); break }
+        }
+    }
+    Timer {
+        running: window.formDemo
+        interval: 7000
+        onTriggered: {
+            var a = window.pageText.annots || []
+            for (var i = 0; i < a.length; i++)
+                if (a[i].kind === "ComboBox") { fieldEditor.edit(a[i], { x: 300, y: 300, height: 20 }); break }
+        }
+    }
+    // "join:" joins the first two paragraphs.
+    readonly property bool joinDemo: conv.editDemo.startsWith("join:")
+    Timer {
+        running: window.joinDemo
+        interval: 4000
+        onTriggered: { window.paragraphMode = true; window.selection = [4, 5] }
+    }
+    Timer {
+        running: window.joinDemo
+        interval: 5000
+        onTriggered: conv.joinItems(JSON.stringify(window.selection), true)
+    }
+    // "spell:" opens find and checks the spelling; "regex:pattern" finds bold text matching it.
+    readonly property bool spellDemo: conv.editDemo.startsWith("spell:")
+    readonly property bool regexDemo: conv.editDemo.startsWith("regex:")
+    Timer {
+        running: window.spellDemo || window.regexDemo
+        interval: 4000
+        onTriggered: {
+            findDialog.open()
+            if (window.spellDemo) conv.checkSpelling()
+            else {
+                findField.text = conv.editDemo.substring(6)
+                regexBox.checked = true
+                styleBox.currentIndex = 1
+                replaceField.text = "<$0>"
+                repItalic.checked = true
+                findDialog.repColor = "#c00000"
+                findDialog.search()
+            }
+        }
+    }
+    // "inplace:text" types over a line on the page; "inplace0:text" does it
+    // just before the screenshot, to show the text before it is rendered.
+    readonly property bool inplaceDemo: conv.editDemo.startsWith("inplace")
+    Timer {
+        running: window.inplaceDemo
+        interval: 3500
+        onTriggered: {
+            // The "Revenue grew" line, or else the first right-to-left line.
+            var k = -1
+            for (var i = 0; i < window.textItems.length; i++) {
+                var it = window.textItems[i]
+                if (it.text.indexOf("Revenue grew") === 0) { k = i; break }
+                if (k < 0 && it.rtl) k = i
+            }
+            if (k >= 0) window.openEditor(k)
+        }
+    }
+    Timer {
+        running: window.inplaceDemo
+        interval: conv.editDemo.startsWith("inplace0:") ? 9800 : 4500
+        onTriggered: {
+            var t = conv.editDemo.substring(conv.editDemo.indexOf(":") + 1)
+            inPlaceInput.text = t
+            lineField.text = t
+            inPlaceInput.cursorPosition = 12
+            inPlaceInput.select(8, 14)
+            editor.schedulePreview()
+        }
+    }
+    // "clip:" copies two lines, pastes them lower down and nudges them right.
+    readonly property bool clipDemo: conv.editDemo.startsWith("clip:")
+    Timer {
+        running: window.clipDemo
+        interval: 4000
+        onTriggered: {
+            window.selection = [1, 2]
+            window.copySelection(false)
+            window.pastePoint = Qt.point(0.12, 0.78)
+            window.paste()
+        }
+    }
+    Timer {
+        running: window.clipDemo
+        interval: 7000
+        onTriggered: { for (var i = 0; i < 5; i++) window.nudge(10 / window.pageText.w, 0) }
+    }
+    // "rich:" formats part of the longest paragraph and centres it.
+    readonly property bool richDemo: conv.editDemo.startsWith("rich:")
+    Timer {
+        running: window.richDemo
+        interval: 4000
+        onTriggered: {
+            window.paragraphMode = true
+            var k = 0
+            for (var i = 0; i < window.paragraphs.length; i++)
+                if (window.paragraphs[i].lines > window.paragraphs[k].lines) k = i
+            window.openEditor(k)
+            paraField.select(0, 18)
+            editor.toggle("bold")
+            editor.setStyle("color", "#c00000")
+            paraField.select(30, 60)
+            editor.toggle("underline")
+            editor.toggle("italic")
+            paraField.cursorPosition = paraField.length
+            paraField.insert(paraField.length, "&nbsp;Typed at the end.")
+            editor.setFmt("align", "center")
+            editor.setFmt("spaceBefore", 12)
+        }
+    }
+    Timer {
+        running: window.boxDemo
+        interval: 4000
+        onTriggered: {
+            insertDialog.px = 0.55; insertDialog.py = 0.12; insertDialog.pw = 0.3
+            insertDialog.open()
+            insertField.text = conv.editDemo.substring(4)
+            insertAlign.currentIndex = 1
+            insertBold.checked = true
+            insertDialog.pickedColor = "#c00000"
+        }
+    }
+    Timer {
+        running: window.boxDemo
+        interval: 6000
+        onTriggered: insertDialog.accept()
+    }
+    Timer {
+        running: window.narrowDemo
+        interval: 4000
+        onTriggered: {
+            window.paragraphMode = true
+            var k = 0
+            for (var i = 0; i < window.paragraphs.length; i++)
+                if (window.paragraphs[i].lines > window.paragraphs[k].lines) k = i
+            window.openEditor(k)
+            var t = window.paragraphs[k]
+            editor.boxRight = t.x + t.w * 0.6
+            editor.schedulePreview()
+        }
+    }
     Timer {
         running: window.pageDemo
         interval: 3000
@@ -1610,7 +2798,7 @@ ApplicationWindow {
         onTriggered: window.openEditor(window.textItems.length - 1)
     }
     Timer {
-        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo
+        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo && !window.boxDemo && !window.narrowDemo && !window.richDemo && !window.clipDemo && !window.formDemo && !window.joinDemo && !window.spellDemo && !window.regexDemo && !window.inplaceDemo
         interval: 4000
         onTriggered: conv.editRun(0, conv.editDemo, true, "{}")
     }
@@ -1623,12 +2811,12 @@ ApplicationWindow {
             for (var i = 0; i < window.paragraphs.length; i++)
                 if (window.paragraphs[i].lines > window.paragraphs[k].lines) k = i
             window.openEditor(k)
-            paraField.text = paraField.text + " " + conv.editDemo.substring(5)
+            paraField.insert(paraField.length, " " + conv.editDemo.substring(5))
             editor.schedulePreview()
         }
     }
     Timer {
-        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo
+        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo && !window.boxDemo && !window.narrowDemo && !window.richDemo && !window.clipDemo && !window.formDemo && !window.joinDemo && !window.spellDemo && !window.regexDemo && !window.inplaceDemo
         interval: 7500
         onTriggered: {
             if (window.textItems.length > 1) {

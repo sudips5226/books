@@ -15,6 +15,7 @@ use crate::metrics::{FontData, FontLibrary};
 /// Identity of a font: its dictionary's object, or the owner and resource name.
 pub(crate) type FontKey = (ObjectId, Vec<u8>);
 
+#[derive(Clone)]
 pub(crate) struct FontMeta {
     pub key: FontKey,
     /// The font dictionary's object, when it is an indirect object.
@@ -39,6 +40,10 @@ pub(crate) struct FontMeta {
     pub symbolic: bool,
     /// Embedded TrueType/OpenType program.
     pub program: Option<Arc<Vec<u8>>>,
+    /// Vertical writing (an Identity-V or other -V CMap): glyphs advance downwards.
+    pub vertical: bool,
+    /// Vertical advance of glyphs (em, from DW2).
+    pub vadvance: f64,
 }
 
 pub(crate) fn deref<'a>(doc: &'a lopdf::Document, o: &'a Object) -> &'a Object {
@@ -105,6 +110,8 @@ fn font_meta(doc: &lopdf::Document, key: FontKey, dict_id: Option<ObjectId>, dic
         cid_identity: false,
         symbolic: false,
         program: None,
+        vertical: false,
+        vadvance: 1.0,
     };
     let descriptor = |d: &Dictionary| d.get(b"FontDescriptor").ok().and_then(|fd| deref(doc, fd).as_dict().ok().cloned());
     let program = |fd: &Dictionary| -> (bool, Option<Arc<Vec<u8>>>) {
@@ -124,8 +131,13 @@ fn font_meta(doc: &lopdf::Document, key: FontKey, dict_id: Option<ObjectId>, dic
     if subtype == b"Type0" {
         let enc = name_of(dict, b"Encoding");
         meta.code_len = match enc.as_deref() {
-            Some(b"Identity-H") => Some(2),
+            Some(b"Identity-H") | Some(b"Identity-V") => Some(2),
             _ => None,
+        };
+        meta.vertical = match dict.get(b"Encoding").map(|o| deref(doc, o)) {
+            Ok(Object::Name(n)) => n.ends_with(b"-V"),
+            Ok(Object::Stream(st)) => st.dict.get(b"WMode").ok().and_then(|o| o.as_i64().ok()) == Some(1),
+            _ => false,
         };
         let desc = dict
             .get(b"DescendantFonts")
@@ -146,6 +158,11 @@ fn font_meta(doc: &lopdf::Document, key: FontKey, dict_id: Option<ObjectId>, dic
                 Err(_) => true,
             };
             meta.cid_identity = cid_type2 && map_identity;
+            if let Some(dw2) = desc.get(b"DW2").ok().map(|o| deref(doc, o)).and_then(|o| o.as_array().ok()) {
+                if let Some(v) = dw2.get(1).and_then(|o| obj_num(doc, o)) {
+                    meta.vadvance = (-v / 1000.0).abs().max(0.1);
+                }
+            }
             meta.missing = desc.get(b"DW").ok().and_then(|o| obj_num(doc, o)).unwrap_or(1000.0) / 1000.0;
             meta.has_widths = true;
             if let Some(w) = desc.get(b"W").ok().and_then(|o| deref(doc, o).as_array().ok()) {
@@ -269,6 +286,8 @@ pub(crate) struct Fallback {
     pub id: Option<ObjectId>,
     /// Original glyph id → glyph id in the embedded subset.
     pub map: HashMap<u16, u16>,
+    /// Embedded for vertical writing (Identity-V).
+    pub vertical: bool,
 }
 
 /// Glyphs added to a font of the PDF: (code, text, width in em).
@@ -281,6 +300,7 @@ pub(crate) struct Ctx {
     pub notes: Vec<String>,
     pub fallbacks: Vec<Fallback>,
     pub additions: HashMap<ObjectId, Additions>,
+    pub rankings: HashMap<String, std::rc::Rc<Vec<(String, f64)>>>,
 }
 
 impl Ctx {
@@ -292,7 +312,15 @@ impl Ctx {
             notes: Vec::new(),
             fallbacks: Vec::new(),
             additions: HashMap::new(),
+            rankings: HashMap::new(),
         }
+    }
+
+    /// Installed families by likeness to `like` (cached).
+    pub fn ranking(&mut self, like: &super::fontmatch::FontSig, bold: bool, italic: bool) -> std::rc::Rc<Vec<(String, f64)>> {
+        let sum: f64 = like.widths.values().sum();
+        let key = format!("{sum:.4}/{}/{:?}/{:?}/{:?}/{:?}/{}/{}/{bold}/{italic}", like.widths.len(), like.weight, like.x_height, like.cap_height, like.serif, like.mono, like.italic);
+        self.rankings.entry(key).or_insert_with(|| std::rc::Rc::new(super::fontmatch::ranked(like, bold, italic))).clone()
     }
 
     pub fn note(&mut self, note: String) {
@@ -312,10 +340,15 @@ impl Ctx {
 
     /// Index of the fallback entry for `font`.
     pub fn fallback(&mut self, family: &str, font: Arc<FontData>) -> usize {
-        if let Some(i) = self.fallbacks.iter().position(|f| Arc::ptr_eq(&f.font, &font)) {
+        self.fallback_in(family, font, false)
+    }
+
+    /// Index of the fallback entry for `font` in a writing mode.
+    pub fn fallback_in(&mut self, family: &str, font: Arc<FontData>, vertical: bool) -> usize {
+        if let Some(i) = self.fallbacks.iter().position(|f| Arc::ptr_eq(&f.font, &font) && f.vertical == vertical) {
             return i;
         }
-        self.fallbacks.push(Fallback { family: family.to_string(), font, glyphs: BTreeMap::new(), id: None, map: HashMap::new() });
+        self.fallbacks.push(Fallback { family: family.to_string(), font, glyphs: BTreeMap::new(), id: None, map: HashMap::new(), vertical });
         self.fallbacks.len() - 1
     }
 
@@ -360,7 +393,7 @@ impl Ctx {
 }
 
 /// Code of `c` in a font that is not embedded (so it has every glyph its encoding names).
-fn encode_simple(doc: &lopdf::Document, meta: &FontMeta, c: char) -> Option<Vec<u8>> {
+pub(crate) fn encode_simple(doc: &lopdf::Document, meta: &FontMeta, c: char) -> Option<Vec<u8>> {
     if !meta.simple || meta.subtype == b"Type3" {
         return None;
     }
@@ -516,9 +549,26 @@ pub(crate) fn space_em(ctx: &mut Ctx, doc: &lopdf::Document, meta: &FontMeta) ->
 // ---------------------------------------------------------------------------
 
 /// An installed font for text that the PDF's own font cannot show.
-pub(crate) fn fallback_font(family: &str, base: &str, bold: bool, italic: bool, serif: bool, mono: bool, text: &str) -> Option<(String, Arc<FontData>)> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fallback_font(family: &str, base: &str, bold: bool, italic: bool, serif: bool, mono: bool, text: &str, ranking: Option<&[(String, f64)]>) -> Option<(String, Arc<FontData>)> {
     use crate::metrics::installed_font;
     let usable = |f: &Arc<FontData>| f.embeddable() && f.covers(text);
+    // The family itself, then the installed font that looks most like it.
+    if let Some(ranking) = ranking {
+        if let Some(f) = installed_font(family, bold, italic).filter(usable) {
+            return Some((family.to_string(), f));
+        }
+        for (name, d) in ranking.iter().take(40) {
+            if *d > 3.0 {
+                break;
+            }
+            let name = name.clone();
+            if let Some(f) = installed_font(&name, bold, italic).filter(usable) {
+                let shown = crate::metrics::installed_font(&name, bold, italic).and_then(|f| f.face().map(|face| crate::metrics::face_families(&face).into_iter().next().unwrap_or(name.clone()))).unwrap_or(name);
+                return Some((shown, f));
+            }
+        }
+    }
     let generic = match crate::fonts::generic_of(family) {
         crate::model::Generic::Mono => "mono",
         crate::model::Generic::Sans => "sans",
@@ -649,10 +699,34 @@ pub(crate) fn shape(font: &FontData, text: &str) -> Vec<Shaped> {
     out
 }
 
+/// Glyphs of `text` set vertically: the font's vertical forms (punctuation,
+/// brackets and small kana turned or moved for vertical writing).
+pub(crate) fn shape_vertical(font: &FontData, text: &str) -> Vec<Shaped> {
+    let Some(face) = rustybuzz::Face::from_slice(font.bytes(), font.face_index()) else { return Vec::new() };
+    let mut buf = rustybuzz::UnicodeBuffer::new();
+    buf.push_str(text);
+    buf.set_direction(rustybuzz::Direction::TopToBottom);
+    let feats = [rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(b"vert"), 1, ..), rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(b"vrt2"), 1, ..)];
+    let glyphs = rustybuzz::shape(&face, &feats, buf);
+    let mut out = Vec::new();
+    let mut given = BTreeSet::new();
+    let mut starts: Vec<usize> = glyphs.glyph_infos().iter().map(|g| g.cluster as usize).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    for gi in glyphs.glyph_infos() {
+        let c = gi.cluster as usize;
+        let end = starts.iter().find(|s| **s > c).copied().unwrap_or(text.len());
+        let t = if given.insert(c) { text.get(c..end).unwrap_or("").to_string() } else { String::new() };
+        // Glyphs advance by one em down (the default vertical metrics of the embedded font).
+        out.push(Shaped { gid: gi.glyph_id as u16, text: t, adv: 1.0, natural: 1.0, dx: 0.0, dy: 0.0 });
+    }
+    out
+}
+
 /// Pieces of `text` in fallback font `fb` (registering the glyphs it uses).
 pub(crate) fn fallback_pieces(ctx: &mut Ctx, fb: usize, text: &str) -> Vec<Piece> {
     let font = ctx.fallbacks[fb].font.clone();
-    let shaped = shape(&font, text);
+    let shaped = if ctx.fallbacks[fb].vertical { shape_vertical(&font, text) } else { shape(&font, text) };
     let mut out = Vec::with_capacity(shaped.len());
     for g in shaped {
         let entry = ctx.fallbacks[fb].glyphs.entry(g.gid).or_default();
@@ -677,9 +751,11 @@ pub(crate) fn fallback_text(
     serif: bool,
     mono: bool,
     text: &str,
+    like: Option<&super::fontmatch::FontSig>,
 ) -> anyhow::Result<(usize, Vec<Piece>)> {
     let probe: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    let (used, font) = fallback_font(family, base, bold, italic, serif, mono, &probe).ok_or_else(|| anyhow!("no installed font can show “{text}”"))?;
+    let ranking = like.map(|l| ctx.ranking(l, bold, italic));
+    let (used, font) = fallback_font(family, base, bold, italic, serif, mono, &probe, ranking.as_ref().map(|r| r.as_slice())).ok_or_else(|| anyhow!("no installed font can show “{text}”"))?;
     if note.is_some() {
         ctx.note_substitution(page, if base.is_empty() { family } else { base }, &used);
     }
@@ -734,7 +810,7 @@ pub(crate) fn embed_fallback(doc: &mut lopdf::Document, fb: &mut Fallback) -> an
     let font = fb.font.clone();
     let face = font.face().ok_or_else(|| anyhow!("unreadable font {}", fb.family))?;
     let psname = ps_name(&face);
-    let tag = format!("{psname}#{}", font.face_index());
+    let tag = format!("{psname}#{}{}", font.face_index(), if fb.vertical { "#V" } else { "" });
     let existing = doc.objects.iter().find_map(|(id, o)| {
         let d = o.as_dict().ok()?;
         (d.get(b"P2WFont").ok()?.as_str().ok()? == tag.as_bytes()).then_some(*id)
@@ -805,6 +881,15 @@ pub(crate) fn embed_fallback(doc: &mut lopdf::Document, fb: &mut Fallback) -> an
     let _ = to_unicode.compress();
     let glyph_bytes: Vec<u8> = order.iter().flat_map(|g| g.to_be_bytes()).collect();
     let text_joined = texts.join("\u{1f}");
+    // The CIDs in the subset (PDF/A-1 requires the set; it is correct for any PDF).
+    let max_cid = fb.map.values().copied().max().unwrap_or(0) as usize;
+    let mut bits = vec![0u8; max_cid / 8 + 1];
+    bits[0] |= 0x80;
+    for cid in fb.map.values() {
+        bits[*cid as usize / 8] |= 0x80 >> (*cid as usize % 8);
+    }
+    let mut cidset = Stream::new(Dictionary::new(), bits);
+    let _ = cidset.compress();
 
     if let Some(id) = existing {
         let (desc_id, fd_id) = {
@@ -815,9 +900,11 @@ pub(crate) fn embed_fallback(doc: &mut lopdf::Document, fb: &mut Fallback) -> an
         };
         let file_id = doc.add_object(file);
         let tu_id = doc.add_object(to_unicode);
+        let cidset_id = doc.add_object(cidset);
         if let Some(fd) = fd_id {
             let fdd = doc.get_dictionary_mut(fd)?;
             fdd.set(if cff { "FontFile3" } else { "FontFile2" }, file_id);
+            fdd.set("CIDSet", cidset_id);
             fdd.set("FontName", Object::Name(base.clone().into_bytes()));
         }
         if let Some(desc) = desc_id {
@@ -866,6 +953,7 @@ pub(crate) fn embed_fallback(doc: &mut lopdf::Document, fb: &mut Fallback) -> an
     fd.set("CapHeight", scale(face.capital_height().unwrap_or(face.ascender()) as f64));
     fd.set("StemV", if face.is_bold() { 140i64 } else { 80i64 });
     fd.set(if cff { "FontFile3" } else { "FontFile2" }, file_id);
+    fd.set("CIDSet", doc.add_object(cidset));
     let fd_id = doc.add_object(fd);
     let mut info = Dictionary::new();
     info.set("Registry", Object::string_literal("Adobe"));
@@ -888,7 +976,7 @@ pub(crate) fn embed_fallback(doc: &mut lopdf::Document, fb: &mut Fallback) -> an
     t0.set("Type", Object::Name(b"Font".to_vec()));
     t0.set("Subtype", Object::Name(b"Type0".to_vec()));
     t0.set("BaseFont", Object::Name(base.into_bytes()));
-    t0.set("Encoding", Object::Name(b"Identity-H".to_vec()));
+    t0.set("Encoding", Object::Name(if fb.vertical { b"Identity-V".to_vec() } else { b"Identity-H".to_vec() }));
     t0.set("DescendantFonts", Object::Array(vec![Object::Reference(cid_id)]));
     t0.set("ToUnicode", tu_id);
     t0.set("P2WFont", Object::String(tag.into_bytes(), StringFormat::Literal));

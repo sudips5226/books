@@ -188,19 +188,51 @@ Choose the layout mode and the content, structure and OCR options; they are
 remembered for the next start. Conversions run in the background and can be
 cancelled.
 
-**Edit text** outlines the page's text. In **Lines** mode click a line: an
-editor opens next to it where the text, bold, italic, size and colour can be
-changed, with a live preview of the page; Enter applies, Tab applies and
-moves to the next line, Esc cancels. Drag a line to move it; Ctrl-click
-several lines and press Delete to remove them. In **Paragraphs** mode click a
-paragraph to rewrite it: it wraps over as many lines as it needs, and the
-text below moves down (or the paragraph gets smaller to fit). Click empty
-space to add text. **Recognise outlined text** appears on pages whose
-letters are drawn as shapes, and makes them editable too. **Find and
-replace…** lists every match (also across line breaks and hyphenated words,
-optionally matching case or whole words) to tick before replacing. **Undo**
-and **Redo** step through the edits, and **Save PDF…** writes the corrected
-PDF. A file with edits shows ✎ in the list, and converting it uses the
+**Edit text** outlines the page's text. In **Lines** mode click a line and
+type on the page itself (right-to-left lines from their right edge, and
+outlined text once recognised, too): the caret and selection are on the line, the new
+text shows at once and the real rendering replaces it as soon as it is
+ready. A toolbar next to it changes bold, italic, underline,
+strike-through, superscript/subscript, size, font family, letter spacing,
+letter width and colour, with a live preview of the page; Enter applies, Tab applies and
+moves to the next line, Esc cancels. Drag a line to move it (it snaps to the
+left edges and tops of the other lines, shown by guides); Ctrl-click
+several lines (or Ctrl+A for all) and press Delete to remove them, the arrow
+keys to move them by a point (with Shift by ten), or Ctrl+C / Ctrl+X to copy
+or cut them with their font, size, weight and colour: Ctrl+V pastes them
+where the pointer is, keeping their places relative to each other (text
+copied elsewhere is pasted as new text). Ctrl+F opens Find and replace. In **Paragraphs** mode click a
+paragraph to rewrite it on the page, in a rich-text editor laid over it at
+its own size and width: select words and make them
+bold, italic or underlined (Ctrl+B/I/U), struck through, raised or lowered,
+another size, font or colour, and set the paragraph's alignment, line
+spacing, indents, space before and after, or a list marker. It wraps over as
+many lines as it needs (the editor grows with it), and the text below moves down (or the paragraph gets
+smaller to fit); drag the
+handles on its sides to change the width it wraps in, or the one on top to
+move it. Click empty space to add text (several lines, any installed font,
+bold, italic, underline, strike-through, any colour), or drag a box there
+for a **text box** whose text wraps inside it, left, centred or right. **Recognise outlined text** appears on pages whose
+letters are drawn as shapes, and makes them editable too. Ctrl-click
+paragraphs and **Join paragraphs** rewraps them as one; select lines and
+**Make a paragraph** splits them off the paragraph they are in (or joins
+lines taken for separate paragraphs). Form fields and free-text notes are
+outlined in purple: click a text field, list or note to fill it in, a check
+box or radio button to tick it. **Find and replace…** lists every match
+(also across line breaks and hyphenated words, optionally matching case or
+whole words, as a regular expression, or only in bold, italic, a font or a
+size) to tick before replacing, and can give the replacement its own look
+(bold, italic, underlined, coloured); **Check spelling** lists the words the
+installed Hunspell dictionaries do not know, each with suggestions to click.
+While a line is edited, characters its font lacks are named with the font
+that will show them. After each edit the page is compared with how it was, in the background so
+the next edit is not held up: if anything outside the edited text changed,
+the status line and the log say so.
+Signed, PDF/A and tagged documents say what editing does to them. **Undo**
+and **Redo** step through the edits (each kept as just the bytes it added
+to the file, so long editing sessions take little disk space; they are
+restored when the file is opened again), and **Save PDF…** writes the
+corrected PDF. A file with edits shows ✎ in the list, and converting it uses the
 edited version.
 
 ### Editing the text of a PDF
@@ -216,10 +248,14 @@ start and end of the line are kept as they were too.
   that are not embedded can show any letter of their encoding, and fonts
   embedded in full any letter of their program (the font's widths and text
   mapping are extended).
-* Letters the font lacks are set in a **similar installed font** (the same
-  family if installed, then a metric-compatible clone such as Liberation
-  Sans for Arial, then a generic serif/sans/monospace font, then any font
-  with the letters; the app says when this happens), shaped
+* Letters the font lacks are set in a **similar installed font**: the same
+  family if installed, else the installed font that **looks most like it**,
+  compared by the widths of its letters (so metric-compatible clones such
+  as Liberation Sans for Arial come first), its weight, x-height and cap
+  height, and whether it is italic, serif or monospaced; then a generic
+  serif/sans/monospace font, then any font with the letters. The app says
+  when this happens, and `edit::check_glyphs()` tells before editing which
+  characters of a new text the font lacks and which font would show them. Shaped
   (kerning, ligatures, Arabic joining, Indic scripts) and embedded as a
   **subset** of the glyphs used, so a correction adds kilobytes, not the whole
   font. TrueType and CFF/OpenType fonts are used.
@@ -231,6 +267,27 @@ start and end of the line are kept as they were too.
 * **Paragraphs** are rebuilt line by line with their alignment (left, right,
   centred, justified), first-line indent and line spacing; unchanged words
   keep their fonts and colours, new words take the style of the word before.
+* **Typesetting.** Lines are broken over the whole paragraph (total fit, as
+  in TeX and InDesign's paragraph composer) rather than line by line, so
+  justified text has even spacing. Words are **hyphenated** with the
+  patterns of the paragraph's language (detected; on by default in justified
+  paragraphs), never twice in a row or just before the last line. Justified
+  lines stretch their spaces to 133 %, then space their letters (up to 3 %
+  of an em) and widen glyphs (up to 2 %). *Make smaller to fit* first sets
+  letters closer and narrower, and only then reduces the size. When text
+  flows on to the next column or page, a paragraph never leaves a single
+  first line (orphan) or last line (widow) alone.
+* **Text boxes.** New text with `NewTextStyle::width` wraps at word
+  boundaries inside a box of that width, its lines aligned by
+  `NewTextStyle::align`; new lines in the text start new paragraphs.
+* **Formatting.** Parts of a paragraph can be styled (`StyledSpan`): bold,
+  italic, another installed font family, size, colour, underline,
+  strike-through, superscript and subscript, letter spacing and horizontal
+  scale. Paragraphs take an alignment, line spacing, first-line or hanging
+  indent, space before and after, a list marker (bullet or number) with a
+  hanging indent, and a new box (left and right edges, top), so they can be
+  narrowed, widened and moved, re-wrapping as they go. Single lines can be
+  restyled the same way.
 * **Keep within the width** condenses longer text (down to half its width).
   Otherwise text after the edit on the same line moves along.
 * Text inside **form XObjects** is edited in a copy of the form used only at
@@ -240,6 +297,59 @@ start and end of the line are kept as they were too.
   those letters and writes real text in an installed font of the recognised
   style, size and colour.
 * Text in OCR text layers (invisible text) can be corrected the same way.
+* **Tagged PDFs** keep their logical structure: text redrawn on its own is
+  closed and reopened in its marked-content sequences, the pieces get
+  marked-content ids that are added to the original structure element, a
+  stale /ActualText is removed, new text becomes a paragraph element of
+  the page and drawn lines are artifacts, so screen readers and reflow see
+  the edited text. On tagged pages, `page_text()` groups lines into
+  paragraphs by the structure (a heading set tight above its text stays a
+  heading; a paragraph with a gap in it stays one) and reports each
+  paragraph's role (P, H1, LI …).
+* **Form fields and free-text annotations.** `edit::annotation_texts()`
+  lists the text of free-text annotations (text boxes, callouts) and the
+  values of form fields (text fields, combo and list boxes, check boxes,
+  radio buttons) with their boxes; `TextEdit::AnnotationText` changes them.
+  The value is stored where viewers read it (/Contents and rich text; /V,
+  /I, /AS) and a new appearance is drawn in an embedded font (multi-line
+  wrapping, automatic size, comb fields, list highlights, the widget's
+  background and border; a callout keeps its frame and line). Values are
+  checked (read-only fields, maximum length, choices). On the command
+  line: `pdf2word form.pdf --fill name=Ada --fill agree=on`.
+* **Vertical text** (CJK columns in -V fonts) is replaced down its column:
+  in the PDF's font when it has the characters, else in an installed font
+  set vertically with its vertical forms; `fit` keeps the column's length,
+  and its size and colour can be changed.
+* **Search.** `find_text_with()` searches literally or with regular
+  expressions (`FindOptions::regex`, groups usable as `$1` in the
+  replacement) and only in text of a given look (`StyleFilter`: font,
+  bold, italic, size range, colour; with an empty query, all text of that
+  look). `replace_matches_styled()` gives the replacement a look of its own
+  (bold, colour, size …) while the rest of the line keeps its own, using
+  `TextEdit::StyledRun` (a run with styled parts, not rewrapped).
+* **Spell check.** `spell_check()` checks each paragraph against the
+  installed Hunspell dictionary of its language (`/usr/share/hunspell`,
+  `~/Library/Spelling`, a `dictionaries` folder next to the program, or
+  `PDF2WORD_DICTIONARIES`), skipping abbreviations, names in mixed case,
+  numbers, addresses and the letters of formulas (a word touching raised or
+  lowered smaller text, like the "mc" of "E = mc²"), and returns matches with suggestions that
+  `replace_matches()` applies.
+* **Joining and splitting paragraphs.** A paragraph edit rewraps exactly
+  the lines whose objects it is given: the objects of two paragraphs join
+  them into one, the objects of some lines of a paragraph split those lines
+  off and leave the others where they are.
+* **PDF/A** files stay conformant: fonts are embedded as subsets with a
+  CID set, the document information and XMP dates are updated together
+  (the metadata stays uncompressed), and pictures added to PDF/A-1 files
+  are flattened (no transparency). `edit::document_status()` reports
+  whether a file is tagged, its PDF/A level and its **signatures**; editing
+  a signed file says that the signatures will not cover the edits.
+* **Edit quality check.** `edit::check_edits()` renders each edited page
+  (and, when text flowed on, the following ones) before and after, and
+  reports the regions that changed outside the places the edits account
+  for, plus any untouched text that moved or changed, with a 0–100 score.
+  The test suite runs every kind of edit through it; `--check` runs it on
+  command-line edits and fails when anything else on the page changed.
 * Edits are saved as **incremental updates** (fast, the original bytes are
   kept); **Save PDF…** writes a compacted file without the earlier revisions,
   so removed text is really gone.
@@ -255,6 +365,10 @@ pdf2word a.pdf b.pdf c.pdf -o converted/    # batch
 pdf2word big.pdf -p 1-5,10-                 # page selection
 pdf2word in.pdf --replace "2023=2024" --replace "Acme=Acme Ltd" -o fixed.pdf
                                             # correct the PDF's text (no conversion)
+pdf2word in.pdf --regex --replace '(\d{4})-(\d\d)-(\d\d)=$3/$2/$1'
+pdf2word form.pdf --fill name=Ada --fill agree=on   # fill in form fields
+pdf2word in.pdf --replace "Acme=Acme Ltd" --check   # …and verify nothing else changed
+pdf2word in.pdf --spell-check               # list unknown words with suggestions
 ```
 
 Run `pdf2word --help` for all options. Content: `--no-images`, `--no-figures`,
@@ -266,7 +380,9 @@ document among the installed languages), `--ocr-dpi`, `--ocr-font`,
 `--tessdata`, `--no-straighten`, `--no-picture-text`, `--threads`. Also
 `--password` and `--pdfium`. With `--replace OLD=NEW` (repeatable) the PDF's
 text is corrected and a PDF is written instead (default `<input>-edited.pdf`);
-`--match-case` and `--whole-word` narrow the matches, and `--keep-history`
+`--match-case` and `--whole-word` narrow the matches, `--regex` makes OLD a
+regular expression (NEW can use its groups as `$1`), `--check` compares the
+pages before and after each edit, and `--keep-history`
 writes an incremental update instead of a compacted file.
 
 ### Library

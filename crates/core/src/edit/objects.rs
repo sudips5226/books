@@ -9,6 +9,7 @@ use crate::extract::PageTransform;
 /// Indices from the page's objects down through nested form objects.
 pub type ObjPath = Vec<usize>;
 
+#[derive(Clone, Debug)]
 pub(crate) struct PObj {
     pub path: ObjPath,
     /// Origin of the first glyph (container space).
@@ -417,6 +418,8 @@ pub(crate) struct Para {
     /// Hyphens removed where a word was split over two lines: (position in
     /// `text` where the next line starts, run, char index of the hyphen).
     pub hyphens: Vec<(usize, usize, usize)>,
+    /// Role of the tagged-PDF structure element the paragraph is (P, H1, LI …).
+    pub role: Option<String>,
 }
 
 /// Joins runs into lines (same baseline, side by side).
@@ -512,6 +515,58 @@ pub(crate) fn group_paragraphs(lines: &[Line], geoms: &[RunGeom], containers: &[
     groups.into_iter().map(|g| make_para(lines, g, geoms, texts)).filter(|p| !p.text.trim().is_empty()).collect()
 }
 
+/// Paragraphs of a tagged page: lines of the same block of the logical
+/// structure (paragraph, heading, list item …) are one paragraph and lines of
+/// different blocks are not, as long as they are laid out one under the
+/// other; where the structure says nothing, the layout decides.
+/// `block_of_line`: the block of each line (an id) and its role.
+pub(crate) fn regroup_by_blocks(paras: &[Para], lines: &[Line], geoms: &[RunGeom], containers: &[Vec<usize>], texts: &[String], block_of_line: &[Option<(u64, String)>]) -> Vec<Para> {
+    let mut geo = vec![None; lines.len()];
+    for (pi, p) in paras.iter().enumerate() {
+        for l in &p.lines {
+            geo[*l] = Some(pi);
+        }
+    }
+    // Lines that can be one paragraph: one under the other, overlapping.
+    let stacked = |a: &Line, b: &Line| {
+        let size = a.size.max(b.size).max(1.0);
+        let pitch = b.baseline - a.baseline;
+        containers[a.runs[0]] == containers[b.runs[0]]
+            && a.runs.iter().chain(&b.runs).all(|r| geoms[*r].horizontal)
+            && pitch >= 0.5 * size
+            && pitch <= 2.6 * size
+            && b.right.min(a.right) - b.left.max(a.left) > 0.0
+    };
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for l in 0..lines.len() {
+        if geo[l].is_none() && block_of_line[l].is_none() {
+            continue;
+        }
+        let join = match groups.last().and_then(|g| g.last()) {
+            None => false,
+            Some(&prev) => match (&block_of_line[prev], &block_of_line[l]) {
+                (Some(a), Some(b)) => a.0 == b.0 && stacked(&lines[prev], &lines[l]),
+                _ => geo[prev].is_some() && geo[prev] == geo[l],
+            },
+        };
+        if join {
+            groups.last_mut().unwrap().push(l);
+        } else {
+            groups.push(vec![l]);
+        }
+    }
+    groups
+        .into_iter()
+        .map(|g| {
+            let role = block_of_line[g[0]].as_ref().map(|b| b.1.clone());
+            let mut p = make_para(lines, g, geoms, texts);
+            p.role = role;
+            p
+        })
+        .filter(|p| !p.text.trim().is_empty())
+        .collect()
+}
+
 pub(crate) fn make_para(lines: &[Line], g: Vec<usize>, geoms: &[RunGeom], texts: &[String]) -> Para {
     let left = g.iter().map(|k| lines[*k].left).fold(f64::MAX, f64::min);
     let right = g.iter().map(|k| lines[*k].right).fold(f64::MIN, f64::max);
@@ -581,5 +636,5 @@ pub(crate) fn make_para(lines: &[Line], g: Vec<usize>, geoms: &[RunGeom], texts:
         text.pop();
         src.pop();
     }
-    Para { lines: g, align, left, right, top, bottom, text, src, hyphens }
+    Para { lines: g, align, left, right, top, bottom, text, src, hyphens, role: None }
 }

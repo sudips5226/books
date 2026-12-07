@@ -1,6 +1,6 @@
 //! `pdf2word` – command-line PDF to DOCX converter.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context};
@@ -124,6 +124,12 @@ struct Args {
     #[arg(long = "replace", value_name = "OLD=NEW")]
     replace: Vec<String>,
 
+    /// Fill in a form field of the PDF: sets field NAME (its full name) to
+    /// VALUE (repeatable; check boxes take on/off, choices one of their
+    /// options) and writes the PDF like --replace.
+    #[arg(long = "fill", value_name = "NAME=VALUE")]
+    fill: Vec<String>,
+
     /// With --replace: only occurrences with the same upper and lower case.
     #[arg(long)]
     match_case: bool,
@@ -131,6 +137,23 @@ struct Args {
     /// With --replace: only whole words.
     #[arg(long)]
     whole_word: bool,
+
+    /// With --replace: OLD is a regular expression; NEW can use its groups
+    /// as $1, ${2}.
+    #[arg(long)]
+    regex: bool,
+
+    /// Check the spelling of the PDF's text with the installed Hunspell
+    /// dictionaries and list the unknown words with suggestions (nothing is
+    /// converted or written).
+    #[arg(long)]
+    spell_check: bool,
+
+    /// With --replace/--fill: render each edited page before and after and
+    /// report anything that changed outside the edited text (and text that
+    /// moved), with a score; fails when the score is under 99.
+    #[arg(long)]
+    check: bool,
 
     /// With --replace: keep the earlier revisions in the file (an incremental
     /// update, faster for big files) instead of rewriting it without them.
@@ -216,10 +239,21 @@ fn pdf_tools(args: &Args) -> anyhow::Result<()> {
     for (i, pair) in args.replace.iter().enumerate() {
         let Some((old, new)) = pair.split_once('=') else { bail!("--replace expects OLD=NEW, got '{pair}'") };
         let next = tmp.join(format!("step{i}.pdf"));
-        let opts = pdf2word_core::edit::FindOptions { match_case: args.match_case, whole_word: args.whole_word };
-        let (n, report) = pdf2word_core::edit::find_replace(&current, pw, old, new, opts, &next, args.pdfium.as_deref())?;
-        for note in report.notes {
-            log::warn!("{note}");
+        let opts = pdf2word_core::edit::FindOptions { match_case: args.match_case, whole_word: args.whole_word, regex: args.regex };
+        if old.is_empty() {
+            bail!("--replace: nothing to find in '{pair}'");
+        }
+        let matches = pdf2word_core::edit::find_text(&current, pw, old, opts, args.pdfium.as_deref())?;
+        let n = matches.len();
+        if n > 0 {
+            let edits = pdf2word_core::edit::match_edits(&current, pw, &matches, new, &Default::default(), args.pdfium.as_deref())?;
+            let report = pdf2word_core::edit::apply_edits(&current, pw, &edits, &next, args.pdfium.as_deref())?;
+            for note in report.notes {
+                log::warn!("{note}");
+            }
+            if args.check {
+                check(&current, &next, pw, &edits, args, &format!("'{old}' → '{new}'"))?;
+            }
         }
         if !args.quiet {
             log::info!("'{old}' → '{new}': {n} occurrence(s) replaced");
@@ -228,6 +262,28 @@ fn pdf_tools(args: &Args) -> anyhow::Result<()> {
         if n > 0 {
             current = next;
         }
+    }
+    if !args.fill.is_empty() {
+        let fields = pdf2word_core::edit::annotation_texts(&current, pw, None)?;
+        let mut edits = Vec::new();
+        for pair in &args.fill {
+            let Some((name, value)) = pair.split_once('=') else { bail!("--fill expects NAME=VALUE, got '{pair}'") };
+            let Some(f) = fields.iter().find(|f| f.name == name) else {
+                let names: std::collections::BTreeSet<&str> = fields.iter().map(|f| f.name.as_str()).filter(|n| !n.is_empty()).collect();
+                bail!("no form field '{name}' (fields: {})", names.into_iter().collect::<Vec<_>>().join(", "));
+            };
+            edits.push(pdf2word_core::edit::TextEdit::AnnotationText { page: f.page, annot: f.annot, text: value.to_string() });
+        }
+        let next = tmp.join("fill.pdf");
+        let report = pdf2word_core::edit::apply_edits(&current, pw, &edits, &next, args.pdfium.as_deref())?;
+        for note in report.notes {
+            log::warn!("{note}");
+        }
+        if args.check {
+            check(&current, &next, pw, &edits, args, "--fill")?;
+        }
+        total += edits.len();
+        current = next;
     }
     // Page operations, after the text changes.
     let mut ops = Vec::new();
@@ -265,6 +321,45 @@ fn pdf_tools(args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Lists the words of each input the dictionaries do not know.
+/// Checks that the edits from `before` to `after` changed nothing else.
+fn check(before: &Path, after: &Path, pw: Option<&str>, edits: &[pdf2word_core::edit::TextEdit], args: &Args, what: &str) -> anyhow::Result<()> {
+    let q = pdf2word_core::edit::check_edits(before, after, pw, edits, args.pdfium.as_deref())?;
+    for p in &q.pages {
+        let pct = |r: &[f32; 4]| format!("{:.0}%,{:.0}% {:.0}×{:.0}%", r[0] * 100.0, r[1] * 100.0, r[2] * 100.0, r[3] * 100.0);
+        if !p.unexpected.is_empty() {
+            log::warn!("{what}: page {} also changed at {}", p.page + 1, p.unexpected.iter().map(pct).collect::<Vec<_>>().join("; "));
+        }
+        if !p.text_moved.is_empty() {
+            log::warn!("{what}: page {}: text moved or changed: {}", p.page + 1, p.text_moved.join(" | "));
+        }
+    }
+    if !args.quiet {
+        println!("{what}: edit quality {:.1}/100 ({} page(s) checked)", q.score, q.pages.len());
+    }
+    if q.score < 99.0 {
+        bail!("{what}: the edit changed more than the edited text (score {:.1})", q.score);
+    }
+    Ok(())
+}
+
+fn spell_check(args: &Args) -> anyhow::Result<()> {
+    for input in &args.inputs {
+        let report = pdf2word_core::edit::spell_check(input, args.password.as_deref(), None, &[], args.pdfium.as_deref())?;
+        for m in &report.misspellings {
+            let f = &m.found;
+            println!("{}:{}: {} — …{}[{}]{}… → {}", input.display(), f.page + 1, f.found, f.before, f.found, f.after, if m.suggestions.is_empty() { "(no suggestion)".to_string() } else { m.suggestions.join(", ") });
+        }
+        for lang in &report.missing_dictionaries {
+            log::warn!("{}: no dictionary for text in '{lang}' (install a Hunspell dictionary or set PDF2WORD_DICTIONARIES)", input.display());
+        }
+        if !args.quiet {
+            log::info!("{}: {} unknown word(s)", input.display(), report.misspellings.len());
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     pdf2word_core::ocr::limit_openmp_threads();
     let args = Args::parse();
@@ -280,7 +375,10 @@ fn main() {
 
 fn run(args: Args) -> anyhow::Result<()> {
     let page_tools = args.merge || args.split.is_some() || args.extract_pages.is_some() || args.delete_pages.is_some() || !args.rotate.is_empty() || args.page_order.is_some();
-    if !args.replace.is_empty() || page_tools {
+    if args.spell_check {
+        return spell_check(&args);
+    }
+    if !args.replace.is_empty() || !args.fill.is_empty() || page_tools {
         return pdf_tools(&args);
     }
     let mut opts = ConvertOptions {

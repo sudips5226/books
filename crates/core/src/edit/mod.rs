@@ -16,11 +16,20 @@
 //! Edits are saved as incremental updates (fast for big files); [`compact`]
 //! rewrites a file without its earlier revisions.
 
+mod annots;
+mod compose;
+mod conform;
 mod content;
 mod flow;
+mod fontmatch;
 mod fonts;
+mod history;
 mod objects;
+mod quality;
 mod tables;
+mod search;
+mod tags;
+mod typeset;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -34,6 +43,11 @@ use fonts::{deref, encode_in_font, fallback_pieces, fallback_text, installed_var
 use objects::{group_lines, group_lines_of, group_paragraphs, group_runs, page_objects, run_geom, run_text, Line, PObj, PageObjects, Para, RunGeom, Src};
 
 pub use objects::{Align, ObjPath};
+pub use annots::{annotation_texts, AnnotItem, AnnotKind};
+pub use conform::{document_status, DocumentStatus};
+pub use history::History;
+pub use quality::{check_edits, EditQuality, PageQuality};
+pub use search::{dictionaries, spell_check, Misspelling, SpellCheck, StyleFilter};
 pub use tables::{TableCell, TableInfo};
 
 use crate::extract::PageTransform;
@@ -85,6 +99,9 @@ pub struct ParagraphInfo {
     pub h: f32,
     pub align: Align,
     pub lines: usize,
+    /// On tagged PDFs, the role of the structure element the paragraph is
+    /// ("P", "H1", "LI", "TD" …); its lines are grouped by the structure.
+    pub role: Option<String>,
 }
 
 /// The editable text of a page.
@@ -131,9 +148,26 @@ pub struct NewTextStyle {
     pub family: String,
     pub bold: bool,
     pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    /// Width of a text box (fraction of the page width): the text wraps
+    /// inside it. `None`: one line per line of the text.
+    pub width: Option<f32>,
+    /// Alignment of the lines in the box (left by default; justified lines
+    /// are set flush left).
+    pub align: Option<Align>,
 }
 
-/// Changes to the look of a run (`None` keeps the current value).
+/// Raised or lowered text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Script {
+    #[default]
+    Normal,
+    Super,
+    Sub,
+}
+
+/// Changes to the look of text (`None` keeps the current value).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StyleChange {
     pub bold: Option<bool>,
@@ -141,6 +175,70 @@ pub struct StyleChange {
     /// Font size in points as it appears on the page.
     pub size: Option<f32>,
     pub color: Option<[u8; 3]>,
+    /// Another font family (an installed font).
+    pub family: Option<String>,
+    pub underline: Option<bool>,
+    pub strike: Option<bool>,
+    pub script: Option<Script>,
+    /// Space added between letters, in em (0.1 = a tenth of the font size).
+    pub letter_spacing: Option<f32>,
+    /// Horizontal scale of the letters (1 = unchanged).
+    pub scale: Option<f32>,
+}
+
+impl StyleChange {
+    /// Whether it changes nothing.
+    pub fn is_empty(&self) -> bool {
+        *self == StyleChange::default()
+    }
+
+    /// `other`'s values where it has them, else this one's.
+    pub fn merged(&self, other: &StyleChange) -> StyleChange {
+        StyleChange {
+            bold: other.bold.or(self.bold),
+            italic: other.italic.or(self.italic),
+            size: other.size.or(self.size),
+            color: other.color.or(self.color),
+            family: other.family.clone().or_else(|| self.family.clone()),
+            underline: other.underline.or(self.underline),
+            strike: other.strike.or(self.strike),
+            script: other.script.or(self.script),
+            letter_spacing: other.letter_spacing.or(self.letter_spacing),
+            scale: other.scale.or(self.scale),
+        }
+    }
+}
+
+/// A style change for characters `start..end` of a text (char offsets).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StyledSpan {
+    pub start: usize,
+    pub end: usize,
+    pub change: StyleChange,
+}
+
+/// Paragraph formatting (`None` keeps what the paragraph has). Lengths are
+/// in points of the displayed page; positions are fractions of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParagraphFormat {
+    pub align: Option<Align>,
+    /// Distance between baselines as a multiple of the font size (1.2 is usual).
+    pub line_spacing: Option<f32>,
+    /// Left and right edges of the paragraph's box (fractions of the page width).
+    pub left: Option<f32>,
+    pub right: Option<f32>,
+    /// Top of the paragraph's box (fraction of the page height): moves it.
+    pub top: Option<f32>,
+    /// Indent of the first line (negative: hanging).
+    pub first_indent: Option<f32>,
+    /// Extra space before and after the paragraph.
+    pub space_before: Option<f32>,
+    pub space_after: Option<f32>,
+    /// A list marker ("•", "1.", "a)") set before the first line, with the
+    /// lines indented after it.
+    pub list: Option<String>,
+    /// Hyphenate words at line ends (default: justified paragraphs only).
+    pub hyphenate: Option<bool>,
 }
 
 /// One change to a PDF's text. Pages are 0-based; objects are [`TextItem::objects`].
@@ -169,13 +267,24 @@ pub enum TextEdit {
     Image { page: usize, path: ObjPath, change: ImageChange },
     /// Adds a picture into a box (fractions of the displayed page).
     InsertImage { page: usize, x: f32, y: f32, w: f32, h: f32, file: std::path::PathBuf },
+    /// Sets the text of an annotation ([`annotation_texts`], by its index in
+    /// the page's annotations): a free-text annotation's text, or a form
+    /// field's value (for check boxes and radio buttons a state, or
+    /// "on"/"off"; for choices the shown text or export value). A new
+    /// appearance is drawn.
+    AnnotationText { page: usize, annot: usize, text: String },
+    /// Rewrites a run with text whose parts have a look of their own
+    /// (`spans`: char offsets in `text`, changes to the run's look), on the
+    /// run's line (unlike [`TextEdit::Paragraph`], nothing is rewrapped).
+    StyledRun { page: usize, objects: Vec<ObjPath>, text: String, spans: Vec<StyledSpan>, fit: bool },
     /// Rewrites a paragraph (all its runs) with new text, wrapping it over as
     /// many lines as it needs. With `fit` the text is made smaller instead of
     /// taking more lines; with `push_down` the text below moves down when the
     /// paragraph grows; with `flow` lines that no longer fit in the column
     /// move on to the next column and page (pages are added when needed).
-    /// A `\n` in `text` starts a new line.
-    Paragraph { page: usize, objects: Vec<ObjPath>, text: String, fit: bool, push_down: bool, flow: bool },
+    /// A `\n` in `text` starts a new line. `spans` style parts of the text
+    /// (char offsets in `text`); `format` changes the paragraph's layout.
+    Paragraph { page: usize, objects: Vec<ObjPath>, text: String, fit: bool, push_down: bool, flow: bool, spans: Vec<StyledSpan>, format: ParagraphFormat },
     /// Rewrites the text of a table cell ([`TableCell`]), wrapping it inside
     /// the cell's box (fractions of the displayed page). With `fit` the text
     /// is made smaller when it would not fit the cell. A `\n` starts a new line.
@@ -194,6 +303,8 @@ impl TextEdit {
             | TextEdit::Redact { page, .. }
             | TextEdit::Image { page, .. }
             | TextEdit::InsertImage { page, .. }
+            | TextEdit::AnnotationText { page, .. }
+            | TextEdit::StyledRun { page, .. }
             | TextEdit::Paragraph { page, .. }
             | TextEdit::Cell { page, .. } => *page,
         }
@@ -212,6 +323,9 @@ pub struct EditReport {
 pub struct FindOptions {
     pub match_case: bool,
     pub whole_word: bool,
+    /// The query is a regular expression (Rust `regex` syntax); a
+    /// replacement can use its groups as `$1` or `${1}`.
+    pub regex: bool,
 }
 
 /// An occurrence of searched text (character offsets in the paragraph's text).
@@ -225,6 +339,8 @@ pub struct Match {
     pub before: String,
     pub found: String,
     pub after: String,
+    /// Groups of a regular-expression match (0 = the whole match).
+    pub captures: Vec<String>,
 }
 
 /// The editable text of a page (0-based).
@@ -232,7 +348,13 @@ pub fn page_text(input: &Path, password: Option<&str>, page: usize, pdfium_path:
     let pdfium = crate::load_pdfium(pdfium_path)?;
     let document = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
     let p = document.pages().get(page as PdfPageIndex)?;
-    let a = analyse(&p)?;
+    let mut a = analyse(&p)?;
+    if document.catalog().is_tagged() {
+        // Paragraphs as the document's logical structure has them.
+        if let Ok(blocks) = tag_blocks(input, password, &document, page, &a) {
+            a.regroup_by_tags(&blocks);
+        }
+    }
     let mut pt = a.page_text();
     pt.tables = tables::find_tables(&document, &p, page, &a, &pt);
     Ok(pt)
@@ -341,7 +463,9 @@ pub fn apply_edits(input: &Path, password: Option<&str>, edits: &[TextEdit], out
     let bytes = std::fs::read(input).with_context(|| format!("could not read {}", input.display()))?;
     let pdoc = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
     let prev = load_lopdf(&bytes, password)?;
+    let status = conform::status_of(&prev);
     let mut s = Session::new(&pdoc, prev.clone())?;
+    s.pdfa1 = status.pdfa.as_deref().is_some_and(|p| p.starts_with("PDF/A-1"));
     let mut by_page: BTreeMap<usize, Vec<&TextEdit>> = BTreeMap::new();
     for e in edits {
         if e.page() >= s.page_ids.len() {
@@ -366,12 +490,75 @@ pub fn apply_edits(input: &Path, password: Option<&str>, edits: &[TextEdit], out
         page += 1;
     }
     s.flow_new_pages()?;
-    let report = EditReport { notes: s.ctx.notes.clone() };
-    let doc = s.finish()?;
+    let mut notes = s.ctx.notes.clone();
+    if !status.signatures.is_empty() {
+        notes.push(format!(
+            "This PDF is digitally signed ({}): the signatures do not cover the edits, so checking them will report that the document was changed after signing.",
+            status.signatures.join(", ")
+        ));
+    }
+    if let Some(p) = &status.pdfa {
+        notes.push(format!("The edited PDF keeps {p} conformance: new fonts are embedded, dates and metadata are updated together."));
+    }
+    let report = EditReport { notes };
+    let mut doc = s.finish()?;
+    conform::touch(&mut doc);
     save_incremental(bytes, prev, doc, output)?;
     drop(pdoc);
     pdfium.load_pdf_from_file(output, password).map_err(|e| anyhow!("the edited PDF could not be read back ({e})"))?;
     Ok(report)
+}
+
+/// Which characters of a text the font of a run can show.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GlyphCheck {
+    /// The run's font.
+    pub font: String,
+    /// Characters it lacks (they would be set in `substitute`).
+    pub missing: Vec<char>,
+    /// The installed font chosen for them: the one that looks most like the
+    /// run's font (letter widths, weight, x-height, serif or sans).
+    pub substitute: Option<String>,
+}
+
+/// Checks, before editing, which characters of `text` the font of the run
+/// made of `objects` (page 0-based) cannot show, and which installed font
+/// would show them.
+pub fn check_glyphs(input: &Path, password: Option<&str>, page: usize, objects: &[ObjPath], text: &str, pdfium_path: Option<&Path>) -> anyhow::Result<GlyphCheck> {
+    let pdfium = crate::load_pdfium(pdfium_path)?;
+    let bytes = std::fs::read(input).with_context(|| format!("could not read {}", input.display()))?;
+    let pdoc = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
+    let doc = load_lopdf(&bytes, password)?;
+    let mut s = Session::new(&pdoc, doc)?;
+    let ppage = s.pdoc.pages().get(page as PdfPageIndex)?;
+    let a = analyse(&ppage)?;
+    s.learn_page(page);
+    let mut plan = PagePlan { page, page_id: s.page_ids[page], containers: Vec::new() };
+    let (c, shows) = s.shows_of(&mut plan, &a, objects)?;
+    let sh = plan.containers[c].scan.shows[shows[0]].clone();
+    let o = a.po.find(&objects_path(&plan.containers[c], shows[0])).cloned().ok_or_else(|| anyhow!("text object not found"))?;
+    let Some(meta) = plan.containers[c].fonts.get(&content::decode_name(&sh.font)).cloned() else {
+        return Ok(GlyphCheck { font: fonts::strip_subset(&o.font).to_string(), ..Default::default() });
+    };
+    if meta.embedded {
+        s.learn_for(&meta.key, text);
+    }
+    let mut missing: Vec<char> = Vec::new();
+    for ch in text.chars().filter(|c| !c.is_whitespace()) {
+        if !missing.contains(&ch) && encode_in_font(&mut s.ctx, &s.doc, &meta, &ch.to_string()).is_none() {
+            missing.push(ch);
+        }
+    }
+    let font = if meta.base.is_empty() { meta.family.clone() } else { meta.base.clone() };
+    let substitute = if missing.is_empty() {
+        None
+    } else {
+        let like = fontmatch::sig_of_meta(&mut s.ctx, &s.doc, &meta);
+        let ranking = s.ctx.ranking(&like, meta.bold, meta.italic);
+        let probe: String = missing.iter().collect();
+        fonts::fallback_font(&meta.family, &meta.base, meta.bold, meta.italic, o.serif, o.mono, &probe, Some(ranking.as_slice())).map(|f| f.0)
+    };
+    Ok(GlyphCheck { font, missing, substitute })
 }
 
 /// Rewrites a PDF without the earlier revisions kept by incremental updates
@@ -391,14 +578,34 @@ pub fn find_text(input: &Path, password: Option<&str>, query: &str, opts: FindOp
     if query.is_empty() {
         return Ok(Vec::new());
     }
+    find_text_with(input, password, query, opts, &StyleFilter::default(), pdfium_path)
+}
+
+/// Finds `query` in text that looks like `style` (font, bold, italic, size,
+/// colour). With an empty query, finds all text of that look.
+pub fn find_text_with(input: &Path, password: Option<&str>, query: &str, opts: FindOptions, style: &StyleFilter, pdfium_path: Option<&Path>) -> anyhow::Result<Vec<Match>> {
+    if query.is_empty() && style.is_empty() {
+        return Ok(Vec::new());
+    }
+    let finder = search::Finder::new(query, opts)?;
     let pdfium = crate::load_pdfium(pdfium_path)?;
     let document = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
     let mut out = Vec::new();
     for (page, p) in document.pages().iter().enumerate() {
         let a = analyse(&p)?;
         for (pi, para) in a.paras.iter().enumerate() {
-            for (start, end) in find_in(&para.text, query, opts) {
-                let chars: Vec<char> = para.text.chars().collect();
+            let styles = (!style.is_empty()).then(|| search::char_styles(&a, &para.src, style));
+            let found: Vec<(usize, usize, Vec<String>)> = match (&finder, &styles) {
+                (search::Finder::Style, Some(st)) => search::style_spans(&para.text, st).into_iter().map(|(s, e)| (s, e, Vec::new())).collect(),
+                (_, Some(st)) => finder
+                    .find(&para.text)
+                    .into_iter()
+                    .filter(|(s, e, _)| st[*s..(*e).min(st.len())].iter().all(|x| *x != Some(false)) && st[*s..(*e).min(st.len())].contains(&Some(true)))
+                    .collect(),
+                (_, None) => finder.find(&para.text),
+            };
+            let chars: Vec<char> = para.text.chars().collect();
+            for (start, end, captures) in found {
                 let b = start.saturating_sub(30);
                 let e = (end + 30).min(chars.len());
                 out.push(Match {
@@ -409,6 +616,7 @@ pub fn find_text(input: &Path, password: Option<&str>, query: &str, opts: FindOp
                     before: chars[b..start].iter().collect(),
                     found: chars[start..end].iter().collect(),
                     after: chars[end..e].iter().collect(),
+                    captures,
                 });
             }
         }
@@ -416,7 +624,8 @@ pub fn find_text(input: &Path, password: Option<&str>, query: &str, opts: FindOp
     Ok(out)
 }
 
-/// Replaces the given matches (from [`find_text`] on the same file) with `replacement`.
+/// Replaces the given matches (from [`find_text`] on the same file) with
+/// `replacement` (with `$1` for groups of a regular-expression match).
 pub fn replace_matches(
     input: &Path,
     password: Option<&str>,
@@ -425,6 +634,31 @@ pub fn replace_matches(
     output: &Path,
     pdfium_path: Option<&Path>,
 ) -> anyhow::Result<EditReport> {
+    replace_matches_styled(input, password, matches, replacement, &StyleChange::default(), output, pdfium_path)
+}
+
+/// Like [`replace_matches`], giving the replacement text a look of its own
+/// (`change`: bold, colour, size … relative to the text it replaces).
+pub fn replace_matches_styled(
+    input: &Path,
+    password: Option<&str>,
+    matches: &[Match],
+    replacement: &str,
+    change: &StyleChange,
+    output: &Path,
+    pdfium_path: Option<&Path>,
+) -> anyhow::Result<EditReport> {
+    let edits = match_edits(input, password, matches, replacement, change, pdfium_path)?;
+    if edits.is_empty() {
+        std::fs::copy(input, output)?;
+        return Ok(EditReport::default());
+    }
+    apply_edits(input, password, &edits, output, pdfium_path)
+}
+
+/// The edits [`replace_matches_styled`] makes: one per run that holds a
+/// match (useful to check them with [`check_edits`] afterwards).
+pub fn match_edits(input: &Path, password: Option<&str>, matches: &[Match], replacement: &str, change: &StyleChange, pdfium_path: Option<&Path>) -> anyhow::Result<Vec<TextEdit>> {
     let pdfium = crate::load_pdfium(pdfium_path)?;
     let document = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
     let mut edits = Vec::new();
@@ -445,7 +679,7 @@ pub fn replace_matches(
                 if let Src::Run(r, i) = para.src[pos] {
                     removed.entry(r).or_default().insert(i);
                     if first {
-                        inserted.entry(r).or_default().insert(i, replacement.to_string());
+                        inserted.entry(r).or_default().insert(i, search::expand(replacement, &m.captures));
                         first = false;
                     }
                 }
@@ -460,25 +694,35 @@ pub fn replace_matches(
         runs.sort_unstable();
         for r in runs {
             let mut text = String::new();
+            let mut spans = Vec::new();
+            let mut len = 0;
             for (i, c) in a.texts[r].chars().enumerate() {
                 if let Some(s) = inserted.get(&r).and_then(|m| m.get(&i)) {
                     text.push_str(s);
+                    let n = s.chars().count();
+                    if n > 0 && !change.is_empty() {
+                        spans.push(StyledSpan { start: len, end: len + n, change: change.clone() });
+                    }
+                    len += n;
                 }
                 if !removed[&r].contains(&i) {
                     text.push(c);
+                    len += 1;
                 }
             }
             let objects = a.run_paths(r);
             let fit = inserted.contains_key(&r);
-            edits.push(if text.trim().is_empty() { TextEdit::Delete { page, objects } } else { TextEdit::Replace { page, objects, text, fit } });
+            edits.push(if text.trim().is_empty() {
+                TextEdit::Delete { page, objects }
+            } else if spans.is_empty() {
+                TextEdit::Replace { page, objects, text, fit }
+            } else {
+                TextEdit::StyledRun { page, objects, text, spans, fit }
+            });
         }
     }
     drop(document);
-    if edits.is_empty() {
-        std::fs::copy(input, output)?;
-        return Ok(EditReport::default());
-    }
-    apply_edits(input, password, &edits, output, pdfium_path)
+    Ok(edits)
 }
 
 /// Replaces every occurrence of `find`. Returns the number of occurrences replaced.
@@ -662,7 +906,64 @@ fn analyse(page: &PdfPage) -> anyhow::Result<Analysis> {
     Ok(Analysis { po, runs, texts, geoms, lines, paras, tf })
 }
 
+/// The block-level structure element (and role) of each run of a page of
+/// a tagged PDF.
+fn tag_blocks(input: &Path, password: Option<&str>, pdoc: &PdfDocument, page: usize, a: &Analysis) -> anyhow::Result<Vec<Option<(ObjectId, String)>>> {
+    let bytes = std::fs::read(input).with_context(|| format!("could not read {}", input.display()))?;
+    let doc = load_lopdf(&bytes, password)?;
+    let mut s = Session::new(pdoc, doc)?;
+    let mut plan = PagePlan { page, page_id: s.page_ids[page], containers: Vec::new() };
+    let c = s.container(&mut plan, &a.po, &[])?;
+    let cp = &plan.containers[c];
+    let blocks = tags::page_blocks(&s.doc, plan.page_id);
+    Ok(a
+        .runs
+        .iter()
+        .map(|g| {
+            let o = &a.po.objs[g[0]];
+            // Content of the page itself (forms have their own ids).
+            let [k] = o.path.as_slice() else { return None };
+            let sh = &cp.scan.shows[cp.show_of(*k)?];
+            let mcid = sh.marked.iter().rev().find_map(|m| m.mcid)?;
+            blocks.get(&mcid).cloned()
+        })
+        .collect())
+}
+
 impl Analysis {
+    /// Groups lines into paragraphs by the blocks of the logical structure
+    /// (`blocks`: of each run).
+    fn regroup_by_tags(&mut self, blocks: &[Option<(ObjectId, String)>]) {
+        if blocks.iter().all(Option::is_none) {
+            return;
+        }
+        let of_line: Vec<Option<(u64, String)>> = self
+            .lines
+            .iter()
+            .map(|l| l.runs.iter().find_map(|r| blocks.get(*r).cloned().flatten()).map(|(id, role)| (((id.0 as u64) << 16) | id.1 as u64, role)))
+            .collect();
+        let containers: Vec<Vec<usize>> = self.runs.iter().map(|g| self.po.objs[g[0]].container().to_vec()).collect();
+        self.paras = objects::regroup_by_blocks(&self.paras, &self.lines, &self.geoms, &containers, &self.texts, &of_line);
+    }
+
+    /// The paragraph made of the lines that hold `objects`: a paragraph as
+    /// found on the page, or several joined, or some lines of one split off.
+    fn para_of_objects(&self, objects: &[ObjPath]) -> anyhow::Result<Para> {
+        let runs: HashSet<usize> = objects.iter().filter_map(|o| self.run_of(o)).collect();
+        if runs.is_empty() {
+            bail!("text run not found");
+        }
+        let lines: Vec<usize> = (0..self.lines.len()).filter(|l| self.lines[*l].runs.iter().any(|r| runs.contains(r))).collect();
+        if let Some(p) = self.paras.iter().find(|p| p.lines == lines) {
+            return Ok(p.clone());
+        }
+        let containers: Vec<Vec<usize>> = self.runs.iter().map(|g| self.po.objs[g[0]].container().to_vec()).collect();
+        if lines.iter().any(|l| containers[self.lines[*l].runs[0]] != containers[self.lines[lines[0]].runs[0]]) {
+            bail!("the lines to join are not in the same text container");
+        }
+        Ok(objects::make_para(&self.lines, lines, &self.geoms, &self.texts))
+    }
+
     fn run_paths(&self, r: usize) -> Vec<ObjPath> {
         self.runs[r].iter().map(|k| self.po.objs[*k].path.clone()).collect()
     }
@@ -720,6 +1021,7 @@ impl Analysis {
                 h: ((p.bottom - p.top) / ph) as f32,
                 align: p.align,
                 lines: p.lines.len(),
+                role: p.role.clone(),
             })
             .collect();
         let images = self
@@ -788,10 +1090,23 @@ struct SegRun {
     tm: Option<Mat>,
     items: Vec<Item>,
     base_rise: f64,
+    /// Underlines and strike-through lines, in the run's text space.
+    deco: Vec<Deco>,
+}
+
+/// A line drawn with text (underline, strike-through): from `x0` to `x1` at
+/// height `y` (the run's text space, before its matrix), `thick` thick.
+#[derive(Clone, Debug)]
+struct Deco {
+    x0: f64,
+    x1: f64,
+    y: f64,
+    thick: f64,
+    color: [u8; 3],
 }
 
 /// How a paragraph is laid out again.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Wrap {
     /// Make the text smaller (down to 70 %, or 60 % in a frame) rather than use more lines.
     fit: bool,
@@ -801,6 +1116,9 @@ struct Wrap {
     flow: bool,
     /// A box to wrap in (display points: left, top, right, bottom), such as a table cell.
     frame: Option<[f64; 4]>,
+    /// Styles of parts of the new text.
+    spans: Vec<StyledSpan>,
+    format: ParagraphFormat,
 }
 
 /// A paragraph laid out again.
@@ -821,6 +1139,8 @@ struct Wrapped {
     runs: Vec<usize>,
     /// More lines than the frame holds.
     overfull: bool,
+    /// How much taller the paragraph got (anchor text space, downwards).
+    grown: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -832,6 +1152,8 @@ struct Segment {
     runs: Vec<SegRun>,
     /// Back to the text position the replaced operator left (see [`resume`]).
     resume: String,
+    /// The same glyphs, only moved (their text is unchanged).
+    moved: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -866,6 +1188,13 @@ struct CPlan {
     res_dirty: bool,
     splices: Vec<(usize, usize, Out)>,
     appended: Vec<Out>,
+    /// Tagged PDF: the page's content belongs to the logical structure.
+    tagged: bool,
+    /// Next free marked-content id; ids given to pieces of split sequences
+    /// (original, new); ids of new content.
+    next_mcid: i64,
+    splits: Vec<(i64, i64)>,
+    fresh: Vec<i64>,
 }
 
 impl CPlan {
@@ -911,6 +1240,10 @@ struct Session<'a, 'b> {
     learning: bool,
     /// Lines that flow on to the next page.
     carry: Option<flow::Carry>,
+    /// PDF/A-1 (no transparency: pictures are flattened).
+    pdfa1: bool,
+    /// Annotation appearances to draw once fonts are embedded.
+    pending_aps: Vec<annots::PendingAp>,
 }
 
 /// The page's resource dictionary (inherited ones included).
@@ -950,7 +1283,7 @@ impl<'a, 'b> Session<'a, 'b> {
         if page_ids.len() != pdoc.pages().len() as usize {
             bail!("this PDF cannot be edited (its page tree is damaged)");
         }
-        Ok(Session { pdoc, doc, page_ids, ctx: Ctx::new(), plans: Vec::new(), learning: false, carry: None })
+        Ok(Session { pdoc, doc, page_ids, ctx: Ctx::new(), plans: Vec::new(), learning: false, carry: None, pdfa1: false, pending_aps: Vec::new() })
     }
 
     /// Builds (or finds) the plan for content stream `path` of a page.
@@ -1005,7 +1338,8 @@ impl<'a, 'b> Session<'a, 'b> {
         let forms = xobject_names(&self.doc, &resources, b"Form");
         let images = xobject_names(&self.doc, &resources, b"Image");
         let objs = po.text_in(path);
-        let (scan, scan_error) = match content::scan(&content, &objs, &forms, &images, matrix) {
+        let vertical: HashSet<Vec<u8>> = fonts.iter().filter(|(_, m)| m.vertical).map(|(k, _)| k.clone()).collect();
+        let (scan, scan_error) = match content::scan(&content, &objs, &forms, &images, &vertical, matrix) {
             Ok(s) => (s, None),
             Err(e) => (Scan::ops_only(&content, &forms, &images), Some(e.to_string())),
         };
@@ -1026,6 +1360,10 @@ impl<'a, 'b> Session<'a, 'b> {
             res_dirty: false,
             splices: Vec::new(),
             appended: Vec::new(),
+            tagged: false,
+            next_mcid: 0,
+            splits: Vec::new(),
+            fresh: Vec::new(),
         });
         Ok(plan.containers.len() - 1)
     }
@@ -1073,8 +1411,9 @@ impl<'a, 'b> Session<'a, 'b> {
                 | TextEdit::Restyle { objects, .. }
                 | TextEdit::Move { objects, .. }
                 | TextEdit::Paragraph { objects, .. }
+                | TextEdit::StyledRun { objects, .. }
                 | TextEdit::Cell { objects, .. } => objects,
-                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } => &[],
+                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } => &[],
             };
             for o in objects {
                 if !touched.insert(o.clone()) {
@@ -1091,13 +1430,15 @@ impl<'a, 'b> Session<'a, 'b> {
                 }
                 TextEdit::Delete { objects, .. } => self.delete(&mut plan, &a, objects)?,
                 TextEdit::Insert { x, y, text, size, color, style, .. } => self.insert(&mut plan, &a, *x, *y, text, *size, *color, style)?,
-                TextEdit::Restyle { objects, text, change, fit, .. } => self.restyle(&mut plan, &a, objects, text.as_deref(), change, *fit)?,
+                TextEdit::Restyle { objects, text, change, fit, .. } => self.restyle(&mut plan, &a, objects, text.as_deref(), change, &[], *fit)?,
+                TextEdit::StyledRun { objects, text, spans, fit, .. } => self.restyle(&mut plan, &a, objects, Some(text), &StyleChange::default(), spans, *fit)?,
                 TextEdit::Move { objects, dx, dy, .. } => {
                     let v = display_to_page_vec(&a.tf, *dx as f64 * a.tf.width() as f64, *dy as f64 * a.tf.height() as f64);
                     self.move_objects(&mut plan, &a, objects, v)?
                 }
-                TextEdit::Paragraph { objects, text, fit, push_down, flow, .. } => {
-                    self.paragraph(&mut plan, &a, objects, text, Wrap { fit: *fit, push_down: *push_down, flow: *flow, frame: None }, &mut touched)?
+                TextEdit::Paragraph { objects, text, fit, push_down, flow, spans, format, .. } => {
+                    let wrap = Wrap { fit: *fit, push_down: *push_down, flow: *flow, frame: None, spans: spans.clone(), format: format.clone() };
+                    self.paragraph(&mut plan, &a, objects, text, wrap, &mut touched)?
                 }
                 TextEdit::Cell { x, y, w, h, objects, text, fit, .. } => {
                     let (dw, dh) = (a.tf.width() as f64, a.tf.height() as f64);
@@ -1110,6 +1451,10 @@ impl<'a, 'b> Session<'a, 'b> {
                 }
                 TextEdit::Image { path, change, .. } => self.image(&mut plan, &a, path, change)?,
                 TextEdit::InsertImage { x, y, w, h, file, .. } => self.insert_image(&mut plan, &a, [*x, *y, *w, *h], file)?,
+                TextEdit::AnnotationText { annot, text, .. } => {
+                    let page_id = self.page_ids[page];
+                    annots::set_text(&mut self.doc, &mut self.ctx, page, page_id, *annot, text, &mut self.pending_aps)?
+                }
                 TextEdit::Outlined { x, y, w, h, baseline, text, size, color, style, fit, .. } => {
                     self.outlined(&mut plan, &a, [*x, *y, *w, *h], *baseline, text, *size, *color, style, *fit)?
                 }
@@ -1169,10 +1514,11 @@ impl<'a, 'b> Session<'a, 'b> {
             if let Some(p) = encode_in_font(&mut self.ctx, &self.doc, meta, text) {
                 return Ok((None, p));
             }
-            let (fb, p) = fallback_text(&mut self.ctx, page, Some(()), &meta.family, &meta.base, meta.bold, meta.italic, o.serif, o.mono, text)?;
+            let like = fontmatch::sig_of_meta(&mut self.ctx, &self.doc, meta);
+            let (fb, p) = fallback_text(&mut self.ctx, page, Some(()), &meta.family, &meta.base, meta.bold, meta.italic, o.serif, o.mono, text, Some(&like))?;
             return Ok((Some(fb), p));
         }
-        let (fb, p) = fallback_text(&mut self.ctx, page, Some(()), "Arial", "", o.bold_flag, o.italic_flag, o.serif, o.mono, text)?;
+        let (fb, p) = fallback_text(&mut self.ctx, page, Some(()), "Arial", "", o.bold_flag, o.italic_flag, o.serif, o.mono, text, None)?;
         Ok((Some(fb), p))
     }
 
@@ -1184,6 +1530,9 @@ impl<'a, 'b> Session<'a, 'b> {
         let o = *pobjs.first().ok_or_else(|| anyhow!("text object not found"))?;
         let old_text: String = pobjs.iter().map(|o| o.text()).collect();
         let complex = |s: &str| s.chars().any(|c| is_rtl(c) || needs_shaping(c));
+        if first.vertical {
+            return self.replace_vertical(plan, a, objects, text, fit, None, None);
+        }
 
         // One operator: keep the unchanged start and end exactly as they were.
         if shows.len() == 1 && !complex(text) && !complex(&old_text) {
@@ -1216,7 +1565,54 @@ impl<'a, 'b> Session<'a, 'b> {
             base_rise: first.rise,
             ..Default::default()
         };
-        self.place_segment(plan, c, &shows, Segment { prefix: quote_prefix(&first, false), reset: false, runs: vec![run], resume: resume(&first) })
+        self.place_segment(plan, c, &shows, Segment { prefix: quote_prefix(&first, false), reset: false, runs: vec![run], resume: resume(&first), moved: false })
+    }
+
+    /// Replaces vertically written text (a column of CJK text): in the run's
+    /// own font when it has the characters, else in an installed font set
+    /// vertically with its vertical forms. The column keeps its top; with
+    /// `fit` a longer text is set smaller to keep its length.
+    #[allow(clippy::too_many_arguments)]
+    fn replace_vertical(&mut self, plan: &mut PagePlan, a: &Analysis, objects: &[ObjPath], text: &str, fit: bool, display_size: Option<f64>, color: Option<[u8; 3]>) -> anyhow::Result<()> {
+        let (c, shows) = self.shows_of(plan, a, objects)?;
+        let page = plan.page;
+        let first = plan.containers[c].scan.shows[shows[0]].clone();
+        let o = a.po.find(&objects_path(&plan.containers[c], shows[0])).cloned().ok_or_else(|| anyhow!("text object not found"))?;
+        let old_text: String = shows.iter().filter_map(|k| a.po.find(&objects_path(&plan.containers[c], *k))).map(|o| o.text()).collect();
+        let meta = plan.containers[c].fonts.get(&content::decode_name(&first.font)).cloned();
+        if let Some(m) = meta.as_ref().filter(|m| m.embedded) {
+            self.learn_for(&m.key.clone(), text);
+        }
+        let own = meta.as_ref().and_then(|m| encode_in_font(&mut self.ctx, &self.doc, m, text));
+        let vadv = meta.as_ref().map(|m| m.vadvance).unwrap_or(1.0);
+        let (fb, pieces, adv) = match own {
+            Some(p) => (None, p, vadv),
+            None => {
+                let (family, base, bold, italic) = meta.as_ref().map(|m| (m.family.clone(), m.base.clone(), m.bold, m.italic)).unwrap_or_else(|| ("MS Gothic".into(), String::new(), o.bold_flag, o.italic_flag));
+                let probe: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                let (used, font) = fonts::fallback_font(&family, &base, bold, italic, o.serif, o.mono, &probe, None).ok_or_else(|| anyhow!("no installed font can show “{text}”"))?;
+                self.ctx.note_substitution(page, if base.is_empty() { &family } else { &base }, &used);
+                let fb = self.ctx.fallback_in(&used, font, true);
+                (Some(fb), fonts::fallback_pieces(&mut self.ctx, fb, text), 1.0)
+            }
+        };
+        let mut size = first.size;
+        if let Some(d) = display_size {
+            if o.size > 0.0 {
+                size *= d / o.size as f64;
+            }
+        }
+        // Lengths down the column (text space at the operator's size).
+        let glyphs = |p: &[Piece]| p.iter().filter(|x| matches!(x, Piece::Glyph { .. })).count() as f64;
+        let new_len = glyphs(&pieces) * (adv * size + first.tc) + pieces.iter().map(|x| if let Piece::Gap(e) = x { e * size } else { 0.0 }).sum::<f64>();
+        let old_len = old_text.chars().filter(|c| !c.is_whitespace()).count() as f64 * (vadv * first.size + first.tc);
+        if fit && new_len > old_len && new_len > 0.0 {
+            size *= old_len / new_len;
+        }
+        // The operator's own font is set again when the size changes.
+        let font = fb.map(RunFont::Fallback).or_else(|| ((size - first.size).abs() > 1e-9).then(|| RunFont::Res(first.font.clone())));
+        let run = SegRun { font, size, color, tm: Some(first.tm()), items: pieces.into_iter().map(Item::Piece).collect(), base_rise: first.rise, ..Default::default() };
+        self.place_segment(plan, c, &shows, Segment { prefix: quote_prefix(&first, false), reset: false, runs: vec![run], resume: resume(&first), moved: false })
     }
 
     /// Replaces only the changed middle of one operator's text.
@@ -1280,7 +1676,8 @@ impl<'a, 'b> Session<'a, 'b> {
         let (pieces, fb) = match encode_in_font(&mut self.ctx, &self.doc, meta, &middle) {
             Some(p) => (p, None),
             None => {
-                let (fb, p) = fallback_text(&mut self.ctx, page, Some(()), &meta.family, &meta.base, meta.bold, meta.italic, o.serif, o.mono, &middle)?;
+                let like = fontmatch::sig_of_meta(&mut self.ctx, &self.doc, meta);
+                let (fb, p) = fallback_text(&mut self.ctx, page, Some(()), &meta.family, &meta.base, meta.bold, meta.italic, o.serif, o.mono, &middle, Some(&like))?;
                 (p, Some(fb))
             }
         };
@@ -1332,7 +1729,47 @@ impl<'a, 'b> Session<'a, 'b> {
     fn insert(&mut self, plan: &mut PagePlan, a: &Analysis, x: f32, y: f32, text: &str, size: f32, color: [u8; 3], style: &NewTextStyle) -> anyhow::Result<()> {
         let (dw, dh) = (a.tf.width() as f64, a.tf.height() as f64);
         let size = size as f64;
-        self.draw_text(plan, a, x as f64 * dw, y as f64 * dh + 0.8 * size, text, size, color, style, None)
+        let max = style.width.filter(|w| *w > 0.0).map(|w| w as f64 * dw);
+        let (family, serif, mono) = new_text_family(style);
+        let page = plan.page;
+        let mut measure = |t: &str| -> anyhow::Result<f64> {
+            let (_, pieces) = fallback_text(&mut self.ctx, page, None, &family, "", style.bold, style.italic, serif, mono, t, None)?;
+            Ok(pieces_advance(&pieces, size, 0.0, 0.0, 1.0))
+        };
+        // Lines: those of the text, wrapped at word boundaries in a box.
+        let mut lines: Vec<(String, f64)> = Vec::new();
+        for para in text.split('\n') {
+            let para = para.trim_end_matches('\r');
+            let Some(max) = max else {
+                lines.push((para.to_string(), 0.0));
+                continue;
+            };
+            let mut line = String::new();
+            let mut width = 0.0;
+            for word in para.split_whitespace() {
+                let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+                let w = measure(&candidate)?;
+                if w > max && !line.is_empty() {
+                    lines.push((std::mem::take(&mut line), width));
+                    width = measure(word)?;
+                    line = word.to_string();
+                } else {
+                    line = candidate;
+                    width = w;
+                }
+            }
+            lines.push((line, width));
+        }
+        let pitch = 1.2 * size;
+        for (i, (line, w)) in lines.iter().enumerate() {
+            let shift = match (style.align, max) {
+                (Some(Align::Center), Some(m)) => ((m - w) / 2.0).max(0.0),
+                (Some(Align::Right), Some(m)) => (m - w).max(0.0),
+                _ => 0.0,
+            };
+            self.draw_text(plan, a, x as f64 * dw + shift, y as f64 * dh + 0.8 * size + i as f64 * pitch, line, size, color, style, max)?;
+        }
+        Ok(())
     }
 
     /// New text on the page (display points), drawn after everything else.
@@ -1341,13 +1778,8 @@ impl<'a, 'b> Session<'a, 'b> {
         if text.trim().is_empty() {
             return Ok(());
         }
-        let family = match style.family.to_ascii_lowercase().as_str() {
-            "" | "sans" | "sans-serif" => "Arial".to_string(),
-            "serif" => "Times New Roman".to_string(),
-            "mono" | "monospace" => "Courier New".to_string(),
-            _ => style.family.clone(),
-        };
-        let (fb, pieces) = fallback_text(&mut self.ctx, plan.page, None, &family, "", style.bold, style.italic, family == "Times New Roman", family == "Courier New", text)?;
+        let (family, serif, mono) = new_text_family(style);
+        let (fb, pieces) = fallback_text(&mut self.ctx, plan.page, None, &family, "", style.bold, style.italic, serif, mono, text, None)?;
         let used = self.ctx.fallbacks[fb].family.clone();
         let generic = matches!(style.family.to_ascii_lowercase().as_str(), "" | "sans" | "sans-serif" | "serif" | "mono" | "monospace");
         if !generic && !used.eq_ignore_ascii_case(&family) {
@@ -1361,8 +1793,16 @@ impl<'a, 'b> Session<'a, 'b> {
         let width = pieces_advance(&pieces, size, 0.0, 0.0, 1.0);
         let tz = max_width.filter(|w| *w > 0.0 && width > *w * 1.01).map(|w| (w / width).max(0.5));
         let c = self.container(plan, &a.po, &[])?;
-        let run = SegRun { font: Some(RunFont::Fallback(fb)), size, color: Some(color), tz, tm: Some(m), items: pieces.into_iter().map(Item::Piece).collect(), ..Default::default() };
-        plan.containers[c].appended.push(Out::Block(Segment { prefix: String::new(), reset: false, runs: vec![run], resume: String::new() }));
+        let shown = width * tz.unwrap_or(1.0);
+        let mut deco = Vec::new();
+        if style.underline {
+            deco.push(Deco { x0: 0.0, x1: shown, y: -0.12 * size, thick: 0.055 * size, color });
+        }
+        if style.strike {
+            deco.push(Deco { x0: 0.0, x1: shown, y: 0.28 * size, thick: 0.05 * size, color });
+        }
+        let run = SegRun { font: Some(RunFont::Fallback(fb)), size, color: Some(color), tz, tm: Some(m), items: pieces.into_iter().map(Item::Piece).collect(), deco, ..Default::default() };
+        plan.containers[c].appended.push(Out::Block(Segment { prefix: String::new(), reset: false, runs: vec![run], resume: String::new(), moved: false }));
         Ok(())
     }
 
@@ -1593,7 +2033,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 placed(&rect_map(&m_page, img.rect, target), &original)?
             }
             ImageChange::Replace { file } => {
-                let (id, (iw, ih)) = add_image_file(&mut self.doc, file)?;
+                let (id, (iw, ih)) = add_image_file(&mut self.doc, file, self.pdfa1)?;
                 let name = plan.containers[c].resource_name(&self.doc, b"XObject", id);
                 // Fit inside the old box, keeping the new picture's proportions.
                 let (bw, bh) = (img.rect[2] - img.rect[0], img.rect[3] - img.rect[1]);
@@ -1610,7 +2050,7 @@ impl<'a, 'b> Session<'a, 'b> {
 
     /// Adds a picture in a box of the displayed page.
     fn insert_image(&mut self, plan: &mut PagePlan, a: &Analysis, bx: [f32; 4], file: &Path) -> anyhow::Result<()> {
-        let (id, _) = add_image_file(&mut self.doc, file)?;
+        let (id, _) = add_image_file(&mut self.doc, file, self.pdfa1)?;
         let c = self.container(plan, &a.po, &[])?;
         let name = plan.containers[c].resource_name(&self.doc, b"XObject", id);
         let (dw, dh) = (a.tf.width(), a.tf.height());
@@ -1669,7 +2109,10 @@ impl<'a, 'b> Session<'a, 'b> {
         self.draw_text(plan, a, bx[0] as f64 * dw, baseline as f64 * dh, text, size, color, style, max_width)
     }
 
-    fn restyle(&mut self, plan: &mut PagePlan, a: &Analysis, objects: &[ObjPath], text: Option<&str>, change: &StyleChange, fit: bool) -> anyhow::Result<()> {
+    /// Redraws a run with new text and look; `spans` give parts of the text
+    /// (char offsets) a look of their own on top of `change`.
+    #[allow(clippy::too_many_arguments)]
+    fn restyle(&mut self, plan: &mut PagePlan, a: &Analysis, objects: &[ObjPath], text: Option<&str>, change: &StyleChange, spans: &[StyledSpan], fit: bool) -> anyhow::Result<()> {
         let (c, shows) = self.shows_of(plan, a, objects)?;
         let page = plan.page;
         let first = plan.containers[c].scan.shows[shows[0]].clone();
@@ -1679,66 +2122,129 @@ impl<'a, 'b> Session<'a, 'b> {
         if text.trim().is_empty() {
             return self.delete(plan, a, objects);
         }
-        let meta_info = plan.containers[c].fonts.get(&content::decode_name(&first.font)).map(|m| (m.family.clone(), m.base.clone(), m.bold, m.italic));
-        let (family, base, font_bold, font_italic) = meta_info.unwrap_or_else(|| ("Arial".into(), String::new(), o.bold_flag, o.italic_flag));
-        let cur_bold = font_bold || o.fill_stroke;
-        let cur_italic = font_italic || o.skewed();
-        let want_bold = change.bold.unwrap_or(cur_bold);
-        let want_italic = change.italic.unwrap_or(cur_italic);
-
-        // The font: the run's own when its style already matches, else the
-        // installed face of the family, else synthetic bold/italic.
-        let mut synth_bold = false;
-        let mut synth_italic = false;
-        let (fb, pieces) = if want_bold == font_bold && want_italic == font_italic {
-            self.pieces_for(page, plan, c, &first, o, &text)?
-        } else if let Some(f) = installed_variant(&family, want_bold, want_italic, &text) {
-            let fb = self.ctx.fallback(&family, f);
-            (Some(fb), fallback_pieces(&mut self.ctx, fb, &text))
-        } else {
-            if (!want_bold && font_bold) || (!want_italic && font_italic) {
-                bail!("no {} style of {} is installed", if !want_bold && font_bold { "regular" } else { "upright" }, if base.is_empty() { &family } else { &base });
+        if first.vertical {
+            let font_change = change.family.is_some() || change.bold.is_some() || change.italic.is_some() || change.underline.is_some() || change.strike.is_some() || change.script.is_some() || change.letter_spacing.is_some() || change.scale.is_some();
+            if font_change || !spans.is_empty() {
+                bail!("vertical text can change its size and colour, not its font or decoration");
             }
-            synth_bold = want_bold && !font_bold;
-            synth_italic = want_italic && !font_italic;
-            self.pieces_for(page, plan, c, &first, o, &text)?
+            return self.replace_vertical(plan, a, objects, &text, fit, change.size.map(|s| s as f64), change.color);
+        }
+        let meta_info = plan.containers[c].fonts.get(&content::decode_name(&first.font)).map(|m| (m.family.clone(), m.bold, m.italic));
+        let (family, font_bold, font_italic) = meta_info.unwrap_or_else(|| ("Arial".into(), o.bold_flag, o.italic_flag));
+        // The run's look, changed: the font (its own, an installed face of
+        // the family or another family), synthetic bold/slant, size, colour,
+        // lines, raised or lowered text, spacing and scale.
+        let base = compose::PStyle {
+            font: first.font.clone(),
+            forced: None,
+            size: first.size,
+            display_size: o.size as f64,
+            color: o.color,
+            stroke: o.fill_stroke,
+            skew: o.skewed(),
+            underline: false,
+            strike: false,
+            rise: 0.0,
+            spacing: 0.0,
+            scale: 1.0,
+            obj: std::rc::Rc::new(o.clone()),
+            show: shows[0],
+            family,
+            font_bold,
+            font_italic,
         };
-        let k = change.size.map(|s| s as f64 / o.size.max(0.1) as f64).unwrap_or(1.0);
-        let size = first.size * k;
-        let mut tm = first.tm();
-        if o.skewed() && !want_italic {
-            // Undo a synthetic slant: make the vertical axis perpendicular again.
-            let len_ab = (tm[0] * tm[0] + tm[1] * tm[1]).sqrt().max(1e-9);
-            let len_cd = (tm[2] * tm[2] + tm[3] * tm[3]).sqrt();
-            tm[2] = -tm[1] / len_ab * len_cd;
-            tm[3] = tm[0] / len_ab * len_cd;
+        // Parts of the text with one look each.
+        let n = text.chars().count();
+        let mut per_char: Vec<StyleChange> = vec![change.clone(); n];
+        for sp in spans {
+            for c in per_char.iter_mut().take(sp.end.min(n)).skip(sp.start) {
+                *c = c.merged(&sp.change);
+            }
         }
-        if synth_italic && !o.skewed() {
-            tm = mul(&[1.0, 0.0, 0.2126, 1.0, 0.0, 0.0], &tm);
+        let chars: Vec<char> = text.chars().collect();
+        let mut parts: Vec<(String, StyleChange)> = Vec::new();
+        for (ch, c) in chars.iter().zip(per_char) {
+            match parts.last_mut() {
+                Some((t, last)) if *last == c => t.push(*ch),
+                _ => parts.push((ch.to_string(), c)),
+            }
         }
-        let color = change.color.or(if synth_bold { Some(o.color) } else { None });
-        let tw = if fb.is_some() { 0.0 } else { first.tw };
-        let new_adv = pieces_advance(&pieces, size, first.tc, tw, first.th);
+        let multi = parts.len() > 1;
+        struct Part {
+            st: compose::PStyle,
+            fb: Option<usize>,
+            pieces: Vec<Piece>,
+            tc: Option<f64>,
+            th: f64,
+            adv: f64,
+            change: StyleChange,
+        }
+        let mut drawn: Vec<Part> = Vec::new();
+        for (t, ch) in parts {
+            let st = self.derive_style(plan, &base, &ch, &t);
+            let (fb, pieces) = match st.forced {
+                Some(fb) => (Some(fb), fallback_pieces(&mut self.ctx, fb, &t)),
+                None => self.pieces_for(page, plan, c, &first, o, &t)?,
+            };
+            let tc = ch.letter_spacing.map(|l| l as f64 * st.size).or(multi.then_some(first.tc));
+            let tw = if fb.is_some() { 0.0 } else { first.tw };
+            let th = first.th * st.scale;
+            let adv = pieces_advance(&pieces, st.size, tc.unwrap_or(first.tc), tw, th);
+            drawn.push(Part { st, fb, pieces, tc, th, adv, change: ch });
+        }
+        let new_adv: f64 = drawn.iter().map(|p| p.adv).sum();
         let m = mul(&first.tm(), &first.ctm);
         let pobjs: Vec<&PObj> = shows.iter().filter_map(|k| a.po.find(&objects_path(&plan.containers[c], *k))).collect();
         let ext = pobjs.iter().map(|oo| objects::extent(o, oo)).fold(0.0f64, f64::max);
         let old_adv = ext / x_scale(&m).max(1e-9);
-        let run = SegRun {
-            font: Some(fb.map(RunFont::Fallback).unwrap_or(RunFont::Res(first.font.clone()))),
-            size,
-            color,
-            stroke: synth_bold.then(|| 0.03 * size * x_scale(&tm)),
-            render: (o.fill_stroke && !want_bold).then_some(0),
-            tz: fit_scale(fit, first.th, old_adv, new_adv),
-            tm: Some({
-                let shown = new_adv * fit_scale(fit, first.th, old_adv, new_adv).map(|t| t / first.th).unwrap_or(1.0);
-                mul(&translate(anchor_shift(a, Some(r), &text, old_adv, shown), 0.0), &tm)
-            }),
-            items: pieces.into_iter().map(Item::Piece).collect(),
-            base_rise: first.rise,
-            ..Default::default()
-        };
-        self.place_segment(plan, c, &shows, Segment { prefix: quote_prefix(&first, false), reset: false, runs: vec![run], resume: resume(&first) })
+        // With fit, all parts are condensed alike.
+        let f = fit_scale(fit, 1.0, old_adv, new_adv).unwrap_or(1.0);
+        let shown_total = new_adv * f;
+        let shift = anchor_shift(a, Some(r), &text, old_adv, shown_total);
+        let stroked_before = o.fill_stroke || drawn.iter().any(|p| p.st.stroke);
+        let mut runs = Vec::new();
+        let mut x = 0.0;
+        for p in drawn {
+            let st = &p.st;
+            let size = st.size;
+            let mut tm = first.tm();
+            if o.skewed() && !st.skew {
+                // Undo a synthetic slant: make the vertical axis perpendicular again.
+                let len_ab = (tm[0] * tm[0] + tm[1] * tm[1]).sqrt().max(1e-9);
+                let len_cd = (tm[2] * tm[2] + tm[3] * tm[3]).sqrt();
+                tm[2] = -tm[1] / len_ab * len_cd;
+                tm[3] = tm[0] / len_ab * len_cd;
+            }
+            if st.skew && !o.skewed() {
+                tm = mul(&[1.0, 0.0, 0.2126, 1.0, 0.0, 0.0], &tm);
+            }
+            let tz = if (f - 1.0).abs() > 1e-9 || multi { Some(p.th * f) } else { ((st.scale - 1.0).abs() > 1e-9).then_some(p.th) };
+            let shown = p.adv * f;
+            let tm = mul(&translate(shift + x, st.rise), &tm);
+            let mut deco = Vec::new();
+            if st.underline {
+                deco.push(Deco { x0: 0.0, x1: shown, y: -0.12 * size - st.rise, thick: 0.055 * size, color: st.color });
+            }
+            if st.strike {
+                deco.push(Deco { x0: 0.0, x1: shown, y: 0.28 * size, thick: 0.05 * size, color: st.color });
+            }
+            runs.push(SegRun {
+                font: Some(p.fb.map(RunFont::Fallback).unwrap_or(RunFont::Res(first.font.clone()))),
+                size,
+                color: (multi || p.change.color.is_some() || st.stroke).then_some(st.color),
+                stroke: st.stroke.then(|| 0.03 * size * x_scale(&tm)),
+                render: ((o.fill_stroke || (multi && stroked_before)) && !st.stroke).then_some(0),
+                tz,
+                tc: p.tc,
+                tm: Some(tm),
+                items: p.pieces.into_iter().map(Item::Piece).collect(),
+                base_rise: first.rise,
+                deco,
+                ..Default::default()
+            });
+            x += shown;
+        }
+        self.place_segment(plan, c, &shows, Segment { prefix: quote_prefix(&first, false), reset: false, runs, resume: resume(&first), moved: false })
     }
 
     /// Moves objects by `v` (page space), keeping their glyphs and spacing exactly.
@@ -1755,314 +2261,15 @@ impl<'a, 'b> Session<'a, 'b> {
             let tm = mul(&sh.tm(), &translate(vt.0, vt.1));
             let run = SegRun { font: None, size: sh.size, tm: Some(tm), items: sh.raw_tokens().into_iter().map(Item::Tok).collect(), base_rise: sh.rise, ..Default::default() };
             let op = &cp.scan.ops[sh.op];
-            cp.splices.push((op.start, op.end, Out::Seg(Segment { prefix: quote_prefix(&sh, false), reset: false, runs: vec![run], resume: resume(&sh) })));
+            cp.splices.push((op.start, op.end, Out::Seg(Segment { prefix: quote_prefix(&sh, false), reset: false, runs: vec![run], resume: resume(&sh), moved: true })));
         }
         Ok(())
-    }
-
-    /// Lays a paragraph out again with new text. `tab` holds the lines that
-    /// `para.lines` refers to. A `\n` in `text` starts a new line.
-    fn layout_paragraph(&mut self, plan: &mut PagePlan, a: &Analysis, tab: &[Line], para: &Para, text: &str, opt: &Wrap) -> anyhow::Result<Wrapped> {
-        let text = text.trim_matches('\n');
-        let runs: Vec<usize> = para.lines.iter().flat_map(|l| tab[*l].runs.iter().copied()).collect();
-        let paths: Vec<ObjPath> = runs.iter().flat_map(|r| a.run_paths(*r)).collect();
-        let (c, shows) = self.shows_of(plan, a, &paths)?;
-        let page = plan.page;
-        let anchor = plan.containers[c].scan.shows[shows[0]].clone();
-        let ma = mul(&anchor.tm(), &anchor.ctm);
-        let ia = invert(&ma).ok_or_else(|| anyhow!("degenerate text matrix"))?;
-        let scale_a = x_scale(&ma).max(1e-9);
-        let to_page = a.po.container(&plan.containers[c].path).map(|i| i.to_page).unwrap_or(IDENTITY);
-        let inv_page = invert(&to_page).ok_or_else(|| anyhow!("degenerate form matrix"))?;
-        // Displayed page → the anchor's text space.
-        let to_text = |x: f64, y: f64| {
-            let p = a.tf.to_user(x as f32, y as f32);
-            let q = apply(&inv_page, p.0 as f64, p.1 as f64);
-            apply(&ia, q.0, q.1)
-        };
-
-        // Geometry of the original lines in the anchor's text space.
-        struct L {
-            left: f64,
-            right: f64,
-            base: f64,
-        }
-        let mut lines: Vec<L> = Vec::new();
-        for l in &para.lines {
-            let (mut left, mut right) = (f64::MAX, f64::MIN);
-            let mut base = None;
-            for r in &tab[*l].runs {
-                for k in &a.runs[*r] {
-                    let o = &a.po.objs[*k];
-                    for cn in o.corners() {
-                        let p = apply(&ia, cn.0, cn.1);
-                        left = left.min(p.0);
-                        right = right.max(p.0);
-                    }
-                    if base.is_none() {
-                        base = Some(apply(&ia, o.origin.0, o.origin.1).1);
-                    }
-                }
-            }
-            lines.push(L { left, right, base: base.unwrap_or(0.0) });
-        }
-        let mut left = lines.iter().map(|l| l.left).fold(f64::MAX, f64::min);
-        let mut right = lines.iter().map(|l| l.right).fold(f64::MIN, f64::max);
-        let rtl_para = objects::first_strong_rtl(&para.text);
-        let mut indent = match (para.align, rtl_para) {
-            (Align::Left | Align::Justify, false) => lines[0].left - left,
-            (Align::Right | Align::Justify, true) => right - lines[0].right,
-            _ => 0.0,
-        };
-        // A frame (a table cell) sets the width and the lowest baseline.
-        let mut floor = None;
-        if let Some([fl, ft, fr, fb]) = opt.frame {
-            let y = (ft + fb) / 2.0;
-            let (p, q) = (to_text(fl, y), to_text(fr, y));
-            left = p.0.min(q.0);
-            right = p.0.max(q.0);
-            indent = 0.0;
-            floor = Some(to_text(fl, fb).1);
-        }
-        let mut pitches: Vec<f64> = lines.windows(2).map(|w| w[0].base - w[1].base).filter(|d| *d > 0.0).collect();
-        pitches.sort_by(|x, y| x.total_cmp(y));
-
-        // Styles: one per run.
-        struct St {
-            font: Vec<u8>,
-            size: f64,
-            color: [u8; 3],
-            stroke: bool,
-            skew: bool,
-            obj: usize,
-        }
-        let mut styles: Vec<St> = Vec::new();
-        let mut style_of_run: HashMap<usize, usize> = HashMap::new();
-        for r in &runs {
-            let o = &a.po.objs[a.runs[*r][0]];
-            let k = plan.containers[c].show_of(o.index()).ok_or_else(|| anyhow!("text object not in content"))?;
-            let sh = &plan.containers[c].scan.shows[k];
-            let size_c = o.size as f64 / x_len(&o.to_page).max(1e-9);
-            style_of_run.insert(*r, styles.len());
-            styles.push(St { font: sh.font.clone(), size: size_c / scale_a, color: o.color, stroke: o.fill_stroke, skew: o.skewed(), obj: a.runs[*r][0] });
-        }
-        let max_size = styles.iter().map(|s| s.size).fold(0.0f64, f64::max).max(0.1);
-        let pitch = pitches.get(pitches.len() / 2).copied().unwrap_or(1.2 * max_size);
-
-        // Styles of the new characters: unchanged ones keep theirs, new ones
-        // take the style of the character before them.
-        let mut old_styles: Vec<usize> = Vec::new();
-        for s in &para.src {
-            let st = match s {
-                Src::Run(r, _) => style_of_run.get(r).copied().unwrap_or(0),
-                Src::Join => old_styles.last().copied().unwrap_or(0),
-            };
-            old_styles.push(st);
-        }
-        let old: Vec<char> = para.text.chars().collect();
-        let new: Vec<char> = text.chars().collect();
-        let mut p = 0;
-        while p < old.len() && p < new.len() && old[p] == new[p] {
-            p += 1;
-        }
-        let mut sfx = 0;
-        while sfx < old.len() - p && sfx < new.len() - p && old[old.len() - 1 - sfx] == new[new.len() - 1 - sfx] {
-            sfx += 1;
-        }
-        let mut new_styles = Vec::with_capacity(new.len());
-        for i in 0..new.len() {
-            let st = if i < p {
-                old_styles[i]
-            } else if i >= new.len() - sfx {
-                old_styles[old.len() - (new.len() - i)]
-            } else if p > 0 {
-                old_styles[p - 1]
-            } else {
-                old_styles.get(old.len() - sfx).copied().unwrap_or(0)
-            };
-            new_styles.push(st);
-        }
-
-        // Words: pieces per style part, the width of the space before them,
-        // and the line breaks before them.
-        struct WPart {
-            style: usize,
-            text: String,
-            fb: Option<usize>,
-            pieces: Vec<Piece>,
-            width: f64,
-        }
-        struct Word {
-            parts: Vec<WPart>,
-            width: f64,
-            space: f64,
-            brk: usize,
-        }
-        let mut words: Vec<Word> = Vec::new();
-        let mut i = 0;
-        let mut space = 0.0;
-        let mut brk = 0;
-        let mut space_cache: HashMap<usize, f64> = HashMap::new();
-        while i < new.len() {
-            if new[i] == '\n' {
-                brk += 1;
-                i += 1;
-                continue;
-            }
-            if new[i].is_whitespace() {
-                let st = new_styles[i];
-                let em = match space_cache.get(&st) {
-                    Some(v) => *v,
-                    None => {
-                        let v = match plan.containers[c].fonts.get(&content::decode_name(&styles[st].font)) {
-                            Some(meta) => fonts::space_em(&mut self.ctx, &self.doc, meta),
-                            None => 0.28,
-                        };
-                        space_cache.insert(st, v);
-                        v
-                    }
-                };
-                space += em * styles[st].size;
-                i += 1;
-                continue;
-            }
-            let mut j = i;
-            while j < new.len() && !new[j].is_whitespace() {
-                j += 1;
-            }
-            let mut parts = Vec::new();
-            let mut s = i;
-            while s < j {
-                let st = new_styles[s];
-                let mut e = s;
-                while e < j && new_styles[e] == st {
-                    e += 1;
-                }
-                let chunk: String = new[s..e].iter().collect();
-                let o = &a.po.objs[styles[st].obj];
-                let k = plan.containers[c].show_of(o.index()).unwrap();
-                let sh = plan.containers[c].scan.shows[k].clone();
-                let (fb, pieces) = self.pieces_for(page, plan, c, &sh, o, &chunk)?;
-                let width = pieces_advance(&pieces, styles[st].size, 0.0, 0.0, 1.0);
-                parts.push(WPart { style: st, text: chunk, fb, pieces, width });
-                s = e;
-            }
-            let width = parts.iter().map(|p| p.width).sum();
-            words.push(Word { parts, width, space: if words.is_empty() { 0.0 } else { space }, brk });
-            space = 0.0;
-            brk = 0;
-            i = j;
-        }
-
-        // Break into lines, smaller when asked to fit.
-        let avail = |line: usize, k: f64| (right - left - if line == 0 { indent } else { 0.0 }) / k;
-        let break_lines = |k: f64| -> Vec<Vec<usize>> {
-            let mut out: Vec<Vec<usize>> = Vec::new();
-            let mut cur: Vec<usize> = Vec::new();
-            let mut w = 0.0;
-            for (wi, word) in words.iter().enumerate() {
-                if word.brk > 0 {
-                    out.push(std::mem::take(&mut cur));
-                    for _ in 1..word.brk {
-                        out.push(Vec::new());
-                    }
-                    w = 0.0;
-                }
-                let add = if cur.is_empty() { word.width } else { word.space + word.width };
-                if !cur.is_empty() && w + add > avail(out.len(), k) + 1e-6 {
-                    out.push(std::mem::take(&mut cur));
-                    w = word.width;
-                } else {
-                    w += add;
-                }
-                cur.push(wi);
-            }
-            if !cur.is_empty() {
-                out.push(cur);
-            }
-            out
-        };
-        // Lines that fit: the frame's height, or as many as before.
-        let max_lines = |k: f64| match floor {
-            Some(f) => ((lines[0].base - f - 0.25 * max_size * k) / (pitch * k)).floor().max(0.0) as usize + 1,
-            None => lines.len(),
-        };
-        let mut k = 1.0;
-        let mut broken = break_lines(k);
-        if opt.fit {
-            let min_k = if floor.is_some() { 0.6 } else { 0.7 };
-            while broken.len() > max_lines(k) && k > min_k + 1e-9 {
-                k -= 0.05;
-                broken = break_lines(k);
-            }
-        }
-        let overfull = floor.is_some() && broken.len() > max_lines(k);
-
-        // Place the words, in display order.
-        let word_dir: Vec<Option<bool>> = words
-            .iter()
-            .map(|w| {
-                let t: String = w.parts.iter().map(|p| p.text.as_str()).collect();
-                t.chars().find(|c| c.is_alphabetic()).map(is_rtl)
-            })
-            .collect();
-        let mut out_lines = Vec::new();
-        for (li, ws) in broken.iter().enumerate() {
-            let y = lines[0].base - li as f64 * pitch * k;
-            let mut seg_runs = Vec::new();
-            let natural: f64 = ws.iter().enumerate().map(|(n, w)| words[*w].width + if n > 0 { words[*w].space } else { 0.0 }).sum::<f64>() * k;
-            let width = avail(li, k) * k;
-            // The last line of the paragraph, or before a line break, is not justified.
-            let last = broken.get(li + 1).is_none_or(|n| n.first().is_none_or(|w| words[*w].brk > 0));
-            let gaps = ws.len().saturating_sub(1);
-            let extra = if para.align == Align::Justify && !last && gaps > 0 { ((width - natural) / gaps as f64).max(0.0) } else { 0.0 };
-            let first_indent = if li == 0 { indent } else { 0.0 };
-            let mut x = match (para.align, rtl_para) {
-                (Align::Center, _) => (left + right) / 2.0 - natural / 2.0,
-                (Align::Right, _) | (Align::Justify, true) if extra == 0.0 => right - first_indent - natural,
-                (_, true) => left,
-                _ => left + first_indent,
-            };
-            let order = visual_order_of(&ws.iter().map(|w| word_dir[*w]).collect::<Vec<_>>(), rtl_para);
-            for (n, &vi) in order.iter().enumerate() {
-                let w = ws[vi];
-                if n > 0 {
-                    let prev = ws[order[n - 1]];
-                    x += words[w].space.max(words[prev].space) * k + extra;
-                }
-                let rtl_word = word_dir[w] == Some(true);
-                let parts: Vec<&WPart> = if rtl_word { words[w].parts.iter().rev().collect() } else { words[w].parts.iter().collect() };
-                for part in parts {
-                    let st = &styles[part.style];
-                    let mut tm = mul(&translate(x, y), &anchor.tm());
-                    if st.skew {
-                        tm = mul(&[1.0, 0.0, 0.2126, 1.0, 0.0, 0.0], &tm);
-                    }
-                    let size = st.size * k;
-                    seg_runs.push(SegRun {
-                        font: Some(part.fb.map(RunFont::Fallback).unwrap_or_else(|| RunFont::Res(st.font.clone()))),
-                        size,
-                        color: Some(st.color),
-                        stroke: st.stroke.then(|| 0.03 * size * x_scale(&tm)),
-                        render: if st.stroke { None } else { Some(0) },
-                        tz: None,
-                        tm: Some(tm),
-                        items: part.pieces.iter().cloned().map(Item::Piece).collect(),
-                        base_rise: 0.0,
-                        ..Default::default()
-                    });
-                    x += part.width * k;
-                }
-            }
-            out_lines.push(seg_runs);
-        }
-        Ok(Wrapped { c, shows, anchor, ma, to_page, lines: out_lines, pitch: pitch * k, old_lines: lines.len(), runs, overfull })
     }
 
     /// Writes the lines of a laid-out paragraph in place of the old ones.
     fn place_wrapped(&mut self, plan: &mut PagePlan, w: &Wrapped) -> anyhow::Result<()> {
         let runs: Vec<SegRun> = w.lines.iter().flatten().cloned().collect();
-        self.place_segment(plan, w.c, &w.shows, Segment { prefix: quote_prefix(&w.anchor, false), reset: true, runs, resume: resume(&w.anchor) })
+        self.place_segment(plan, w.c, &w.shows, Segment { prefix: quote_prefix(&w.anchor, false), reset: true, runs, resume: resume(&w.anchor), moved: false })
     }
 
     /// The displayed-page vector of moving a laid-out line by `dy` (anchor text space).
@@ -2075,9 +2282,15 @@ impl<'a, 'b> Session<'a, 'b> {
     }
 
     fn paragraph(&mut self, plan: &mut PagePlan, a: &Analysis, objects: &[ObjPath], text: &str, opt: Wrap, touched: &mut HashSet<ObjPath>) -> anyhow::Result<()> {
-        let r0 = a.run_of(objects.first().ok_or_else(|| anyhow!("no text objects given"))?).ok_or_else(|| anyhow!("text run not found"))?;
-        let pi = a.para_of_run(r0).ok_or_else(|| anyhow!("paragraph not found"))?;
-        let para = &a.paras[pi];
+        if objects.is_empty() {
+            bail!("no text objects given");
+        }
+        let para = &a.para_of_objects(objects)?;
+        if let Ok((c, shows)) = self.shows_of(plan, a, objects) {
+            if shows.iter().any(|k| plan.containers[c].scan.shows[*k].vertical) {
+                bail!("vertical text is edited by column (replace the text of each column)");
+            }
+        }
         let mut w = self.layout_paragraph(plan, a, &a.lines, para, text, &opt)?;
         for r in &w.runs {
             for p in a.run_paths(*r) {
@@ -2087,10 +2300,9 @@ impl<'a, 'b> Session<'a, 'b> {
         let page = plan.page;
 
         // More lines than before: move the text below down, when there is room.
-        let grown = w.lines.len() as f64 - w.old_lines as f64;
-        if grown > 0.0 && !opt.fit {
-            let (vp, shift_d) = Self::wrapped_shift(a, &w, -grown * w.pitch);
-            let pitch_d = shift_d.abs() / grown.max(1.0);
+        if w.grown > 1e-6 * w.pitch.abs().max(1e-9) {
+            let (vp, shift_d) = Self::wrapped_shift(a, &w, -w.grown);
+            let pitch_d = Self::wrapped_shift(a, &w, -w.pitch).1.abs();
             let moved = if opt.push_down || opt.flow { self.text_below(a, para, &w.runs, shift_d.abs(), pitch_d.max(1.0)) } else { None };
             match moved {
                 Some(below) => {
@@ -2164,10 +2376,28 @@ impl<'a, 'b> Session<'a, 'b> {
             }
             fonts::embed_fallback(&mut self.doc, &mut self.ctx.fallbacks[i])?;
         }
+        let pending = std::mem::take(&mut self.pending_aps);
+        annots::write_pending(&mut self.doc, &self.ctx, pending)?;
         let additions = std::mem::take(&mut self.ctx.additions);
         fonts::apply_additions(&mut self.doc, &additions)?;
         let plans = std::mem::take(&mut self.plans);
+        let tagged = tags::is_tagged(&self.doc);
         for mut plan in plans {
+            if tagged {
+                let known = tags::page_max_mcid(&mut self.doc, plan.page_id);
+                for cp in plan.containers.iter_mut().filter(|c| c.path.is_empty()) {
+                    cp.tagged = true;
+                    let in_content = cp
+                        .scan
+                        .ops
+                        .iter()
+                        .filter(|o| o.name == b"BDC")
+                        .filter_map(|o| content::marked_parts(&cp.content, o).1.as_deref().and_then(content::props_mcid))
+                        .max()
+                        .unwrap_or(-1);
+                    cp.next_mcid = in_content.max(known) + 1;
+                }
+            }
             // Deepest content streams first: a changed form gets a new name in its parent.
             let mut order: Vec<usize> = (0..plan.containers.len()).collect();
             order.sort_by_key(|i| std::cmp::Reverse(plan.containers[*i].path.len()));
@@ -2211,6 +2441,14 @@ impl<'a, 'b> Session<'a, 'b> {
                     let op = &pc.scan.ops[op_index];
                     let (s, e) = (op.start, op.end);
                     pc.splices.push((s, e, Out::Parts(vec![Part::Raw(format!("{} Do", write_name(&name)))])));
+                }
+            }
+            for cp in plan.containers.iter().filter(|c| c.path.is_empty()) {
+                for &(orig, new) in &cp.splits {
+                    tags::add_split(&mut self.doc, plan.page_id, orig, new);
+                }
+                for &n in &cp.fresh {
+                    tags::add_new(&mut self.doc, plan.page_id, n, "P");
                 }
             }
         }
@@ -2323,17 +2561,76 @@ impl<'a, 'b> Session<'a, 'b> {
             }
             Out::Seg(seg) => {
                 let body = self.render_runs(cp, seg)?;
-                format!("{}ET q BT {body}ET Q {}", seg.prefix, seg.resume)
+                format!("{}ET q BT {body}ET {}Q {}", seg.prefix, render_deco(seg), seg.resume)
             }
             Out::Block(seg) => {
                 let body = self.render_runs(cp, seg)?;
-                format!("q BT {body}ET Q\n")
+                format!("q BT {body}ET {}Q\n", render_deco(seg))
             }
         })
     }
 
+    /// A segment drawn in its own text object while the replaced operator is
+    /// inside marked-content sequences opened in the text object: they are
+    /// closed before it and opened again for it and for the rest (with new
+    /// marked-content ids, added to the structure element).
+    fn render_seg_marked(&self, cp: &mut CPlan, o: &Out, marked: &[content::Marked], content: &[u8]) -> anyhow::Result<String> {
+        let Out::Seg(seg) = o else { return self.render_out(cp, o) };
+        let body = self.render_runs(cp, seg)?;
+        let close = "EMC ".repeat(marked.len());
+        let open = |cp: &mut CPlan| -> String {
+            let mut s = String::new();
+            for m in marked {
+                let (tag, props) = content::marked_parts(content, &cp.scan.ops[m.op]);
+                match props {
+                    None => s.push_str(&format!("/{tag} BMC ")),
+                    Some(p) if !p.starts_with("<<") => s.push_str(&format!("/{tag} {p} BDC ")),
+                    Some(p) => {
+                        let mcid = match m.mcid {
+                            Some(orig) if cp.tagged => {
+                                let n = cp.next_mcid;
+                                cp.next_mcid += 1;
+                                cp.splits.push((orig, n));
+                                Some(n)
+                            }
+                            _ => None,
+                        };
+                        s.push_str(&format!("/{tag} {} BDC ", content::props_with(&p, mcid)));
+                    }
+                }
+            }
+            s
+        };
+        let first = open(cp);
+        let rest = open(cp);
+        let deco = render_deco(seg);
+        let deco = if cp.tagged && !deco.is_empty() { format!("/Artifact BMC {deco}EMC ") } else { deco };
+        Ok(format!("{}{close}ET q BT {first}{body}{close}ET {deco}Q {} {rest}", seg.prefix, seg.resume))
+    }
+
     fn render(&self, cp: &mut CPlan) -> anyhow::Result<Vec<u8>> {
         let mut splices = std::mem::take(&mut cp.splices);
+        // Changed text inside marked content that gives its text with
+        // /ActualText: that text is no longer true, so it goes.
+        let show_at: HashMap<usize, usize> = cp.scan.shows.iter().enumerate().map(|(k, sh)| (cp.scan.ops[sh.op].start, k)).collect();
+        let mut fixed: HashSet<usize> = HashSet::new();
+        let mut extra = Vec::new();
+        for (start, _, o) in &splices {
+            let Some(&k) = show_at.get(start) else { continue };
+            if matches!(o, Out::Seg(seg) if seg.moved) {
+                continue;
+            }
+            for m in &cp.scan.shows[k].marked {
+                if m.actual_text && fixed.insert(m.op) {
+                    let op = &cp.scan.ops[m.op];
+                    let (tag, props) = content::marked_parts(&cp.content, op);
+                    if let Some(p) = props.filter(|p| p.starts_with("<<")) {
+                        extra.push((op.start, op.end, Out::Parts(vec![Part::Raw(format!("/{tag} {} BDC", content::props_with(&p, m.mcid)))])));
+                    }
+                }
+            }
+        }
+        splices.extend(extra);
         splices.sort_by_key(|s| s.0);
         let appended = std::mem::take(&mut cp.appended);
         let mut out: Vec<u8> = Vec::with_capacity(cp.content.len() + 256);
@@ -2349,7 +2646,11 @@ impl<'a, 'b> Session<'a, 'b> {
                 bail!("overlapping edits");
             }
             out.extend_from_slice(&content[pos..*start]);
-            let text = self.render_out(cp, o)?;
+            let marked: Vec<content::Marked> = match (o, show_at.get(start)) {
+                (Out::Seg(_), Some(&k)) => cp.scan.shows[k].marked.iter().filter(|m| m.in_text).cloned().collect(),
+                _ => Vec::new(),
+            };
+            let text = if marked.is_empty() { self.render_out(cp, o)? } else { self.render_seg_marked(cp, o, &marked, &content)? };
             if !text.is_empty() {
                 // Operators written right after another token need a separator.
                 out.push(b' ');
@@ -2366,12 +2667,56 @@ impl<'a, 'b> Session<'a, 'b> {
             }
             for o in &appended {
                 let text = self.render_out(cp, o)?;
+                // Tagged pages: new text is a paragraph of the structure,
+                // boxes and pictures are artifacts.
+                let text = match o {
+                    _ if !cp.tagged => text,
+                    Out::Block(seg) => {
+                        let n = cp.next_mcid;
+                        cp.next_mcid += 1;
+                        cp.fresh.push(n);
+                        let body = self.render_runs(cp, seg)?;
+                        let deco = render_deco(seg);
+                        let deco = if deco.is_empty() { String::new() } else { format!("/Artifact BMC q {deco}Q EMC\n") };
+                        format!("/P <</MCID {n}>> BDC q BT {body}ET Q EMC\n{deco}")
+                    }
+                    _ => format!("/Artifact BMC {text} EMC\n"),
+                };
                 out.extend_from_slice(text.as_bytes());
             }
         }
         cp.content = content;
         Ok(out)
     }
+}
+
+/// Underlines and strike-through lines of a segment's runs, as filled shapes
+/// (drawn where the text was drawn, after it).
+fn render_deco(seg: &Segment) -> String {
+    let mut s = String::new();
+    for run in &seg.runs {
+        let Some(tm) = run.tm else { continue };
+        for d in &run.deco {
+            let h = d.thick / 2.0;
+            let pts = [(d.x0, d.y - h), (d.x1, d.y - h), (d.x1, d.y + h), (d.x0, d.y + h)].map(|(x, y)| apply(&tm, x, y));
+            let [r, g, b] = d.color;
+            s.push_str(&format!(
+                "q {} {} {} rg {} {} m {} {} l {} {} l {} {} l h f Q ",
+                fmt(r as f64 / 255.0),
+                fmt(g as f64 / 255.0),
+                fmt(b as f64 / 255.0),
+                fmt(pts[0].0),
+                fmt(pts[0].1),
+                fmt(pts[1].0),
+                fmt(pts[1].1),
+                fmt(pts[2].0),
+                fmt(pts[2].1),
+                fmt(pts[3].0),
+                fmt(pts[3].1)
+            ));
+        }
+    }
+    s
 }
 
 /// How far a redrawn run moves along its baseline (text space) so that it
@@ -2470,8 +2815,8 @@ fn image_stream(mut dict: Dictionary, img: &image::DynamicImage, jpeg: bool) -> 
 }
 
 /// Adds an image file to the document as an image XObject; returns it and its size in pixels.
-fn add_image_file(doc: &mut lopdf::Document, file: &Path) -> anyhow::Result<(ObjectId, (u32, u32))> {
-    let (mut stream, mask, size) = load_image_file(file)?;
+fn add_image_file(doc: &mut lopdf::Document, file: &Path, flatten: bool) -> anyhow::Result<(ObjectId, (u32, u32))> {
+    let (mut stream, mask, size) = load_image_file(file, flatten)?;
     if let Some(mask) = mask {
         let mid = doc.add_object(mask);
         stream.dict.set("SMask", mid);
@@ -2480,9 +2825,19 @@ fn add_image_file(doc: &mut lopdf::Document, file: &Path) -> anyhow::Result<(Obj
 }
 
 /// An image file as an image XObject (and its soft mask), and its size in pixels.
-fn load_image_file(file: &Path) -> anyhow::Result<(Stream, Option<Stream>, (u32, u32))> {
+/// With `flatten`, transparent pictures are put on white (no soft mask).
+fn load_image_file(file: &Path, flatten: bool) -> anyhow::Result<(Stream, Option<Stream>, (u32, u32))> {
     let bytes = std::fs::read(file).with_context(|| format!("could not read {}", file.display()))?;
-    let img = image::load_from_memory(&bytes).with_context(|| format!("{} is not a picture this program can read", file.display()))?;
+    let mut img = image::load_from_memory(&bytes).with_context(|| format!("{} is not a picture this program can read", file.display()))?;
+    if flatten && img.color().has_alpha() {
+        let mut rgb = image::RgbImage::new(img.width(), img.height());
+        for (x, y, p) in img.to_rgba8().enumerate_pixels() {
+            let a = p.0[3] as u32;
+            let mix = |c: u8| ((c as u32 * a + 255 * (255 - a)) / 255) as u8;
+            rgb.put_pixel(x, y, image::Rgb([mix(p.0[0]), mix(p.0[1]), mix(p.0[2])]));
+        }
+        img = image::DynamicImage::ImageRgb8(rgb);
+    }
     let (w, h) = (img.width(), img.height());
     let is_jpeg = bytes.starts_with(&[0xFF, 0xD8]);
     let mut dict = Dictionary::new();
@@ -2571,6 +2926,18 @@ fn fit_scale(fit: bool, th: f64, old_adv: f64, new_adv: f64) -> Option<f64> {
     Some(th * (old_adv / new_adv).max(0.5))
 }
 
+/// The family new text is set in, and whether it is the serif or monospaced default.
+fn new_text_family(style: &NewTextStyle) -> (String, bool, bool) {
+    let family = match style.family.to_ascii_lowercase().as_str() {
+        "" | "sans" | "sans-serif" => "Arial".to_string(),
+        "serif" => "Times New Roman".to_string(),
+        "mono" | "monospace" => "Courier New".to_string(),
+        _ => style.family.clone(),
+    };
+    let (serif, mono) = (family == "Times New Roman", family == "Courier New");
+    (family, serif, mono)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2592,3 +2959,4 @@ mod tests {
         assert_eq!(find_in("cat concat cat", "cat", FindOptions { whole_word: true, ..o }), vec![(0, 3), (11, 14)]);
     }
 }
+

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use lopdf::{dictionary, Document, Object, Stream};
 use pdf2word_core::edit::{
-    apply_edits, compact, find_replace, find_text, outlined_text, page_text, replace_matches, text_items, FindOptions, ImageChange, NewTextStyle, StyleChange,
-    TextEdit, TextItem,
+    annotation_texts, apply_edits, check_edits, compact, find_replace, find_text, find_text_with, replace_matches_styled, spell_check, StyleFilter, outlined_text, page_text, replace_matches, text_items, Align, FindOptions, ImageChange, NewTextStyle, ParagraphFormat,
+    AnnotKind, Script, StyleChange, StyledSpan, TextEdit, TextItem,
 };
 
 fn pdfium_available() -> bool {
@@ -292,7 +292,7 @@ fn paragraphs_rewrap_and_push_text_down() {
     let objects = para.items.iter().flat_map(|i| pt.items[*i].objects.clone()).collect();
     let text = format!("{} It was a very long day for everybody involved, and the fox was tired.", para.text);
     let out = tmp("para-out.pdf");
-    apply_edits(&input, None, &[TextEdit::Paragraph { page: 0, objects, text: text.clone(), fit: false, push_down: true, flow: false }], &out, None).unwrap();
+    apply_edits(&input, None, &[TextEdit::Paragraph { page: 0, objects, text: text.clone(), fit: false, push_down: true, flow: false, spans: Vec::new(), format: Default::default() }], &out, None).unwrap();
     let after = page_text(&out, None, 0, None).unwrap();
     let p2 = after.paragraphs.iter().find(|p| p.text.starts_with("The quick")).unwrap();
     assert!(p2.lines >= 4, "{} lines: {}", p2.lines, p2.text);
@@ -728,7 +728,7 @@ fn text_flows_into_the_next_column_and_a_new_page() {
     let extra = "added words ".repeat(40);
     let text = format!("{} {}", p.text, extra.trim());
     let out = tmp("flow-out.pdf");
-    let report = apply_edits(&input, None, &[TextEdit::Paragraph { page: 0, objects, text, fit: false, push_down: true, flow: true }], &out, None).unwrap();
+    let report = apply_edits(&input, None, &[TextEdit::Paragraph { page: 0, objects, text, fit: false, push_down: true, flow: true, spans: Vec::new(), format: Default::default() }], &out, None).unwrap();
     assert!(!report.notes.is_empty());
     assert_eq!(pdf2word_core::inspect(&out, None, None).unwrap().pages, 2, "a page is added for the text that no longer fits");
     let words = |page: usize| -> Vec<String> {
@@ -753,4 +753,843 @@ fn text_flows_into_the_next_column_and_a_new_page() {
     // The last lines of the second column moved to the new page.
     assert!(words(1).iter().any(|w| w == "c1l39"));
     assert!(!words(0).iter().any(|w| w == "c1l39"));
+}
+
+fn para_objects(pt: &pdf2word_core::edit::PageText, start: &str) -> Vec<Vec<usize>> {
+    let para = pt.paragraphs.iter().find(|p| p.text.starts_with(start)).unwrap_or_else(|| panic!("no paragraph {start:?}"));
+    para.items.iter().flat_map(|i| pt.items[*i].objects.clone()).collect()
+}
+
+/// Right edges (points) of the lines of the paragraph starting with `start`.
+fn line_rights(pt: &pdf2word_core::edit::PageText, start: &str) -> Vec<f32> {
+    let para = pt.paragraphs.iter().find(|p| p.text.starts_with(start)).unwrap();
+    let mut lines: Vec<(f32, f32)> = Vec::new();
+    for i in &para.items {
+        let it = &pt.items[*i];
+        let r = (it.x + it.w) * pt.width;
+        match lines.iter_mut().find(|l| (l.0 - it.baseline).abs() < 0.002) {
+            Some(l) => l.1 = l.1.max(r),
+            None => lines.push((it.baseline, r)),
+        }
+    }
+    lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    lines.into_iter().map(|l| l.1).collect()
+}
+
+#[test]
+fn justified_paragraphs_are_composed_and_hyphenated() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = make_pdf("just.pdf", PARA, 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let objects = para_objects(&pt, "The quick");
+    let text = "The quick brown fox jumps over the lazy dog and keeps running through the extraordinarily long grass of the meadow until the evening comes, unquestionably exhausted.".to_string();
+    let format = ParagraphFormat { align: Some(Align::Justify), hyphenate: Some(true), ..Default::default() };
+    let out = tmp("just-out.pdf");
+    let edit = TextEdit::Paragraph { page: 0, objects, text: text.clone(), fit: false, push_down: true, flow: false, spans: Vec::new(), format };
+    apply_edits(&input, None, &[edit], &out, None).unwrap();
+    let after = page_text(&out, None, 0, None).unwrap();
+    let rights = line_rights(&after, "The quick");
+    assert!(rights.len() >= 3, "{rights:?}");
+    // Every line but the last ends at the same right edge.
+    let full = &rights[..rights.len() - 1];
+    let max = full.iter().cloned().fold(0.0f32, f32::max);
+    assert!(full.iter().all(|r| (max - r).abs() < 1.5), "justified lines end at {rights:?}");
+    assert!(rights.last().unwrap() < &(max - 5.0), "the last line is not stretched: {rights:?}");
+    // The words are all there (a hyphenated word is joined again).
+    let p2 = after.paragraphs.iter().find(|p| p.text.starts_with("The quick")).unwrap();
+    assert_eq!(p2.text.replace("- ", "").split_whitespace().collect::<Vec<_>>(), text.split_whitespace().collect::<Vec<_>>(), "{}", p2.text);
+}
+
+#[test]
+fn paragraph_spans_and_formatting() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = make_pdf("spans.pdf", PARA, 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let objects = para_objects(&pt, "The quick");
+    let text = "The quick brown fox jumps over the lazy dog. E=mc2 is famous.".to_string();
+    let at = |w: &str| text.find(w).unwrap();
+    let spans = vec![
+        StyledSpan { start: at("brown"), end: at("brown") + 5, change: StyleChange { bold: Some(true), color: Some([200, 0, 0]), ..Default::default() } },
+        StyledSpan { start: at("lazy"), end: at("lazy") + 8, change: StyleChange { underline: Some(true), ..Default::default() } },
+        StyledSpan { start: at("mc2") + 2, end: at("mc2") + 3, change: StyleChange { script: Some(Script::Super), ..Default::default() } },
+        StyledSpan { start: at("famous"), end: at("famous") + 6, change: StyleChange { size: Some(14.0), letter_spacing: Some(0.1), ..Default::default() } },
+    ];
+    let format = ParagraphFormat { list: Some("•".into()), line_spacing: Some(1.6), space_before: Some(6.0), ..Default::default() };
+    let out = tmp("spans-out.pdf");
+    let edit = TextEdit::Paragraph { page: 0, objects, text: text.clone(), fit: false, push_down: true, flow: false, spans, format };
+    let report = apply_edits(&input, None, &[edit], &out, None).unwrap();
+    let after = page_text(&out, None, 0, None).unwrap();
+    let brown = after.items.iter().find(|i| i.text.trim() == "brown").unwrap_or_else(|| panic!("{:?}", texts(&after.items)));
+    assert!(brown.bold && brown.color == [200, 0, 0], "{brown:?} {:?}", report.notes);
+    let two = after.items.iter().find(|i| i.text.trim() == "2").unwrap();
+    let mc = after.items.iter().find(|i| i.text.contains("mc")).unwrap();
+    assert!(two.size < mc.size * 0.8 && two.baseline < mc.baseline, "superscript {two:?} {mc:?}");
+    let famous = after.items.iter().find(|i| i.text.contains("famous")).unwrap();
+    assert!((famous.size - 14.0).abs() < 0.6, "{famous:?}");
+    // The list marker hangs before the text, the underline is drawn.
+    let bullet = after.items.iter().find(|i| i.text.trim() == "•").unwrap_or_else(|| panic!("{:?}", texts(&after.items)));
+    let the = after.items.iter().find(|i| i.text.starts_with("The")).unwrap();
+    assert!(bullet.x < the.x - 0.005, "{bullet:?} {the:?}");
+    assert!(page_content(&out).contains(" h f Q"), "no underline drawn");
+    // Space before moved the paragraph down.
+    let old_top = pt.items.iter().find(|i| i.text.starts_with("The quick")).unwrap().baseline;
+    assert!((the.baseline - old_top) * 792.0 > 4.0, "{} {}", the.baseline, old_top);
+}
+
+#[test]
+fn paragraph_box_and_alignment() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = make_pdf("box.pdf", PARA, 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let objects = para_objects(&pt, "The quick");
+    let para = pt.paragraphs.iter().find(|p| p.text.starts_with("The quick")).unwrap().clone();
+    // A narrower box, centred.
+    let format = ParagraphFormat { align: Some(Align::Center), left: Some(para.x + 0.1), right: Some(para.x + para.w - 0.1), ..Default::default() };
+    let out = tmp("box-out.pdf");
+    let edit = TextEdit::Paragraph { page: 0, objects, text: para.text.clone(), fit: false, push_down: true, flow: false, spans: Vec::new(), format };
+    apply_edits(&input, None, &[edit], &out, None).unwrap();
+    let after = page_text(&out, None, 0, None).unwrap();
+    let p2 = after.paragraphs.iter().find(|p| p.text.starts_with("The quick")).unwrap();
+    assert!(p2.lines > para.lines, "{} lines", p2.lines);
+    assert!(p2.x >= para.x + 0.09 && p2.x + p2.w <= para.x + para.w - 0.09, "{p2:?}");
+    let mid = para.x + para.w / 2.0;
+    for i in &p2.items {
+        let it = &after.items[*i];
+        assert!(((it.x + it.w / 2.0) - mid).abs() < 0.02, "line not centred: {it:?}");
+    }
+}
+
+#[test]
+fn runs_get_lines_scripts_spacing_and_families() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = make_pdf("deco.pdf", LINES, 0);
+    let items = text_items(&input, None, 0, None).unwrap();
+    let hello = item(&items, "Hello world");
+    let second = item(&items, "Second line");
+    let out = tmp("deco-out.pdf");
+    let edits = [
+        TextEdit::Restyle {
+            page: 0,
+            objects: hello.objects.clone(),
+            text: None,
+            change: StyleChange { underline: Some(true), letter_spacing: Some(0.2), family: Some("Liberation Serif".into()), ..Default::default() },
+            fit: false,
+        },
+        TextEdit::Restyle { page: 0, objects: second.objects.clone(), text: None, change: StyleChange { script: Some(Script::Sub), strike: Some(true), scale: Some(0.8), ..Default::default() }, fit: false },
+    ];
+    let report = apply_edits(&input, None, &edits, &out, None).unwrap();
+    let after = text_items(&out, None, 0, None).unwrap();
+    let h = after.iter().find(|i| i.text.contains("Hello")).unwrap();
+    assert!(h.w > hello.w * 1.15, "letter spacing widens the run: {h:?} {hello:?} {:?}", report.notes);
+    if std::path::Path::new("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf").exists() {
+        assert!(h.font.contains("Serif"), "{h:?}");
+    }
+    let s = after.iter().find(|i| i.text.contains("Second")).unwrap();
+    assert!(s.size < second.size * 0.8 && s.baseline > second.baseline, "subscript: {s:?} {second:?}");
+    assert!(page_content(&out).matches(" h f Q").count() >= 2, "underline and strike-through drawn");
+}
+
+/// Makes the one-page PDF at `path` tagged: a Document element holding one P
+/// element for marked-content id 0 of the page.
+fn tag_pdf(path: &Path) {
+    let mut doc = Document::load(path).unwrap();
+    let page = *doc.get_pages().values().next().unwrap();
+    let root_id = doc.new_object_id();
+    let docel = doc.new_object_id();
+    let p = doc.add_object(dictionary! { "Type" => "StructElem", "S" => "P", "P" => docel, "Pg" => page, "K" => 0 });
+    doc.objects.insert(docel, Object::Dictionary(dictionary! { "Type" => "StructElem", "S" => "Document", "P" => root_id, "K" => vec![Object::Reference(p)] }));
+    let arr = doc.add_object(Object::Array(vec![Object::Reference(p)]));
+    doc.objects.insert(
+        root_id,
+        Object::Dictionary(dictionary! { "Type" => "StructTreeRoot", "K" => docel, "ParentTree" => dictionary! { "Nums" => vec![0.into(), Object::Reference(arr)] }, "ParentTreeNextKey" => 1 }),
+    );
+    doc.get_dictionary_mut(page).unwrap().set("StructParents", 0);
+    let cat = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    let c = doc.get_dictionary_mut(cat).unwrap();
+    c.set("StructTreeRoot", root_id);
+    c.set("MarkInfo", dictionary! { "Marked" => true });
+    doc.save(path).unwrap();
+}
+
+/// Checks that marked-content sequences opened inside a text object end in it.
+fn assert_nesting(content: &str) {
+    let mut stack: Vec<bool> = Vec::new();
+    let mut in_bt = false;
+    for tok in content.split_whitespace() {
+        match tok {
+            "BT" => in_bt = true,
+            "ET" => {
+                assert!(!stack.iter().any(|t| *t), "marked content open at ET: {content}");
+                in_bt = false;
+            }
+            "BDC" | "BMC" => stack.push(in_bt),
+            "EMC" => {
+                assert!(stack.pop().is_some(), "unbalanced EMC: {content}");
+            }
+            _ => {}
+        }
+    }
+    assert!(stack.is_empty(), "unclosed marked content: {content}");
+}
+
+#[test]
+fn tagged_pdfs_keep_their_structure() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = make_pdf("tagged.pdf", "BT /F1 12 Tf 72 700 Td /P <</MCID 0 /ActualText (Hello world)>> BDC (Hello world) Tj EMC 0 -20 Td (Untagged) Tj ET", 0);
+    tag_pdf(&input);
+    let items = text_items(&input, None, 0, None).unwrap();
+    let hello = item(&items, "Hello world");
+    let out = tmp("tagged-out.pdf");
+    let edits = [
+        TextEdit::Restyle { page: 0, objects: hello.objects.clone(), text: Some("Hello brave new world".into()), change: StyleChange { bold: Some(true), ..Default::default() }, fit: false },
+        TextEdit::Insert { page: 0, x: 0.1, y: 0.5, text: "Added text".into(), size: 12.0, color: [0, 0, 0], style: NewTextStyle::default() },
+    ];
+    apply_edits(&input, None, &edits, &out, None).unwrap();
+    let content = page_content(&out);
+    assert_nesting(&content);
+    assert!(!content.contains("ActualText"), "stale ActualText kept: {content}");
+    let after = texts(&text_items(&out, None, 0, None).unwrap()).join(" ");
+    assert!(after.contains("Hello brave new world") && after.contains("Added text"), "{after}");
+    // The P element now holds the new pieces too, and the new text has an element of its own.
+    let doc = Document::load(&out).unwrap();
+    let page = *doc.get_pages().values().next().unwrap();
+    let cat = doc.catalog().unwrap();
+    let root = doc.get_dictionary(cat.get(b"StructTreeRoot").unwrap().as_reference().unwrap()).unwrap();
+    let nums = root.get(b"ParentTree").unwrap().as_dict().unwrap().get(b"Nums").unwrap().as_array().unwrap();
+    let arr = doc.get_object(nums[1].as_reference().unwrap()).unwrap().as_array().unwrap();
+    assert!(arr.len() >= 4, "{arr:?}");
+    let p_elem = doc.get_dictionary(arr[0].as_reference().unwrap()).unwrap();
+    let kids = p_elem.get(b"K").unwrap().as_array().unwrap();
+    assert!(kids.len() >= 3, "{kids:?}");
+    for k in kids {
+        let id = k.as_i64().unwrap();
+        assert!(content.contains(&format!("/MCID {id}")), "MCID {id} not in the content: {content}");
+    }
+    let last = doc.get_dictionary(arr.last().unwrap().as_reference().unwrap()).unwrap();
+    assert_eq!(last.get(b"S").unwrap().as_name().unwrap(), b"P");
+    assert_eq!(last.get(b"Pg").unwrap().as_reference().unwrap(), page);
+}
+
+#[test]
+fn pdfa_and_signed_files() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = make_pdf("pdfa.pdf", LINES, 0);
+    {
+        let mut doc = Document::load(&input).unwrap();
+        let xmp = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" pdfaid:part="1" pdfaid:conformance="B" xmp:ModifyDate="2020-01-01T00:00:00Z" xmp:MetadataDate="2020-01-01T00:00:00Z"/></rdf:RDF></x:xmpmeta><?xpacket end="w"?>"#;
+        let meta = doc.add_object(Stream::new(dictionary! { "Type" => "Metadata", "Subtype" => "XML" }, xmp.as_bytes().to_vec()));
+        let info = doc.add_object(dictionary! { "ModDate" => Object::string_literal("D:20200101000000Z") });
+        doc.trailer.set("Info", info);
+        let sig = doc.add_object(dictionary! { "FT" => "Sig", "T" => Object::string_literal("Approval"), "V" => dictionary! { "Type" => "Sig" } });
+        let cat = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        let c = doc.get_dictionary_mut(cat).unwrap();
+        c.set("Metadata", meta);
+        c.set("AcroForm", dictionary! { "Fields" => vec![Object::Reference(sig)], "SigFlags" => 3 });
+        doc.save(&input).unwrap();
+    }
+    let status = pdf2word_core::edit::document_status(&input, None).unwrap();
+    assert_eq!(status.pdfa.as_deref(), Some("PDF/A-1b"));
+    assert_eq!(status.signatures, vec!["Approval".to_string()]);
+    assert!(!status.tagged);
+    let out = tmp("pdfa-out.pdf");
+    let insert = TextEdit::Insert { page: 0, x: 0.1, y: 0.5, text: "Ünïcödé added".into(), size: 12.0, color: [0, 0, 0], style: NewTextStyle::default() };
+    let report = apply_edits(&input, None, &[insert], &out, None).unwrap();
+    let notes = report.notes.join(" ");
+    assert!(notes.contains("signed (Approval)") && notes.contains("PDF/A-1b"), "{notes}");
+    let doc = Document::load(&out).unwrap();
+    let info = doc.get_dictionary(doc.trailer.get(b"Info").unwrap().as_reference().unwrap()).unwrap();
+    let mod_date = String::from_utf8_lossy(info.get(b"ModDate").unwrap().as_str().unwrap()).into_owned();
+    assert!(!mod_date.starts_with("D:2020"), "{mod_date}");
+    let meta_id = doc.catalog().unwrap().get(b"Metadata").unwrap().as_reference().unwrap();
+    let meta = doc.get_object(meta_id).unwrap().as_stream().unwrap();
+    assert!(!meta.dict.has(b"Filter"), "PDF/A metadata is not compressed");
+    let xmp = String::from_utf8_lossy(&meta.content).into_owned();
+    let ymd = format!("{}-{}-{}", &mod_date[2..6], &mod_date[6..8], &mod_date[8..10]);
+    assert!(xmp.contains(&format!("xmp:ModifyDate=\"{ymd}")), "{xmp} {mod_date}");
+    // The embedded font subset lists its CIDs.
+    assert!(doc.objects.values().any(|o| o.as_dict().is_ok_and(|d| d.has(b"CIDSet"))));
+}
+
+#[test]
+fn glyphs_are_checked_before_editing() {
+    if !pdfium_available() {
+        return;
+    }
+    // A standard font that is not embedded can show its whole encoding.
+    let input = make_pdf("check-glyphs.pdf", LINES, 0);
+    let items = text_items(&input, None, 0, None).unwrap();
+    let hello = item(&items, "Hello world");
+    let check = pdf2word_core::edit::check_glyphs(&input, None, 0, &hello.objects, "Héllo wörld", None).unwrap();
+    assert!(check.missing.is_empty(), "{check:?}");
+    // An embedded subset lacks most letters; the closest installed font shows them.
+    let input = fixture("embedded.pdf");
+    let items = text_items(&input, None, 0, None).unwrap();
+    let first = items.iter().find(|i| i.text.trim().len() > 3).unwrap();
+    let check = pdf2word_core::edit::check_glyphs(&input, None, 0, &first.objects, "Zebra ☃ Ж", None).unwrap();
+    assert!(check.missing.contains(&'☃'), "{check:?}");
+    assert!(check.substitute.is_some(), "{check:?}");
+}
+
+/// Objects of the items whose text starts with one of `starts`.
+fn items_objects(pt: &pdf2word_core::edit::PageText, starts: &[&str]) -> Vec<Vec<usize>> {
+    pt.items.iter().filter(|i| starts.iter().any(|s| i.text.starts_with(s))).flat_map(|i| i.objects.clone()).collect()
+}
+
+fn paragraph_text(pt: &pdf2word_core::edit::PageText) -> Vec<String> {
+    pt.paragraphs.iter().map(|p| p.text.clone()).collect()
+}
+
+#[test]
+fn paragraphs_are_merged_and_split() {
+    if !pdfium_available() {
+        return;
+    }
+    let content = "BT /F1 12 Tf 72 700 Td 14 TL (The first paragraph has a line) Tj T* (that continues on a second line) Tj T* (and ends on a third line.) Tj 0 -28 Td (The second paragraph starts here) Tj T* (and ends here.) Tj 0 -40 Td (Footer) Tj ET";
+    let input = make_pdf("merge.pdf", content, 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    assert_eq!(pt.paragraphs.len(), 3, "{:?}", paragraph_text(&pt));
+
+    // Two paragraphs given together become one.
+    let mut objects = para_objects(&pt, "The first");
+    objects.extend(para_objects(&pt, "The second"));
+    let text = "One paragraph made of both, long enough to need several lines in this column of text.".to_string();
+    let out = tmp("merged.pdf");
+    let edit = TextEdit::Paragraph { page: 0, objects, text: text.clone(), fit: false, push_down: true, flow: false, spans: Vec::new(), format: Default::default() };
+    apply_edits(&input, None, &[edit], &out, None).unwrap();
+    let after = page_text(&out, None, 0, None).unwrap();
+    let all = paragraph_text(&after).join(" | ");
+    assert!(!all.contains("second paragraph") && !all.contains("third line"), "{all}");
+    assert!(after.paragraphs.iter().any(|p| p.text == text), "{all}");
+    assert!(all.contains("Footer"), "{all}");
+
+    // Some lines of a paragraph given alone are split off; the others stay.
+    let objects = items_objects(&pt, &["that continues", "and ends on"]);
+    let out = tmp("split.pdf");
+    let edit = TextEdit::Paragraph { page: 0, objects, text: "A new ending.".into(), fit: false, push_down: true, flow: false, spans: Vec::new(), format: Default::default() };
+    apply_edits(&input, None, &[edit], &out, None).unwrap();
+    let after = text_items(&out, None, 0, None).unwrap();
+    let first = item(&after, "The first paragraph has a line");
+    let orig = item(&text_items(&input, None, 0, None).unwrap(), "The first paragraph has a line").clone();
+    assert!((first.x - orig.x).abs() < 1e-3 && (first.y - orig.y).abs() < 1e-3);
+    let words = texts(&after).join(" ");
+    assert!(words.contains("A new ending.") && !words.contains("continues") && words.contains("The second paragraph starts here"), "{words}");
+}
+
+/// Tags a one-page PDF: structure elements (role, marked-content ids).
+fn tag_pdf_with(path: &Path, elems: &[(&str, &[i64])]) {
+    let mut doc = Document::load(path).unwrap();
+    let page = *doc.get_pages().values().next().unwrap();
+    let root_id = doc.new_object_id();
+    let docel = doc.new_object_id();
+    let mut kids = Vec::new();
+    let mut by_mcid: Vec<Object> = Vec::new();
+    for (role, mcids) in elems {
+        let k: Vec<Object> = mcids.iter().map(|m| Object::Integer(*m)).collect();
+        let e = doc.add_object(dictionary! { "Type" => "StructElem", "S" => *role, "P" => docel, "Pg" => page, "K" => k });
+        kids.push(Object::Reference(e));
+        for m in *mcids {
+            while by_mcid.len() <= *m as usize {
+                by_mcid.push(Object::Null);
+            }
+            by_mcid[*m as usize] = Object::Reference(e);
+        }
+    }
+    doc.objects.insert(docel, Object::Dictionary(dictionary! { "Type" => "StructElem", "S" => "Document", "P" => root_id, "K" => kids }));
+    let arr = doc.add_object(Object::Array(by_mcid));
+    doc.objects.insert(
+        root_id,
+        Object::Dictionary(dictionary! { "Type" => "StructTreeRoot", "K" => docel, "ParentTree" => dictionary! { "Nums" => vec![0.into(), Object::Reference(arr)] }, "ParentTreeNextKey" => 1 }),
+    );
+    doc.get_dictionary_mut(page).unwrap().set("StructParents", 0);
+    let cat = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    let c = doc.get_dictionary_mut(cat).unwrap();
+    c.set("StructTreeRoot", root_id);
+    c.set("MarkInfo", dictionary! { "Marked" => true });
+    doc.save(path).unwrap();
+}
+
+#[test]
+fn tagged_pages_have_the_paragraphs_of_their_structure() {
+    if !pdfium_available() {
+        return;
+    }
+    let content = "BT /F1 12 Tf 72 700 Td 14 TL /H1 <</MCID 0>> BDC (A heading line in body size) Tj EMC T* /P <</MCID 1>> BDC (body text that follows the heading) Tj EMC T* /P <</MCID 2>> BDC (and goes on here.) Tj EMC 0 -28 Td /P <</MCID 3>> BDC (still the same paragraph) Tj EMC 0 -40 Td (Untagged line) Tj ET";
+    let input = make_pdf("tag-paras.pdf", content, 0);
+    let untagged = page_text(&input, None, 0, None).unwrap();
+    assert!(untagged.paragraphs.iter().any(|p| p.text.starts_with("A heading line in body size body text")), "{:?}", paragraph_text(&untagged));
+    tag_pdf_with(&input, &[("H1", &[0]), ("P", &[1, 2, 3])]);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let paras: Vec<(String, Option<String>)> = pt.paragraphs.iter().map(|p| (p.text.clone(), p.role.clone())).collect();
+    assert_eq!(
+        paras,
+        vec![
+            ("A heading line in body size".to_string(), Some("H1".to_string())),
+            ("body text that follows the heading and goes on here. still the same paragraph".to_string(), Some("P".to_string())),
+            ("Untagged line".to_string(), None),
+        ]
+    );
+    // Editing the structure's paragraph rewraps all of it.
+    let objects = para_objects(&pt, "body text");
+    let out = tmp("tag-paras-out.pdf");
+    let text = "The body of the section, rewritten as one paragraph.".to_string();
+    let edit = TextEdit::Paragraph { page: 0, objects, text: text.clone(), fit: false, push_down: true, flow: false, spans: Vec::new(), format: Default::default() };
+    apply_edits(&input, None, &[edit], &out, None).unwrap();
+    let after = paragraph_text(&page_text(&out, None, 0, None).unwrap()).join(" | ");
+    assert!(after.contains(&text) && !after.contains("still the same") && after.contains("A heading line"), "{after}");
+    assert_nesting(&page_content(&out));
+}
+
+/// A page with a form (text, multi-line, comb, combo, list, check box, radio
+/// buttons) and a free-text callout.
+fn form_pdf(name: &str) -> PathBuf {
+    let path = make_pdf(name, "BT /F1 12 Tf 72 740 Td (A form) Tj ET", 0);
+    let mut doc = Document::load(&path).unwrap();
+    let page = *doc.get_pages().values().next().unwrap();
+    let helv = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
+    let rect = |x: i64, y: i64, w: i64, h: i64| Object::Array(vec![x.into(), y.into(), (x + w).into(), (y + h).into()]);
+    let mk = dictionary! { "BG" => vec![Object::Real(0.9)], "BC" => vec![0.into(), 0.into(), 1.into()] };
+    let mut annots = Vec::new();
+    let mut fields = Vec::new();
+    let mut widget = |doc: &mut Document, extra: lopdf::Dictionary| {
+        let mut d = dictionary! { "Type" => "Annot", "Subtype" => "Widget", "P" => page, "DA" => Object::string_literal("/Helv 10 Tf 0 g"), "MK" => mk.clone() };
+        for (k, v) in extra.into_iter() {
+            d.set(k, v);
+        }
+        let id = doc.add_object(d);
+        annots.push(Object::Reference(id));
+        fields.push(Object::Reference(id));
+        id
+    };
+    widget(&mut doc, dictionary! { "FT" => "Tx", "T" => Object::string_literal("name"), "Rect" => rect(72, 680, 200, 20), "V" => Object::string_literal("Old name") });
+    widget(&mut doc, dictionary! { "FT" => "Tx", "T" => Object::string_literal("notes"), "Ff" => 1 << 12, "Rect" => rect(72, 600, 200, 60), "DA" => Object::string_literal("/Helv 0 Tf 0 0 1 rg") });
+    widget(&mut doc, dictionary! { "FT" => "Tx", "T" => Object::string_literal("zip"), "Ff" => 1 << 24, "MaxLen" => 5, "Rect" => rect(72, 560, 100, 20) });
+    let opts = || Object::Array(vec![Object::string_literal("Red"), Object::Array(vec![Object::string_literal("g"), Object::string_literal("Green")]), Object::string_literal("Blue")]);
+    widget(&mut doc, dictionary! { "FT" => "Ch", "T" => Object::string_literal("colour"), "Ff" => 1 << 17, "Opt" => opts(), "Rect" => rect(300, 680, 120, 20) });
+    widget(&mut doc, dictionary! { "FT" => "Ch", "T" => Object::string_literal("list"), "Opt" => opts(), "Rect" => rect(300, 600, 120, 60) });
+    let ap = |doc: &mut Document, state: &str| {
+        let on = doc.add_object(Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 12.into(), 12.into()] }, b"0 0 12 12 re f".to_vec()));
+        let off = doc.add_object(Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 12.into(), 12.into()] }, Vec::new()));
+        let mut n = lopdf::Dictionary::new();
+        n.set(state.as_bytes().to_vec(), on);
+        n.set("Off", off);
+        dictionary! { "N" => n }
+    };
+    let ap_yes = ap(&mut doc, "Yes");
+    widget(&mut doc, dictionary! { "FT" => "Btn", "T" => Object::string_literal("agree"), "Rect" => rect(72, 520, 12, 12), "AP" => ap_yes, "AS" => "Off" });
+    // Radio buttons: a field with two widgets.
+    let radio = doc.new_object_id();
+    let mut kids = Vec::new();
+    for (i, state) in ["a", "b"].iter().enumerate() {
+        let apd = ap(&mut doc, state);
+        let id = doc.add_object(dictionary! { "Type" => "Annot", "Subtype" => "Widget", "P" => page, "Parent" => radio, "Rect" => rect(200 + 20 * i as i64, 520, 12, 12), "AP" => apd, "AS" => "Off" });
+        kids.push(Object::Reference(id));
+        annots.push(Object::Reference(id));
+    }
+    doc.objects.insert(radio, Object::Dictionary(dictionary! { "FT" => "Btn", "Ff" => 1 << 15, "T" => Object::string_literal("size"), "Kids" => kids }));
+    fields.push(Object::Reference(radio));
+    // A free-text callout with a border and a callout line in its appearance.
+    let ft_ap = doc.add_object(Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![300.into(), 400.into(), 500.into(), 480.into()], "Resources" => dictionary! { "Font" => dictionary! { "Helv" => helv } } },
+        b"1 0 0 RG 1 w 340 410 159 69 re S 300 400 m 340 420 l S BT /Helv 12 Tf 344 460 Td (Old note) Tj ET".to_vec(),
+    ));
+    let ft = doc.add_object(dictionary! {
+        "Type" => "Annot", "Subtype" => "FreeText", "Rect" => rect(300, 400, 200, 80), "RD" => vec![40.into(), 0.into(), 0.into(), 10.into()],
+        "Contents" => Object::string_literal("Old note"), "DA" => Object::string_literal("/Helv 12 Tf 1 0 0 rg"), "AP" => dictionary! { "N" => ft_ap },
+        "RC" => Object::string_literal("<body><p>Old note</p></body>"),
+    });
+    annots.push(Object::Reference(ft));
+    doc.get_dictionary_mut(page).unwrap().set("Annots", annots);
+    let form = doc.add_object(dictionary! { "Fields" => fields, "DR" => dictionary! { "Font" => dictionary! { "Helv" => helv } }, "DA" => Object::string_literal("/Helv 0 Tf 0 g") });
+    let cat = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    doc.get_dictionary_mut(cat).unwrap().set("AcroForm", form);
+    doc.save(&path).unwrap();
+    path
+}
+
+/// Text drawn by an annotation's normal appearance (state `state` for buttons).
+fn appearance_text(doc: &Document, annot: &lopdf::Dictionary) -> String {
+    let n = annot.get(b"AP").unwrap().as_dict().unwrap().get(b"N").unwrap();
+    let id = n.as_reference().unwrap();
+    let s = doc.get_object(id).unwrap().as_stream().unwrap();
+    String::from_utf8_lossy(&s.decompressed_content().unwrap_or_else(|_| s.content.clone())).into_owned()
+}
+
+#[test]
+fn form_fields_and_free_text_are_edited() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = form_pdf("form.pdf");
+    let items = annotation_texts(&input, None, Some(0)).unwrap();
+    let kinds: Vec<(AnnotKind, &str, &str)> = items.iter().map(|i| (i.kind, i.name.as_str(), i.value.as_str())).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            (AnnotKind::TextField, "name", "Old name"),
+            (AnnotKind::TextField, "notes", ""),
+            (AnnotKind::TextField, "zip", ""),
+            (AnnotKind::ComboBox, "colour", ""),
+            (AnnotKind::ListBox, "list", ""),
+            (AnnotKind::CheckBox, "agree", "Off"),
+            (AnnotKind::RadioButton, "size", "Off"),
+            (AnnotKind::RadioButton, "size", "Off"),
+            (AnnotKind::FreeText, "", "Old note"),
+        ]
+    );
+    let name = &items[0];
+    assert!((name.x - 72.0 / 612.0).abs() < 1e-4 && (name.y - (792.0 - 700.0) / 792.0).abs() < 1e-4, "{name:?}");
+    assert_eq!(items[3].options, vec!["Red", "Green", "Blue"]);
+    assert_eq!(items[5].on_state.as_deref(), Some("Yes"));
+
+    let set = |annot: usize, text: &str| TextEdit::AnnotationText { page: 0, annot, text: text.into() };
+    let out = tmp("form-out.pdf");
+    let edits = [
+        set(0, "Zoë Ångström"),
+        set(1, "A long note that has to wrap over several lines of the multi-line field to fit in it."),
+        set(2, "12345"),
+        set(3, "Green"),
+        set(4, "Blue"),
+        set(5, "on"),
+        set(7, "b"),
+        set(8, "A new note\nwith two lines"),
+    ];
+    apply_edits(&input, None, &edits, &out, None).unwrap();
+    let after = annotation_texts(&out, None, Some(0)).unwrap();
+    let values: Vec<&str> = after.iter().map(|i| i.value.as_str()).collect();
+    assert_eq!(values, vec!["Zoë Ångström", edits_text(&edits[1]), "12345", "g", "Blue", "Yes", "b", "b", "A new note\nwith two lines"]);
+
+    let doc = Document::load(&out).unwrap();
+    let page = *doc.get_pages().values().next().unwrap();
+    let annots: Vec<lopdf::Dictionary> = doc.get_dictionary(page).unwrap().get(b"Annots").unwrap().as_array().unwrap().iter().map(|o| doc.get_dictionary(o.as_reference().unwrap()).unwrap().clone()).collect();
+    // Text fields get an appearance in an embedded font, with their background and border.
+    let ap = appearance_text(&doc, &annots[0]);
+    assert!(ap.contains("/Tx BMC") && ap.contains(" re f") && ap.contains(" re S") && ap.contains("TJ"), "{ap}");
+    // The multi-line field wraps (automatic size): several lines.
+    assert!(appearance_text(&doc, &annots[1]).matches("Tm").count() >= 2);
+    // Comb: one character per cell.
+    assert_eq!(appearance_text(&doc, &annots[2]).matches("Tm").count(), 5);
+    // The list box highlights its choice.
+    assert!(appearance_text(&doc, &annots[4]).contains("0.6 0.75 0.86 rg"));
+    // Buttons: the state is set on each widget.
+    assert_eq!(annots[5].get(b"AS").unwrap().as_name().unwrap(), b"Yes");
+    assert_eq!(annots[6].get(b"AS").unwrap().as_name().unwrap(), b"Off");
+    assert_eq!(annots[7].get(b"AS").unwrap().as_name().unwrap(), b"b");
+    // The callout keeps its border and line, drops the old text, and gets two lines.
+    let ap = appearance_text(&doc, &annots[8]);
+    assert!(ap.contains(" re") && ap.contains(" l") && !ap.contains("Old note") && ap.matches("Tm").count() == 2, "{ap}");
+    assert!(!annots[8].get(b"RC").unwrap().as_str().map(|s| String::from_utf8_lossy(s).contains("Old")).unwrap(), "rich text not updated");
+
+    // Values that do not fit the field are refused.
+    for (annot, text, want) in [(2, "123456", "at most 5"), (3, "Purple", "not one of the choices"), (5, "maybe", "can be")] {
+        let err = apply_edits(&input, None, &[set(annot, text)], &tmp("form-bad.pdf"), None).unwrap_err();
+        assert!(format!("{err:#}").contains(want), "{err:#}");
+    }
+}
+
+fn edits_text(e: &TextEdit) -> &str {
+    match e {
+        TextEdit::AnnotationText { text, .. } => text,
+        _ => "",
+    }
+}
+
+/// A page with a column of vertical Japanese text (IPA Gothic, Identity-V)
+/// starting at (300, 700), and a horizontal line of the same font.
+fn vertical_pdf(name: &str, text: &str) -> Option<PathBuf> {
+    let data = std::fs::read("/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf").ok()?;
+    let face = ttf_parser::Face::parse(&data, 0).ok()?;
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let file_id = doc.add_object(Stream::new(dictionary! { "Length1" => data.len() as i64 }, data.clone()));
+    let fd_id = doc.add_object(dictionary! {
+        "Type" => "FontDescriptor", "FontName" => "IPAGothic", "Flags" => 4, "FontBBox" => vec![0.into(), (-140).into(), 1000.into(), 880.into()],
+        "ItalicAngle" => 0, "Ascent" => 880, "Descent" => -120, "CapHeight" => 700, "StemV" => 80, "FontFile2" => file_id,
+    });
+    let cid = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "CIDFontType2", "BaseFont" => "IPAGothic", "CIDToGIDMap" => "Identity", "DW" => 1000,
+        "CIDSystemInfo" => dictionary! { "Registry" => Object::string_literal("Adobe"), "Ordering" => Object::string_literal("Identity"), "Supplement" => 0 },
+        "FontDescriptor" => fd_id,
+    });
+    let mut chars: Vec<char> = text.chars().chain("横書き".chars()).collect();
+    chars.sort();
+    chars.dedup();
+    let mut cmap = String::from("/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /U def 1 begincodespacerange <0000> <FFFF> endcodespacerange\n");
+    cmap.push_str(&format!("{} beginbfchar\n", chars.len()));
+    for c in &chars {
+        let g = face.glyph_index(*c)?.0;
+        cmap.push_str(&format!("<{g:04X}> <{:04X}>\n", *c as u32));
+    }
+    cmap.push_str("endbfchar endcmap CMapName currentdict /CMap defineresource pop end end");
+    let tu = doc.add_object(Stream::new(dictionary! {}, cmap.into_bytes()));
+    let font = |doc: &mut Document, enc: &str| doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "IPAGothic", "Encoding" => enc, "DescendantFonts" => vec![cid.into()], "ToUnicode" => tu });
+    let v = font(&mut doc, "Identity-V");
+    let h = font(&mut doc, "Identity-H");
+    let hex = |s: &str| s.chars().map(|c| format!("{:04X}", face.glyph_index(c).map(|g| g.0).unwrap_or(0))).collect::<String>();
+    let content = format!("BT /FV 20 Tf 300 700 Td <{}> Tj ET BT /FH 20 Tf 72 400 Td <{}> Tj ET", hex(text), hex("横書き"));
+    let content_id = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content_id,
+        "Resources" => dictionary! { "Font" => dictionary! { "FV" => v, "FH" => h } },
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1 }));
+    let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog_id);
+    let path = tmp(name);
+    doc.save(&path).ok()?;
+    Some(path)
+}
+
+#[test]
+fn vertical_text_is_edited_down_its_column() {
+    if !pdfium_available() {
+        return;
+    }
+    let Some(input) = vertical_pdf("vertical.pdf", "縦書きの文") else { return };
+    let items = text_items(&input, None, 0, None).unwrap();
+    let v = item(&items, "縦書きの文").clone();
+    assert!(v.h > v.w * 3.0, "{v:?}");
+
+    // Letters the font has: the column grows down from the same top, same font.
+    let out = tmp("vertical-out.pdf");
+    let r = apply_edits(&input, None, &[TextEdit::Replace { page: 0, objects: v.objects.clone(), text: "縦書きの長い文章".into(), fit: false }], &out, None).unwrap();
+    assert!(r.notes.is_empty(), "{:?}", r.notes);
+    let after = text_items(&out, None, 0, None).unwrap();
+    let n = item(&after, "縦書きの長い文章");
+    assert!((n.x - v.x).abs() * 612.0 < 1.0 && (n.y - v.y).abs() * 792.0 < 1.0, "{n:?} vs {v:?}");
+    assert!(n.h > v.h * 1.4 && (n.w - v.w).abs() * 612.0 < 2.0, "{n:?}");
+    assert!(page_content(&out).contains("/FV 20 Tf"), "the column's own font is used");
+    assert!(item(&after, "横書き").w > item(&after, "横書き").h, "the horizontal line is untouched");
+
+    // With fit, the longer text keeps the column's length.
+    let out = tmp("vertical-fit.pdf");
+    apply_edits(&input, None, &[TextEdit::Replace { page: 0, objects: v.objects.clone(), text: "縦書きの長い文章".into(), fit: true }], &out, None).unwrap();
+    let n = item(&text_items(&out, None, 0, None).unwrap(), "縦書きの長い文章").clone();
+    assert!((n.h - v.h).abs() / v.h < 0.08 && (n.y - v.y).abs() * 792.0 < 1.5, "{n:?} vs {v:?}");
+
+    // A character the PDF's font lacks comes from an installed font set
+    // vertically (Identity-V); the size and colour can change.
+    let out = tmp("vertical-restyle.pdf");
+    let edit = TextEdit::Restyle { page: 0, objects: v.objects.clone(), text: Some("縦書きの我们".into()), change: StyleChange { size: Some(16.0), color: Some([200, 0, 0]), ..Default::default() }, fit: false };
+    apply_edits(&input, None, &[edit], &out, None).unwrap();
+    let doc = Document::load(&out).unwrap();
+    let fonts: Vec<&lopdf::Dictionary> = doc.objects.values().filter_map(|o| o.as_dict().ok()).filter(|d| d.has(b"P2WFont")).collect();
+    assert!(!fonts.is_empty() && fonts.iter().all(|d| d.get(b"Encoding").unwrap().as_name().unwrap() == b"Identity-V"));
+    let n = item(&text_items(&out, None, 0, None).unwrap(), "縦書きの我们").clone();
+    assert!(n.h > n.w && (n.x + n.w / 2.0 - v.x - v.w / 2.0).abs() * 612.0 < 2.0, "{n:?}");
+    assert!((n.size - 16.0).abs() < 0.5 && n.color == [200, 0, 0], "{n:?}");
+
+    // A font change is refused.
+    let edit = TextEdit::Restyle { page: 0, objects: v.objects.clone(), text: None, change: StyleChange { bold: Some(true), ..Default::default() }, fit: false };
+    assert!(apply_edits(&input, None, &[edit], &tmp("vertical-bad.pdf"), None).is_err());
+}
+
+/// A page using Helvetica (/F1) and Helvetica-Bold (/F2).
+fn two_font_pdf(name: &str, content: &str) -> PathBuf {
+    let path = make_pdf(name, content, 0);
+    let mut doc = Document::load(&path).unwrap();
+    let page = *doc.get_pages().values().next().unwrap();
+    let bold = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica-Bold", "Encoding" => "WinAnsiEncoding" });
+    let res = doc.get_dictionary_mut(page).unwrap().get_mut(b"Resources").unwrap().as_dict_mut().unwrap();
+    res.get_mut(b"Font").unwrap().as_dict_mut().unwrap().set("F2", bold);
+    doc.save(&path).unwrap();
+    path
+}
+
+#[test]
+fn regular_expressions_and_styles_are_found_and_replaced() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = two_font_pdf(
+        "find-styles.pdf",
+        "BT /F1 12 Tf 72 700 Td (Invoice dated 2024-05-17, due 2024-06-30.) Tj ET BT /F2 12 Tf 72 680 Td (Important:) Tj /F1 12 Tf ( read the terms, the whole terms.) Tj ET",
+    );
+    // Regular expression with groups in the replacement.
+    let opts = FindOptions { regex: true, ..Default::default() };
+    let found = find_text(&input, None, r"(\d{4})-(\d{2})-(\d{2})", opts, None).unwrap();
+    assert_eq!(found.iter().map(|m| m.found.as_str()).collect::<Vec<_>>(), vec!["2024-05-17", "2024-06-30"]);
+    let out = tmp("find-regex.pdf");
+    let (n, _) = find_replace(&input, None, r"(\d{4})-(\d{2})-(\d{2})", "$3/$2/$1", opts, &out, None).unwrap();
+    assert_eq!(n, 2);
+    let words = texts(&text_items(&out, None, 0, None).unwrap()).join(" ");
+    assert!(words.contains("Invoice dated 17/05/2024, due 30/06/2024."), "{words}");
+
+    // By look: all bold text, and a word only where it is not bold.
+    let bold = StyleFilter { bold: Some(true), ..Default::default() };
+    let found = find_text_with(&input, None, "", FindOptions::default(), &bold, None).unwrap();
+    assert_eq!(found.iter().map(|m| m.found.as_str()).collect::<Vec<_>>(), vec!["Important:"]);
+    let regular = StyleFilter { bold: Some(false), font: Some("Helvetica".into()), ..Default::default() };
+    assert_eq!(find_text_with(&input, None, "Important", FindOptions::default(), &regular, None).unwrap().len(), 0);
+    assert_eq!(find_text_with(&input, None, "terms", FindOptions::default(), &regular, None).unwrap().len(), 2);
+    let big = StyleFilter { min_size: Some(14.0), ..Default::default() };
+    assert!(find_text_with(&input, None, "terms", FindOptions::default(), &big, None).unwrap().is_empty());
+
+    // Replacing with a look of its own: only the new words are bold and red.
+    let matches = find_text(&input, None, "whole terms", FindOptions::default(), None).unwrap();
+    let out = tmp("find-styled.pdf");
+    let change = StyleChange { bold: Some(true), color: Some([200, 0, 0]), ..Default::default() };
+    replace_matches_styled(&input, None, &matches, "full conditions", &change, &out, None).unwrap();
+    let items = text_items(&out, None, 0, None).unwrap();
+    let all = texts(&items).join("|");
+    assert!(all.contains("full conditions"), "{all}");
+    let new = items.iter().find(|i| i.text.contains("full conditions")).unwrap();
+    assert!(new.bold && new.color == [200, 0, 0] && !new.text.contains("read"), "{new:?}");
+    let rest = items.iter().find(|i| i.text.contains("read the terms")).unwrap();
+    assert!(!rest.bold && rest.color == [0, 0, 0], "{rest:?}");
+    // On one line, in order, without overlapping.
+    assert!((new.baseline - rest.baseline).abs() < 0.002 && new.x >= rest.x + rest.w - 0.002, "{rest:?} {new:?}");
+}
+
+#[test]
+fn spelling_is_checked_with_dictionaries() {
+    if !pdfium_available() || !pdf2word_core::edit::dictionaries().iter().any(|(n, _)| n.starts_with("en")) {
+        return;
+    }
+    let input = make_pdf("spelling.pdf", "BT /F1 12 Tf 72 700 Td (This sentense has a mispelled word, but NASA and iPhone are fine.) Tj ET", 0);
+    let report = spell_check(&input, None, None, &[], None).unwrap();
+    let words: Vec<&str> = report.misspellings.iter().map(|m| m.found.found.as_str()).collect();
+    assert_eq!(words, vec!["sentense", "mispelled"]);
+    assert!(report.misspellings[0].suggestions.iter().any(|s| s == "sentence"), "{:?}", report.misspellings[0].suggestions);
+    assert!(report.misspellings[1].suggestions.iter().any(|s| s == "misspelled"));
+    // Ignored words, and a fix applied with the match.
+    let report = spell_check(&input, None, None, &["Sentense".into()], None).unwrap();
+    assert_eq!(report.misspellings.len(), 1);
+    let out = tmp("spelling-fixed.pdf");
+    let m = &report.misspellings[0];
+    pdf2word_core::edit::replace_matches(&input, None, std::slice::from_ref(&m.found), &m.suggestions[0], &out, None).unwrap();
+    assert!(texts(&text_items(&out, None, 0, None).unwrap()).join(" ").contains("a misspelled word"));
+}
+
+#[test]
+fn edit_history_keeps_only_what_each_edit_added() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = fixture("report.pdf");
+    let dir = tmp("history");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut h = pdf2word_core::edit::History::new(&input, &dir);
+    let size = std::fs::metadata(&input).unwrap().len();
+    let mut texts_after = Vec::new();
+    for (i, word) in ["Annual", "Yearly", "Biennial"].iter().enumerate() {
+        let out = tmp(&format!("history-step{i}.pdf"));
+        let prev = h.current();
+        let found = find_text(&prev, None, if i == 0 { "Quarterly" } else { ["Annual", "Yearly"][i - 1] }, FindOptions::default(), None).unwrap();
+        pdf2word_core::edit::replace_matches(&prev, None, &found, word, &out, None).unwrap();
+        let cur = h.commit(&out).unwrap();
+        texts_after.push(texts(&text_items(&cur, None, 0, None).unwrap()).join(" "));
+    }
+    // Three versions: the current file and the bytes each edit appended,
+    // no copies of earlier versions.
+    let cur = std::fs::metadata(h.current()).unwrap().len();
+    assert_eq!(h.disk_usage(), cur + (cur - size), "{size}-byte original");
+    h.undo().unwrap();
+    assert_eq!(texts(&text_items(&h.current(), None, 0, None).unwrap()).join(" "), texts_after[1]);
+    h.undo().unwrap();
+    h.redo().unwrap();
+    assert_eq!(texts(&text_items(&h.current(), None, 0, None).unwrap()).join(" "), texts_after[1]);
+    h.clear();
+}
+
+/// Applies `edits` and checks that nothing else on the pages changed.
+fn assert_clean_edit(name: &str, input: &Path, edits: Vec<TextEdit>) {
+    let out = tmp(&format!("quality-{name}.pdf"));
+    apply_edits(input, None, &edits, &out, None).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+    let q = check_edits(input, &out, None, &edits, None).unwrap();
+    for p in &q.pages {
+        assert!(p.unexpected.is_empty() && p.text_moved.is_empty(), "{name}: page {} changed outside the edit: {:?} moved {:?}", p.page + 1, p.unexpected, p.text_moved);
+    }
+    assert!(q.score >= 99.9, "{name}: score {}", q.score);
+    assert!(q.pages.iter().any(|p| !p.changed.is_empty()), "{name}: nothing changed {q:?} {}", out.display());
+}
+
+#[test]
+fn edits_change_nothing_outside_their_place() {
+    if !pdfium_available() {
+        return;
+    }
+    let content = "BT /F1 12 Tf 72 700 Td 14 TL (The first paragraph has a line) Tj T* (that continues on a second line) Tj T* (and ends on a third line.) Tj 0 -28 Td (The second paragraph starts here) Tj T* (and ends here.) Tj ET BT /F1 10 Tf 400 700 Td (Side note) Tj ET BT /F1 9 Tf 72 100 Td (Footer text) Tj ET";
+    let input = make_pdf("quality.pdf", content, 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let it = |t: &str| item(&pt.items, t).objects.clone();
+    assert_clean_edit("replace", &input, vec![TextEdit::Replace { page: 0, objects: it("and ends here."), text: "and ends right here.".into(), fit: false }]);
+    assert_clean_edit("delete", &input, vec![TextEdit::Delete { page: 0, objects: it("Side note") }]);
+    assert_clean_edit("restyle", &input, vec![TextEdit::Restyle { page: 0, objects: it("Footer text"), text: None, change: StyleChange { bold: Some(true), color: Some([200, 0, 0]), ..Default::default() }, fit: false }]);
+    assert_clean_edit("insert", &input, vec![TextEdit::Insert { page: 0, x: 0.12, y: 0.5, text: "Inserted".into(), size: 12.0, color: [0, 0, 0], style: NewTextStyle::default() }]);
+    assert_clean_edit("redact", &input, vec![TextEdit::Redact { page: 0, x: 0.64, y: 0.1, w: 0.2, h: 0.04, fill: None }]);
+    let objects = para_objects(&pt, "The first");
+    let text = "The first paragraph, rewritten to be quite a bit longer than it was, so that it needs more lines and pushes the next one down.".to_string();
+    assert_clean_edit("paragraph", &input, vec![TextEdit::Paragraph { page: 0, objects, text, fit: false, push_down: true, flow: false, spans: Vec::new(), format: Default::default() }]);
+    let form = form_pdf("quality-form-in.pdf");
+    assert_clean_edit("form", &form, vec![TextEdit::AnnotationText { page: 0, annot: 0, text: "New name".into() }]);
+
+    // A change the edits do not account for is caught.
+    let out = tmp("quality-sneaky.pdf");
+    let moved = TextEdit::Move { page: 0, objects: it("Side note"), dx: 0.0, dy: 0.05 };
+    apply_edits(&input, None, &[moved], &out, None).unwrap();
+    let claimed = [TextEdit::Delete { page: 0, objects: it("Footer text") }];
+    let q = check_edits(&input, &out, None, &claimed, None).unwrap();
+    let p = &q.pages[0];
+    assert!(!p.unexpected.is_empty() && p.text_moved == vec!["Side note".to_string()] && q.score < 90.0, "{q:?}");
+    // The unexpected area is where the note was and went.
+    assert!(p.unexpected.iter().any(|r| r[0] < 400.0 / 612.0 + 0.02 && r[0] + r[2] > 400.0 / 612.0), "{:?}", p.unexpected);
+}
+
+#[test]
+fn text_boxes_wrap_inside_their_width() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = make_pdf("box.pdf", "BT /F1 12 Tf 72 700 Td (Heading) Tj ET", 0);
+    let text = "A text box wraps its words onto as many lines as it needs.\nA new line starts a new paragraph.".to_string();
+    let style = NewTextStyle { width: Some(0.3), align: Some(Align::Center), ..Default::default() };
+    let edit = TextEdit::Insert { page: 0, x: 0.2, y: 0.3, text, size: 11.0, color: [0, 0, 0], style };
+    assert_clean_edit("box", &input, vec![edit]);
+    let pt = page_text(&tmp("quality-box.pdf"), None, 0, None).unwrap();
+    let lines: Vec<&TextItem> = pt.items.iter().filter(|i| i.text != "Heading").collect();
+    assert!(lines.len() == 3 && lines[2].text.starts_with("A new line"), "{:?}", lines.iter().map(|i| &i.text).collect::<Vec<_>>());
+    for l in &lines {
+        assert!(l.x >= 0.2 - 0.005 && l.x + l.w <= 0.5 + 0.005, "{} at {}..{}", l.text, l.x, l.x + l.w);
+    }
+    // Centred: the short last line sits in the middle of the box.
+    let last = lines.iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    assert!((last.x + last.w / 2.0 - 0.35).abs() < 0.01, "{} at {}", last.text, last.x);
+    let joined: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" ");
+    assert!(joined.contains("wraps its words") || joined.contains("wraps"), "{joined}");
+}
+
+#[test]
+fn spell_check_skips_formulas_with_raised_or_lowered_text() {
+    if !pdfium_available() || pdf2word_core::edit::dictionaries().is_empty() {
+        return;
+    }
+    // "mc" with a raised small 2, "H" "O" around a lowered 2, and a real mistake.
+    let content = "BT /F1 12 Tf 72 700 Td (Energy is E = mc) Tj ET BT /F1 8 Tf 163.5 705 Td (2) Tj ET \
+                   BT /F1 12 Tf 72 680 Td (Water is mostly hyd) Tj ET BT /F1 8 Tf 176.1 677 Td (2) Tj ET \
+                   BT /F1 12 Tf 72 660 Td (You will recieve it soon.) Tj ET";
+    let input = make_pdf("spell-formula.pdf", content, 0);
+    let check = spell_check(&input, None, None, &[], None).unwrap();
+    let words: Vec<&str> = check
+        .misspellings
+        .iter()
+        .map(|m| m.found.found.as_str())
+        .collect();
+    assert!(words.contains(&"recieve"), "{words:?}");
+    assert!(
+        !words.contains(&"mc") && !words.contains(&"hyd"),
+        "{words:?}"
+    );
 }
