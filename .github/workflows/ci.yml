@@ -66,6 +66,16 @@ jobs:
         run: python3 -W ignore tools/eval.py run --bin target/release/pdf2word
       - name: Compare with the baseline
         run: python3 tools/eval.py compare eval/report/results.json eval/baseline.json --tolerance 0.05
+      # Edit quality: a fixed set of edits on every document, each checked
+      # for changes outside the edit and read back (see eval/edit-baseline.json).
+      - name: Edit trials
+        if: always()
+        env:
+          PDFIUM_DYNAMIC_LIB_PATH: ${{ github.workspace }}/pdfium
+        run: python3 tools/eval.py edits --bin target/release/pdf2word
+      - name: Compare the edit trials with the baseline
+        if: always()
+        run: python3 tools/eval.py compare-edits eval/report/edits.json eval/edit-baseline.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

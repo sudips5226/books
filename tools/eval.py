@@ -4,6 +4,8 @@
     python3 tools/eval.py fetch                 # download eval/corpus.json into eval/corpus
     python3 tools/eval.py run --bin target/release/pdf2word [--modes flow,exact] [--only NAME]
     python3 tools/eval.py compare eval/report/results.json eval/baseline.json
+    python3 tools/eval.py edits --bin target/release/pdf2word    # edit trials
+    python3 tools/eval.py compare-edits eval/report/edits.json eval/edit-baseline.json
 
 For every document the PDF is converted, the DOCX is rendered back to PDF with
 LibreOffice, and both are compared:
@@ -316,6 +318,76 @@ def cmd_compare(args):
     sys.exit(1 if problems else 0)
 
 
+def cmd_edits(args):
+    """Edit quality: `pdf2word --edit-trials` on every document (a fixed set of
+    edits, each on a copy), with its score (100 = nothing outside the edit
+    changed) and whether the page reads as the edit meant."""
+    out = Path(args.out)
+    work = out / "edits"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    results = []
+    for d in load_corpus():
+        if args.only and args.only not in d["name"]:
+            continue
+        pdf = doc_path(d)
+        if not pdf.exists():
+            print(f"{d['name']}: missing (run fetch)")
+            continue
+        t0 = time.time()
+        p = subprocess.run([args.bin, "--edit-trials", "-q", "-o", str(work), str(pdf)], capture_output=True, text=True, timeout=600)
+        lines = [json.loads(l) for l in p.stdout.splitlines() if l.startswith("{")]
+        if p.returncode != 0 and not lines:
+            lines = [{"error": (p.stderr.strip().splitlines() or ["failed"])[-1]}]
+        for r in lines:
+            r["name"] = d["name"]
+            r.pop("file", None)
+            results.append(r)
+        trials = [r for r in lines if "edit" in r]
+        passed = sum(r["passed"] for r in trials)
+        note = lines[0].get("skipped") or lines[0].get("error") if lines and not trials else ""
+        print(f"{d['name']:32} {passed}/{len(trials)} passed  {time.time() - t0:5.1f}s  {note or ''}")
+    (out / "edits.json").write_text(json.dumps(results, indent=1, ensure_ascii=False))
+    trials = [r for r in results if "edit" in r]
+    by_edit = {}
+    for r in trials:
+        by_edit.setdefault(r["edit"], []).append(r)
+    md = ["# Edit trials", "", f"{sum(r['passed'] for r in trials)} of {len(trials)} edits passed "
+          f"on {len({r['name'] for r in trials})} documents.", "",
+          "| Edit | Passed | Mean score |", "|---|---|---|"]
+    for e, rs in by_edit.items():
+        md.append(f"| {e} | {sum(r['passed'] for r in rs)}/{len(rs)} | {sum(r['score'] for r in rs) / len(rs):.1f} |")
+    md += ["", "## Fell short", ""]
+    for r in trials:
+        if not r["passed"]:
+            why = r["error"] or "; ".join(r["notes"]) or ("does not read as meant" if not r["text_ok"] else "")
+            md.append(f"* **{r['name']}** {r['edit']} (score {r['score']}): {html.escape(why[:300])}")
+    (out / "edits.md").write_text("\n".join(md) + "\n")
+    print(f"{sum(r['passed'] for r in trials)}/{len(trials)} edit trials passed; report in {out / 'edits.md'}")
+
+
+def cmd_compare_edits(args):
+    key = lambda r: (r["name"], r.get("edit"))
+    cur = {key(r): r for r in json.loads(Path(args.results).read_text()) if "edit" in r}
+    base = {key(r): r for r in json.loads(Path(args.baseline).read_text()) if "edit" in r}
+    problems = []
+    for k, b in base.items():
+        c = cur.get(k)
+        if c is None:
+            problems.append(f"{k}: no longer tried")
+        elif b["passed"] and not c["passed"]:
+            problems.append(f"{k}: now falls short ({c['error'] or '; '.join(c['notes']) or 'does not read as meant'})")
+        elif c["score"] < b["score"] - args.tolerance:
+            problems.append(f"{k}: score {b['score']} → {c['score']}")
+    better = [k for k, c in cur.items() if k in base and c["passed"] and not base[k]["passed"]]
+    print(f"{len(better)} now pass, {len(problems)} regressed")
+    for k in better:
+        print("  FIXED", k)
+    for p in problems:
+        print("  REGRESSION", p)
+    sys.exit(1 if problems else 0)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -330,8 +402,16 @@ def main():
     c.add_argument("results")
     c.add_argument("baseline")
     c.add_argument("--tolerance", type=float, default=0.03)
+    e = sub.add_parser("edits")
+    e.add_argument("--bin", default=str(ROOT / "target" / "release" / "pdf2word"))
+    e.add_argument("--only")
+    e.add_argument("--out", default=str(EVAL / "report"))
+    ce = sub.add_parser("compare-edits")
+    ce.add_argument("results")
+    ce.add_argument("baseline")
+    ce.add_argument("--tolerance", type=float, default=0.5)
     args = ap.parse_args()
-    {"fetch": cmd_fetch, "run": cmd_run, "compare": cmd_compare}[args.cmd](args)
+    {"fetch": cmd_fetch, "run": cmd_run, "compare": cmd_compare, "edits": cmd_edits, "compare-edits": cmd_compare_edits}[args.cmd](args)
 
 
 if __name__ == "__main__":

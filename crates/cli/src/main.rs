@@ -149,6 +149,14 @@ struct Args {
     #[arg(long)]
     spell_check: bool,
 
+    /// Try a fixed set of edits (replace a word, lengthen a line, bold, move,
+    /// delete, insert, footer, highlight, rewrite a paragraph) on each input,
+    /// each on a copy, and print one JSON line per edit with its quality
+    /// score and whether the page reads as meant (nothing is converted).
+    /// The copies go in --output (a directory) or a temporary one.
+    #[arg(long)]
+    edit_trials: bool,
+
     /// With --replace/--fill: render each edited page before and after and
     /// report anything that changed outside the edited text (and text that
     /// moved), with a score; fails when the score is under 99.
@@ -343,6 +351,40 @@ fn check(before: &Path, after: &Path, pw: Option<&str>, edits: &[pdf2word_core::
     Ok(())
 }
 
+fn edit_trials(args: &Args) -> anyhow::Result<()> {
+    let temp = std::env::temp_dir().join(format!("pdf2word-trials-{}", std::process::id()));
+    let work = args.output.clone().unwrap_or_else(|| temp.clone());
+    let mut failed = 0;
+    for input in &args.inputs {
+        let trials = match pdf2word_core::edit::edit_trials(input, args.password.as_deref(), &work, args.pdfium.as_deref()) {
+            Ok(t) => t,
+            Err(e) => {
+                println!("{}", serde_json::json!({ "file": input.display().to_string(), "error": format!("{e:#}") }));
+                failed += 1;
+                continue;
+            }
+        };
+        if trials.is_empty() {
+            println!("{}", serde_json::json!({ "file": input.display().to_string(), "skipped": "no page with enough plain text" }));
+        }
+        for t in &trials {
+            failed += usize::from(!t.passed());
+            println!(
+                "{}",
+                serde_json::json!({ "file": input.display().to_string(), "edit": t.name, "page": t.page + 1, "ok": t.ok, "error": t.error,
+                    "score": (t.score as f64 * 10.0).round() / 10.0, "text_ok": t.text_ok, "passed": t.passed(), "seconds": (t.seconds as f64 * 100.0).round() / 100.0, "notes": t.notes })
+            );
+        }
+    }
+    if args.output.is_none() {
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+    if !args.quiet {
+        log::info!("{failed} edit trial(s) fell short");
+    }
+    Ok(())
+}
+
 fn spell_check(args: &Args) -> anyhow::Result<()> {
     for input in &args.inputs {
         let report = pdf2word_core::edit::spell_check(input, args.password.as_deref(), None, &[], args.pdfium.as_deref())?;
@@ -377,6 +419,9 @@ fn run(args: Args) -> anyhow::Result<()> {
     let page_tools = args.merge || args.split.is_some() || args.extract_pages.is_some() || args.delete_pages.is_some() || !args.rotate.is_empty() || args.page_order.is_some();
     if args.spell_check {
         return spell_check(&args);
+    }
+    if args.edit_trials {
+        return edit_trials(&args);
     }
     if !args.replace.is_empty() || !args.fill.is_empty() || page_tools {
         return pdf_tools(&args);

@@ -548,6 +548,31 @@ python3 tools/eval.py compare eval/report/results.json eval/baseline.json
 The CI runs it on every push and reports drops against `eval/baseline.json`
 (informational, since LibreOffice versions differ between machines).
 
+### Edit quality
+
+`pdf2word --edit-trials file.pdf…` tries a fixed set of everyday edits on
+each file, each on a copy: replace a word, lengthen a line, make it bold,
+move it, delete another, add text below the last line, add a footer,
+highlight the line (underline on PDF/A-1) and rewrite the longest paragraph.
+Each edit is scored with `check_edits` (the page is rendered before and after,
+and anything that changed outside the edited text lowers the score; text
+that moved is listed) and the edited page is read back to see that it says
+what the edit meant (word by word for right-to-left text). It prints one JSON
+line per edit; `edit_trials()` does the same from Rust.
+
+```sh
+python3 tools/eval.py edits --bin target/release/pdf2word   # eval/report/edits.md
+python3 tools/eval.py compare-edits eval/report/edits.json eval/edit-baseline.json
+```
+
+On the corpus and the fixtures 295 of 298 edits pass. The CI reports any
+edit that passed in `eval/edit-baseline.json` and no longer does. Known
+shortfalls: on `google-docs`, PDFium draws the footnotes' letters slightly
+differently once the same font has been drawn as synthetic bold (the file is
+unchanged there; Poppler renders it identically), and `arabic-rotated` has
+runs whose characters PDFium attributes to the wrong text objects, so
+rewriting them is not reliable.
+
 ## Limitations
 
 * **Fonts.** Embedding needs a TrueType font in the PDF with a usable encoding.

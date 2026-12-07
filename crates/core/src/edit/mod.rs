@@ -28,6 +28,7 @@ mod history;
 mod links;
 mod objects;
 mod quality;
+mod trials;
 mod tables;
 mod search;
 mod tags;
@@ -51,6 +52,7 @@ pub use conform::{document_status, DocumentStatus};
 pub use history::History;
 pub use links::{page_links, LinkChange, LinkItem, LinkTarget};
 pub use quality::{check_edits, EditQuality, PageQuality};
+pub use trials::{edit_trials, EditTrial};
 pub use search::{dictionaries, personal_words_path, spell_check, Misspelling, SpellCheck, Speller, StyleFilter};
 pub use tables::{TableCell, TableInfo};
 

@@ -148,6 +148,24 @@ fn rect_of(object: &PdfPageObject) -> Option<[f64; 4]> {
     Some([r.left().value as f64, r.bottom().value as f64, r.right().value as f64, r.top().value as f64])
 }
 
+/// The lam-alef ligature is one glyph that stands for lam then alef. When
+/// PDFium turns a run of Arabic drawn in display order into reading order
+/// it reverses the glyph's two letters as well, so a word like للانتقال
+/// reads لالنتقال; the pair (alef then lam, from one glyph) is put back.
+fn fix_lam_alef(seq: &mut [(char, bool)], boxes: &[[f64; 4]]) {
+    let alef = |c: char| matches!(c, '\u{627}' | '\u{622}' | '\u{623}' | '\u{625}');
+    let same = |a: &[f64; 4], b: &[f64; 4]| a != &[0.0; 4] && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01);
+    let mut i = 0;
+    while i + 1 < seq.len().min(boxes.len()) {
+        if alef(seq[i].0) && seq[i + 1].0 == '\u{644}' && same(&boxes[i], &boxes[i + 1]) {
+            seq.swap(i, i + 1);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+}
+
 pub(crate) fn transform_rect(m: &Mat, r: [f64; 4]) -> [f64; 4] {
     let pts = [apply(m, r[0], r[1]), apply(m, r[2], r[1]), apply(m, r[2], r[3]), apply(m, r[0], r[3])];
     let xs = pts.iter().map(|p| p.0);
@@ -169,13 +187,21 @@ fn visit(tp: &PdfPageText, object: &PdfPageObject, path: ObjPath, to_page: Mat, 
                     if generated && (c == '\r' || c == '\n') {
                         continue;
                     }
-                    // PDFium reports TeX's hyphenation hyphen as U+0002.
-                    let c = if c == '\u{2}' { '-' } else { c };
+                    // PDFium reports TeX's hyphenation hyphen as U+0002;
+                    // other control characters are glyphs without a
+                    // character (often the space of a subset font).
+                    let c = match c {
+                        '\u{2}' => '-',
+                        '\t' => c,
+                        c if c.is_control() => ' ',
+                        c => c,
+                    };
                     seq.push((c, generated));
                     let b = ch.loose_bounds().ok().map(|r| [r.left().value as f64, r.bottom().value as f64, r.right().value as f64, r.top().value as f64]);
                     boxes.push(b.unwrap_or([0.0; 4]));
                 }
             }
+            fix_lam_alef(&mut seq, &boxes);
             let font = t.font();
             let name = font.name();
             let info = crate::fonts::analyse_font_name(&name);
@@ -690,4 +716,22 @@ pub(crate) fn make_para(lines: &[Line], g: Vec<usize>, geoms: &[RunGeom], texts:
         src.pop();
     }
     Para { lines: g, align, left, right, top, bottom, text, src, hyphens, role: None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lam_alef_from_one_glyph_reads_lam_then_alef() {
+        let b = [1.0, 2.0, 3.0, 4.0];
+        let o = [5.0, 2.0, 6.0, 4.0];
+        let mut seq: Vec<(char, bool)> = "\u{644}\u{627}\u{644}".chars().map(|c| (c, false)).collect();
+        fix_lam_alef(&mut seq, &[o, b, b]);
+        assert_eq!(seq.iter().map(|c| c.0).collect::<String>(), "\u{644}\u{644}\u{627}");
+        // Separate glyphs are left as they are.
+        let mut seq: Vec<(char, bool)> = "\u{627}\u{644}".chars().map(|c| (c, false)).collect();
+        fix_lam_alef(&mut seq, &[o, b]);
+        assert_eq!(seq.iter().map(|c| c.0).collect::<String>(), "\u{627}\u{644}");
+    }
 }

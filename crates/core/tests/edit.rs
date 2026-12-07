@@ -2129,3 +2129,19 @@ fn markup_follows_text_on_turned_pages() {
     let blue = (0..20).map(|k| page_pixel(&out, hello.x + hello.w * (k as f32 + 0.5) / 20.0, hello.y + hello.h * 0.92)).filter(|p| p[2] > 150 && p[0] < 120).count();
     assert!(blue > 10, "{blue} blue samples");
 }
+
+#[test]
+fn edit_trials_pass_on_fixtures() {
+    if !pdfium_available() {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for name in ["report.pdf", "twocol.pdf", "rtl-office.pdf", "rotated.pdf"] {
+        let work = tmp(&format!("trials-{name}"));
+        let trials = pdf2word_core::edit::edit_trials(&dir.join(name), None, &work, None).unwrap();
+        assert!(trials.len() >= 8, "{name}: {} trials", trials.len());
+        for t in &trials {
+            assert!(t.passed(), "{name} {}: score {} text_ok {} {} {:?}", t.name, t.score, t.text_ok, t.error, t.notes);
+        }
+    }
+}
