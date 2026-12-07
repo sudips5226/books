@@ -2028,3 +2028,104 @@ fn page_numbers_bates_numbers_and_watermarks() {
     let f = items.iter().find(|i| i.text.trim() == "Page 1").unwrap_or_else(|| panic!("{:?}", texts(&items)));
     assert!(((f.x + f.w) - (1.0 - 36.0 / 792.0)).abs() < 0.01 && ((f.y + f.h) - (1.0 - 36.0 / 612.0)).abs() < 0.01 && f.w > f.h, "{f:?}");
 }
+
+#[test]
+fn comments_are_added_answered_marked_summarised_and_removed() {
+    use pdf2word_core::edit::{comment_summary, page_comments, CommentChange, CommentKind, MarkupKind, ReviewState};
+    if !pdfium_available() {
+        return;
+    }
+    let input = make_pdf("comments.pdf", LINES, 0);
+    let items = text_items(&input, None, 0, None).unwrap();
+    let hello = items.iter().find(|i| i.text.contains("Hello")).unwrap().clone();
+    let second = items.iter().find(|i| i.text.contains("Second")).unwrap().clone();
+    let c = |change| TextEdit::Comment { page: 0, change };
+    let step1 = tmp("comments-1.pdf");
+    apply_edits(
+        &input,
+        None,
+        &[
+            c(CommentChange::Note { x: 0.6, y: 0.1, text: "Check this figure".into(), author: "Ann".into(), color: [255, 220, 0] }),
+            c(CommentChange::Markup { kind: MarkupKind::Highlight, boxes: vec![[hello.x, hello.y, hello.w, hello.h]], text: "Nice".into(), author: "Bob".into(), color: [255, 230, 0] }),
+            c(CommentChange::Markup { kind: MarkupKind::StrikeOut, boxes: vec![[second.x, second.y, second.w, second.h]], text: String::new(), author: "Bob".into(), color: [220, 0, 0] }),
+        ],
+        &step1,
+        None,
+    )
+    .unwrap();
+    let list = page_comments(&step1, None, Some(0)).unwrap();
+    assert_eq!(list.len(), 3, "{list:?}");
+    let note = list.iter().find(|c| c.kind == CommentKind::Note).unwrap();
+    assert_eq!((note.author.as_str(), note.text.as_str()), ("Ann", "Check this figure"));
+    assert!((note.x - 0.6).abs() < 0.002 && (note.y - 0.1).abs() < 0.002, "{note:?}");
+    assert!(!note.modified.is_empty());
+    let hl = list.iter().find(|c| c.kind == CommentKind::Highlight).unwrap();
+    assert!((hl.x - hello.x).abs() < 0.01 && (hl.y - hello.y).abs() < 0.01, "{hl:?} {hello:?}");
+    // The highlight shows under the words; the text is still there.
+    let yellow = (0..20).map(|k| page_pixel(&step1, hello.x + hello.w * (k as f32 + 0.5) / 20.0, hello.y + hello.h * 0.15)).filter(|p| p[0] > 200 && p[1] > 180 && p[2] < 120).count();
+    assert!(yellow > 5, "{yellow} yellow samples");
+    assert!(text_items(&step1, None, 0, None).unwrap().iter().any(|i| i.text.contains("Hello")));
+    // The strike-out is drawn through the middle of the line.
+    let red = (0..20).map(|k| page_pixel(&step1, second.x + second.w * (k as f32 + 0.5) / 20.0, second.y + second.h * 0.55)).filter(|p| p[0] > 150 && p[1] < 100).count();
+    assert!(red > 0, "the line is struck out");
+
+    let (note_i, hl_i) = (note.annot, hl.annot);
+    let step2 = tmp("comments-2.pdf");
+    apply_edits(
+        &step1,
+        None,
+        &[
+            c(CommentChange::Reply { annot: note_i, text: "Fixed in the next draft".into(), author: "Cal".into() }),
+            c(CommentChange::State { annot: note_i, state: ReviewState::Accepted, author: "Ann".into() }),
+            c(CommentChange::Text { annot: hl_i, text: "Very nice".into() }),
+            c(CommentChange::Color { annot: hl_i, color: [120, 220, 255] }),
+        ],
+        &step2,
+        None,
+    )
+    .unwrap();
+    let list = page_comments(&step2, None, Some(0)).unwrap();
+    let note = list.iter().find(|c| c.annot == note_i).unwrap();
+    assert_eq!(note.state, Some((ReviewState::Accepted, "Ann".into())));
+    let reply = list.iter().find(|c| c.reply_to == Some(note_i)).unwrap();
+    assert_eq!((reply.author.as_str(), reply.text.as_str()), ("Cal", "Fixed in the next draft"));
+    let hl = list.iter().find(|c| c.annot == hl_i).unwrap();
+    assert_eq!((hl.text.as_str(), hl.color), ("Very nice", Some([120, 220, 255])));
+    let blue = (0..20).map(|k| page_pixel(&step2, hello.x + hello.w * (k as f32 + 0.5) / 20.0, hello.y + hello.h * 0.15)).filter(|p| p[2] > 200 && p[0] < 180).count();
+    assert!(blue > 5, "the highlight is recoloured");
+
+    let summary = comment_summary(&step2, None).unwrap();
+    for want in ["3 comments", "Page 1", "Note — Ann", "[Accepted by Ann]", "Check this figure", "↳ Cal", "Fixed in the next draft", "Highlight — Bob", "Very nice", "Strike-out — Bob"] {
+        assert!(summary.contains(want), "{want} in:\n{summary}");
+    }
+
+    // Removing the note takes its answer, state and pop-up with it.
+    let step3 = tmp("comments-3.pdf");
+    apply_edits(&step2, None, &[c(CommentChange::Delete { annot: note_i })], &step3, None).unwrap();
+    let list = page_comments(&step3, None, Some(0)).unwrap();
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert!(list.iter().all(|c| c.kind != CommentKind::Note && c.reply_to.is_none()));
+    let doc = lopdf::Document::load(&step3).unwrap();
+    let page = doc.get_pages().into_values().next().unwrap();
+    let annots = doc.get_dictionary(page).unwrap().get(b"Annots").unwrap().as_array().unwrap().len();
+    assert_eq!(annots, 2, "no pop-up is left behind");
+}
+
+#[test]
+fn markup_follows_text_on_turned_pages() {
+    use pdf2word_core::edit::{page_comments, CommentChange, MarkupKind};
+    if !pdfium_available() {
+        return;
+    }
+    let input = make_pdf("comments-rot.pdf", LINES, 90);
+    let items = text_items(&input, None, 0, None).unwrap();
+    let hello = items.iter().find(|i| i.text.contains("Hello")).unwrap().clone();
+    let out = tmp("comments-rot-out.pdf");
+    let change = CommentChange::Markup { kind: MarkupKind::Underline, boxes: vec![[hello.x, hello.y, hello.w, hello.h]], text: String::new(), author: String::new(), color: [0, 0, 255] };
+    apply_edits(&input, None, &[TextEdit::Comment { page: 0, change }], &out, None).unwrap();
+    let c = &page_comments(&out, None, Some(0)).unwrap()[0];
+    assert!((c.x - hello.x).abs() < 0.01 && (c.y - hello.y).abs() < 0.01 && (c.w - hello.w).abs() < 0.01, "{c:?} {hello:?}");
+    // The underline runs along the bottom of the words as they are shown.
+    let blue = (0..20).map(|k| page_pixel(&out, hello.x + hello.w * (k as f32 + 0.5) / 20.0, hello.y + hello.h * 0.92)).filter(|p| p[2] > 150 && p[0] < 120).count();
+    assert!(blue > 10, "{blue} blue samples");
+}

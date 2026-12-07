@@ -265,6 +265,12 @@ or right of the top and bottom of every page (or of the pages listed), with
 `{page}`, `{pages}`, `{bates}`, `{date}` and `{file}` filled in, Bates numbers
 (prefix, start, digits, suffix; bottom right unless placed) and a big
 see-through watermark, behind the text or over it, at any angle.
+**Comment ▾** adds sticky notes (click where one goes) and highlights,
+underlines, strike-outs or squiggles over the selected lines. Comments show
+on the page; click a note or a badge to edit its text, answer it, mark it
+Accepted, Rejected, Completed or Cancelled, recolour or remove it. The menu
+also lists the page's comments by author, saves a summary of the whole
+document's comments as text, and sets the name comments are signed with.
 While a line is edited, characters its font lacks are named with the font
 that will show them. After each edit the page is compared with how it was, in the background so
 the next edit is not held up: if anything outside the edited text changed,
@@ -370,6 +376,13 @@ start and end of the line are kept as they were too.
   targets (`LinkTarget::Uri`, or `Page` with the spot on it, from /Dest or
   GoTo actions, named destinations included); `TextEdit::Link` adds one
   over a box, sends one elsewhere or removes it (the text stays).
+* **Comments.** `page_comments()` lists notes, marked text, text boxes,
+  drawings and stamps with author, date, colour, the comment each answers and
+  its latest review state; `TextEdit::Comment` adds notes (with a pop-up) and
+  highlights, underlines, strike-outs and squiggles (with quad points and
+  appearances that follow turned pages), answers, sets review states,
+  changes text and colour, and removes a comment with its answers, states and
+  pop-up. `comment_summary()` writes them all out page by page.
 * **Headers, footers and watermarks.** `page_mark_edits()` turns a
   `PageMarks` (three header and three footer texts with `{page}`, `{pages}`,
   `{bates}`, `{date}` and `{file}`, the pages, the first number, `Bates`

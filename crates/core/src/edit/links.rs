@@ -117,20 +117,20 @@ pub(crate) fn apply(doc: &mut lopdf::Document, pages: &[ObjectId], page: usize, 
     Ok(())
 }
 
-fn rect(doc: &lopdf::Document, d: &Dictionary) -> Option<[f64; 4]> {
+pub(super) fn rect(doc: &lopdf::Document, d: &Dictionary) -> Option<[f64; 4]> {
     let a = deref(doc, d.get(b"Rect").ok()?).as_array().ok()?;
     let v: Vec<f64> = a.iter().filter_map(|o| obj_num(doc, o)).collect();
     (v.len() == 4).then(|| [v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3])])
 }
 
-fn annots_array(doc: &lopdf::Document, page_id: ObjectId) -> Option<Vec<Object>> {
+pub(super) fn annots_array(doc: &lopdf::Document, page_id: ObjectId) -> Option<Vec<Object>> {
     let p = doc.get_dictionary(page_id).ok()?;
     deref(doc, p.get(b"Annots").ok()?).as_array().ok().cloned()
 }
 
 /// Changes the page's annotation array where it is kept (in the page or
 /// in an object of its own).
-fn edit_annots(doc: &mut lopdf::Document, page_id: ObjectId, f: impl FnOnce(&mut Vec<Object>)) -> anyhow::Result<()> {
+pub(super) fn edit_annots(doc: &mut lopdf::Document, page_id: ObjectId, f: impl FnOnce(&mut Vec<Object>)) -> anyhow::Result<()> {
     let annots = doc.get_dictionary(page_id)?.get(b"Annots").ok().cloned();
     match annots {
         Some(Object::Reference(id)) => {
@@ -150,7 +150,7 @@ fn edit_annots(doc: &mut lopdf::Document, page_id: ObjectId, f: impl FnOnce(&mut
     Ok(())
 }
 
-fn push_annot(doc: &mut lopdf::Document, page_id: ObjectId, o: Object) -> anyhow::Result<()> {
+pub(super) fn push_annot(doc: &mut lopdf::Document, page_id: ObjectId, o: Object) -> anyhow::Result<()> {
     edit_annots(doc, page_id, |a| a.push(o))
 }
 
@@ -267,13 +267,13 @@ fn named_dest(doc: &lopdf::Document, name: &[u8]) -> Option<Vec<Object>> {
 
 /// The page's visible box and rotation, to go between PDF user space and
 /// fractions of the displayed page.
-struct Geometry {
+pub(super) struct Geometry {
     c: [f64; 4],
     rot: i64,
 }
 
 impl Geometry {
-    fn of(doc: &lopdf::Document, page_id: ObjectId) -> Geometry {
+    pub(super) fn of(doc: &lopdf::Document, page_id: ObjectId) -> Geometry {
         let page = doc.get_dictionary(page_id).ok();
         let inherited = |k: &[u8]| -> Option<Object> {
             let mut cur = page?;
@@ -295,7 +295,7 @@ impl Geometry {
     }
 
     /// User space (left, bottom, right, top) → (x, y, w, h) fractions of the display.
-    fn to_display(&self, r: [f64; 4]) -> (f32, f32, f32, f32) {
+    pub(super) fn to_display(&self, r: [f64; 4]) -> (f32, f32, f32, f32) {
         let c = self.c;
         let (w, h) = (c[2] - c[0], c[3] - c[1]);
         let map = |x: f64, y: f64| -> (f64, f64) {
@@ -310,19 +310,21 @@ impl Geometry {
         (a.0.min(b.0) as f32, a.1.min(b.1) as f32, (a.0 - b.0).abs() as f32, (a.1 - b.1).abs() as f32)
     }
 
-    /// (x, y, w, h) fractions of the display → user space (left, bottom, right, top).
-    fn to_user(&self, b: [f32; 4]) -> [f64; 4] {
+    /// A point (fractions of the display) → user space.
+    pub(super) fn point_to_user(&self, fx: f64, fy: f64) -> (f64, f64) {
         let c = self.c;
         let (w, h) = (c[2] - c[0], c[3] - c[1]);
-        let map = |fx: f64, fy: f64| -> (f64, f64) {
-            match self.rot {
-                90 => (c[0] + fy * w, c[1] + fx * h),
-                180 => (c[2] - fx * w, c[1] + fy * h),
-                270 => (c[2] - fy * w, c[3] - fx * h),
-                _ => (c[0] + fx * w, c[3] - fy * h),
-            }
-        };
-        let (p, q) = (map(b[0] as f64, b[1] as f64), map((b[0] + b[2]) as f64, (b[1] + b[3]) as f64));
+        match self.rot {
+            90 => (c[0] + fy * w, c[1] + fx * h),
+            180 => (c[2] - fx * w, c[1] + fy * h),
+            270 => (c[2] - fy * w, c[3] - fx * h),
+            _ => (c[0] + fx * w, c[3] - fy * h),
+        }
+    }
+
+    /// (x, y, w, h) fractions of the display → user space (left, bottom, right, top).
+    pub(super) fn to_user(&self, b: [f32; 4]) -> [f64; 4] {
+        let (p, q) = (self.point_to_user(b[0] as f64, b[1] as f64), self.point_to_user((b[0] + b[2]) as f64, (b[1] + b[3]) as f64));
         [p.0.min(q.0), p.1.min(q.1), p.0.max(q.0), p.1.max(q.1)]
     }
 }

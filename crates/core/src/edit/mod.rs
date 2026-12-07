@@ -17,6 +17,7 @@
 //! rewrites a file without its earlier revisions.
 
 mod annots;
+mod comments;
 mod compose;
 mod conform;
 mod content;
@@ -45,6 +46,7 @@ use objects::{group_lines, group_lines_of, group_paragraphs, group_runs, page_ob
 
 pub use objects::{Align, ObjPath};
 pub use annots::{annotation_texts, AnnotItem, AnnotKind};
+pub use comments::{comment_summary, page_comments, CommentChange, CommentItem, CommentKind, MarkupKind, ReviewState};
 pub use conform::{document_status, DocumentStatus};
 pub use history::History;
 pub use links::{page_links, LinkChange, LinkItem, LinkTarget};
@@ -422,6 +424,8 @@ pub enum TextEdit {
     InsertShape { page: usize, kind: ShapeKind, x: f32, y: f32, w: f32, h: f32, fill: Option<[u8; 3]>, stroke: Option<[u8; 3]>, line_width: f32 },
     /// Adds, retargets or removes a link ([`page_links`]).
     Link { page: usize, change: LinkChange },
+    /// Adds, answers, marks, recolours or removes a comment ([`page_comments`]).
+    Comment { page: usize, change: CommentChange },
     /// Writes a header, footer or watermark ([`page_mark_edits`] makes them
     /// for a whole document): one line of `text`, `margin` points from the
     /// page's edges, turned `angle` degrees anticlockwise, see-through with
@@ -563,6 +567,7 @@ impl TextEdit {
             | TextEdit::Shape { page, .. }
             | TextEdit::InsertShape { page, .. }
             | TextEdit::Link { page, .. }
+            | TextEdit::Comment { page, .. }
             | TextEdit::Stamp { page, .. } => *page,
             TextEdit::Story { frames, .. } => frames.first().map(|f| f.page).unwrap_or(0),
         }
@@ -1857,7 +1862,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 | TextEdit::Paragraph { objects, .. }
                 | TextEdit::StyledRun { objects, .. }
                 | TextEdit::Cell { objects, .. } => objects,
-                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } | TextEdit::Story { .. } | TextEdit::Shape { .. } | TextEdit::InsertShape { .. } | TextEdit::Link { .. } | TextEdit::Stamp { .. } => &[],
+                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } | TextEdit::Story { .. } | TextEdit::Shape { .. } | TextEdit::InsertShape { .. } | TextEdit::Link { .. } | TextEdit::Comment { .. } | TextEdit::Stamp { .. } => &[],
             };
             for o in objects {
                 if !touched.insert(o.clone()) {
@@ -1900,6 +1905,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 TextEdit::Shape { path, change, .. } => self.shape(&mut plan, &a, path, change)?,
                 TextEdit::InsertShape { kind, x, y, w, h, fill, stroke, line_width, .. } => self.insert_shape(&mut plan, &a, *kind, [*x, *y, *w, *h], *fill, *stroke, *line_width)?,
                 TextEdit::Link { change, .. } => links::apply(&mut self.doc, &self.page_ids, page, change)?,
+                TextEdit::Comment { change, .. } => comments::apply(&mut self.doc, &self.page_ids, page, change, self.pdfa1)?,
                 TextEdit::Stamp { text, place, margin, size, color, style, angle, opacity, behind, .. } => {
                     self.stamp(&mut plan, &a, text, *place, *margin, *size, *color, style, *angle, *opacity, *behind)?
                 }

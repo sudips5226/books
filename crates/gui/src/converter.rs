@@ -69,6 +69,7 @@ pub mod qobject {
         #[qproperty(QString, ocr_engine, cxx_name = "ocrEngine")]
         /// Named text styles (JSON array of `{name, style, format}`), kept in the settings.
         #[qproperty(QString, text_styles, cxx_name = "textStyles")]
+        #[qproperty(QString, comment_author, cxx_name = "commentAuthor")]
         #[qproperty(QString, screenshot_path, cxx_name = "screenshotPath")]
         #[qproperty(bool, auto_convert, cxx_name = "autoConvert")]
         #[qproperty(bool, edit_mode, cxx_name = "editMode")]
@@ -381,6 +382,29 @@ pub mod qobject {
         #[cxx_name = "addLink"]
         fn add_link(self: Pin<&mut Converter>, x: f64, y: f64, w: f64, h: f64, target: &QString);
 
+        /// Adds a sticky note with its corner at (x, y) (fractions of the page).
+        #[qinvokable]
+        #[cxx_name = "addNote"]
+        fn add_note(self: Pin<&mut Converter>, x: f64, y: f64, text: &QString, color: &QString);
+
+        /// Marks text: `kind` "highlight", "underline", "strikeout" or
+        /// "squiggly"; `boxes`: JSON list of `[x, y, w, h]` (one per line).
+        #[qinvokable]
+        #[cxx_name = "markText"]
+        fn mark_text(self: Pin<&mut Converter>, kind: &QString, boxes: &QString, text: &QString, color: &QString);
+
+        /// Changes comment `annot`: JSON `{"text"}`, `{"reply"}`, `{"state":
+        /// "Accepted"|"Rejected"|"Cancelled"|"Completed"|"None"}`, `{"color"}`
+        /// or `{"delete": true}`.
+        #[qinvokable]
+        #[cxx_name = "changeComment"]
+        fn change_comment(self: Pin<&mut Converter>, annot: i32, change: &QString);
+
+        /// Writes a summary of the document's comments to a text file.
+        #[qinvokable]
+        #[cxx_name = "exportComments"]
+        fn export_comments(self: Pin<&mut Converter>, url: &QUrl);
+
         /// Adds headers, footers, page and Bates numbers and a watermark to
         /// the pages. `spec`: JSON `{"header": [left, centre, right],
         /// "footer": [...], "size", "margin", "color", "pages" ("1-3, 7"; empty
@@ -528,6 +552,7 @@ pub struct ConverterRust {
     keep_widths: bool,
     ocr_engine: QString,
     text_styles: QString,
+    comment_author: QString,
     screenshot_path: QString,
     auto_convert: bool,
     edit_mode: bool,
@@ -552,6 +577,7 @@ pub struct ConverterRust {
     annots: Vec<pdf2word_core::edit::AnnotItem>,
     /// Links of the page shown.
     links: Vec<pdf2word_core::edit::LinkItem>,
+    page_comments: Vec<pdf2word_core::edit::CommentItem>,
     /// Notes of the edit shown as a preview (kept when it is applied).
     preview_notes: Vec<String>,
     /// Spell checker for text being typed, loaded on first use.
@@ -702,6 +728,7 @@ impl Default for ConverterRust {
             keep_widths: true,
             ocr_engine: QString::from(&format!("Tesseract {}", pdf2word_core::ocr_version())),
             text_styles: QString::from("[]"),
+            comment_author: QString::from(&std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default()),
             screenshot_path: QString::from(&std::env::var("PDF2WORD_SCREENSHOT").unwrap_or_default()),
             auto_convert: std::env::var_os("PDF2WORD_AUTOCONVERT").is_some(),
             edit_mode: false,
@@ -726,6 +753,7 @@ impl Default for ConverterRust {
             preview_edit: None,
             annots: Vec::new(),
             links: Vec::new(),
+            page_comments: Vec::new(),
             preview_notes: Vec::new(),
             speller: None,
             page_lang: None,
@@ -763,6 +791,7 @@ impl ConverterRust {
             "keepWidths": self.keep_widths,
             "outputFolder": self.output_folder.to_string(),
             "showStructure": self.show_structure,
+            "commentAuthor": self.comment_author.to_string(),
             "textStyles": serde_json::from_str::<Value>(&self.text_styles.to_string()).unwrap_or(json!([])),
         })
     }
@@ -771,6 +800,9 @@ impl ConverterRust {
         let b = |k: &str, d: bool| v.get(k).and_then(Value::as_bool).unwrap_or(d);
         let i = |k: &str, d: i32| v.get(k).and_then(Value::as_i64).map(|x| x as i32).unwrap_or(d);
         let st = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+        if let Some(a) = st("commentAuthor").filter(|a| !a.trim().is_empty()) {
+            self.comment_author = QString::from(&a);
+        }
         if let Some(styles) = v.get("textStyles").filter(|s| s.is_array()) {
             self.text_styles = QString::from(&styles.to_string());
         }
@@ -1340,6 +1372,7 @@ impl qobject::Converter {
             let outlined = if editing && ocr { pdf2word_core::edit::outlined_text(&source, password.as_deref(), (page - 1) as usize, &ocr_language, None).ok() } else { None };
             let annots = if editing { pdf2word_core::edit::annotation_texts(&source, password.as_deref(), Some((page - 1) as usize)).unwrap_or_default() } else { Vec::new() };
             let links = if editing { pdf2word_core::edit::page_links(&source, password.as_deref(), (page - 1) as usize).unwrap_or_default() } else { Vec::new() };
+            let comments = if editing { pdf2word_core::edit::page_comments(&source, password.as_deref(), Some((page - 1) as usize)).unwrap_or_default() } else { Vec::new() };
             let status = if editing { pdf2word_core::edit::document_status(&source, password.as_deref()).ok() } else { None };
             let _ = qt_thread.queue(move |mut obj| {
                 // Ignore stale renders.
@@ -1355,6 +1388,7 @@ impl qobject::Converter {
                     obj.as_mut().rust_mut().outlined = outlined.unwrap_or_default();
                     obj.as_mut().rust_mut().annots = annots;
                     obj.as_mut().rust_mut().links = links;
+                    obj.as_mut().rust_mut().page_comments = comments;
                     obj.as_mut().set_page_text_value(pt);
                 }
                 match result {
@@ -1597,6 +1631,7 @@ impl qobject::Converter {
         self.as_mut().rust_mut().page_text = None;
         self.as_mut().rust_mut().outlined.clear();
         self.as_mut().rust_mut().annots.clear();
+        self.as_mut().rust_mut().page_comments.clear();
     }
 
     /// All runs of the page: its text, then the runs recognised in outlines.
@@ -1676,7 +1711,22 @@ impl qobject::Converter {
                 json!({ "annot": l.annot, "x": l.x, "y": l.y, "w": l.w, "h": l.h, "kind": kind, "label": label })
             })
             .collect();
-        let v = json!({ "w": pt.width, "h": pt.height, "outlined": pt.outlined_shapes, "links": links, "recognised": !self.rust().outlined.is_empty(), "items": items,
+        let comments: Vec<Value> = self
+            .rust()
+            .page_comments
+            .iter()
+            .map(|c| {
+                use pdf2word_core::edit::ReviewState;
+                let state = match &c.state {
+                    Some((st, by)) if *st != ReviewState::None => json!({ "state": format!("{st:?}"), "by": by }),
+                    _ => Value::Null,
+                };
+                let color = c.color.map(|k| format!("#{:02x}{:02x}{:02x}", k[0], k[1], k[2]));
+                json!({ "annot": c.annot, "kind": format!("{:?}", c.kind), "author": c.author, "text": c.text, "date": c.modified,
+                    "x": c.x, "y": c.y, "w": c.w, "h": c.h, "color": color, "replyTo": c.reply_to, "state": state })
+            })
+            .collect();
+        let v = json!({ "w": pt.width, "h": pt.height, "outlined": pt.outlined_shapes, "links": links, "comments": comments, "recognised": !self.rust().outlined.is_empty(), "items": items,
             "paragraphs": paras, "images": images, "shapes": shapes, "tables": tables, "cells": cells, "annots": annots });
         // The page's language, for checking short pieces being typed.
         let sample: String = self.runs().iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
@@ -2635,6 +2685,93 @@ impl qobject::Converter {
         let change = LinkChange::Add { x: x as f32, y: y as f32, w: w as f32, h: h as f32, target };
         let page = self.page_index();
         self.apply("Adding a link", vec![TextEdit::Link { page, change }], false);
+    }
+
+    fn author(&self) -> String {
+        self.comment_author().to_string().trim().to_string()
+    }
+
+    pub fn add_note(self: Pin<&mut Self>, x: f64, y: f64, text: &QString, color: &QString) {
+        use pdf2word_core::edit::{CommentChange, TextEdit};
+        let color = parse_color(&color.to_string()).unwrap_or([255, 210, 0]);
+        let change = CommentChange::Note { x: x as f32, y: y as f32, text: text.to_string(), author: self.author(), color };
+        let page = self.page_index();
+        self.apply("Adding a note", vec![TextEdit::Comment { page, change }], false);
+    }
+
+    pub fn mark_text(mut self: Pin<&mut Self>, kind: &QString, boxes: &QString, text: &QString, color: &QString) {
+        use pdf2word_core::edit::{CommentChange, MarkupKind, TextEdit};
+        let (kind, what, default) = match kind.to_string().as_str() {
+            "underline" => (MarkupKind::Underline, "Underlining", [0, 90, 220]),
+            "strikeout" => (MarkupKind::StrikeOut, "Striking out", [220, 0, 0]),
+            "squiggly" => (MarkupKind::Squiggly, "Marking", [0, 160, 60]),
+            _ => (MarkupKind::Highlight, "Highlighting", [255, 225, 0]),
+        };
+        let v: Value = serde_json::from_str(&boxes.to_string()).unwrap_or(Value::Null);
+        let boxes: Vec<[f32; 4]> = v
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|b| {
+                        let b = b.as_array()?;
+                        let f = |i: usize| b.get(i).and_then(Value::as_f64).map(|x| x as f32);
+                        Some([f(0)?, f(1)?, f(2)?, f(3)?])
+                    })
+                    .filter(|b| b[2] > 0.0 && b[3] > 0.0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if boxes.is_empty() {
+            self.as_mut().set_status(QString::from("Select the lines to mark first"));
+            return;
+        }
+        let color = parse_color(&color.to_string()).unwrap_or(default);
+        let change = CommentChange::Markup { kind, boxes, text: text.to_string(), author: self.author(), color };
+        let page = self.page_index();
+        self.apply(&format!("{what} the text"), vec![TextEdit::Comment { page, change }], false);
+    }
+
+    pub fn change_comment(self: Pin<&mut Self>, annot: i32, change: &QString) {
+        use pdf2word_core::edit::{CommentChange, ReviewState, TextEdit};
+        let Ok(annot) = usize::try_from(annot) else { return };
+        let v: Value = serde_json::from_str(&change.to_string()).unwrap_or(Value::Null);
+        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+        let (change, what) = if v.get("delete").and_then(Value::as_bool) == Some(true) {
+            (CommentChange::Delete { annot }, "Removing the comment")
+        } else if let Some(text) = s("reply") {
+            (CommentChange::Reply { annot, text, author: self.author() }, "Answering the comment")
+        } else if let Some(st) = s("state") {
+            let state = match st.as_str() {
+                "Accepted" => ReviewState::Accepted,
+                "Rejected" => ReviewState::Rejected,
+                "Cancelled" => ReviewState::Cancelled,
+                "Completed" => ReviewState::Completed,
+                _ => ReviewState::None,
+            };
+            (CommentChange::State { annot, state, author: self.author() }, "Marking the comment")
+        } else if let Some(c) = s("color").and_then(|c| parse_color(&c)) {
+            (CommentChange::Color { annot, color: c }, "Recolouring the comment")
+        } else if let Some(text) = s("text") {
+            (CommentChange::Text { annot, text }, "Changing the comment")
+        } else {
+            return;
+        };
+        let page = self.page_index();
+        self.apply(what, vec![TextEdit::Comment { page, change }], false);
+    }
+
+    pub fn export_comments(mut self: Pin<&mut Self>, url: &QUrl) {
+        let Some(mut out) = url_to_path(url) else { return };
+        if out.extension().is_none() {
+            out.set_extension("txt");
+        }
+        let Some(source) = self.selected_source() else { return };
+        let password = opt_string(self.password());
+        let msg = match pdf2word_core::edit::comment_summary(&source, password.as_deref()).and_then(|s| std::fs::write(&out, s).map_err(Into::into)) {
+            Ok(()) => format!("Comments written to {}", out.display()),
+            Err(e) => format!("The comments could not be written: {e}"),
+        };
+        self.as_mut().set_status(QString::from(&msg));
     }
 
     pub fn add_page_marks(mut self: Pin<&mut Self>, spec: &QString) {

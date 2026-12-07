@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::anyhow;
 use pdfium_render::prelude::*;
 
-use super::{annotation_texts, page_text, ImageChange, ObjPath, PageText, ShapeChange, TextEdit};
+use super::{annotation_texts, page_comments, page_text, CommentChange, ImageChange, ObjPath, PageText, ShapeChange, TextEdit};
 
 /// How well the edits of one page kept the rest of it.
 #[derive(Clone, Debug, Default)]
@@ -126,6 +126,17 @@ fn expected_areas(input: &Path, password: Option<&str>, page: usize, pt: &PageTe
             }
             // Links are not drawn.
             TextEdit::Link { .. } => {}
+            TextEdit::Comment { change, .. } => match change {
+                CommentChange::Note { x, y, .. } => out.push([x - 0.01, y - 0.01, 30.0 / pt.width.max(1.0), 32.0 / pt.height.max(1.0)]),
+                CommentChange::Markup { boxes, .. } => out.extend(boxes.iter().map(|b| [b[0] - 0.005, b[1] - 0.005, b[2] + 0.01, b[3] + 0.01])),
+                CommentChange::Color { annot, .. } | CommentChange::Delete { annot } => {
+                    if let Some(c) = page_comments(input, password, Some(page)).ok().and_then(|v| v.into_iter().find(|c| c.annot == *annot)) {
+                        out.push([c.x - 0.005, c.y - 0.005, c.w + 0.01, c.h + 0.01]);
+                    }
+                }
+                // Answers, states and text are not drawn.
+                CommentChange::Reply { .. } | CommentChange::State { .. } | CommentChange::Text { .. } => {}
+            },
             TextEdit::Stamp { .. } => out.push([0.0, 0.0, 1.0, 1.0]),
             TextEdit::InsertShape { x, y, w, h, line_width, .. } => {
                 let m = 0.01 + line_width / pt.width.max(1.0) * 4.0;

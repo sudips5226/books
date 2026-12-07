@@ -30,6 +30,41 @@ ApplicationWindow {
     // the next drag draws ("" for none), with these colours and width.
     property bool shapeMode: false
     property string drawShape: ""
+    // Click the page to put a sticky note there.
+    property bool noteMode: false
+    readonly property var comments: pageText.comments || []
+    // Comments that answer no other (answers are shown inside them).
+    readonly property var topComments: comments.filter(function (c) { return c.replyTo === null || c.replyTo === undefined })
+    // The selected lines' boxes (in paragraph mode, the lines in the
+    // selected paragraphs), for marking text.
+    function selectedLineBoxes() {
+        var sel = editIndex >= 0 ? [editIndex] : selection
+        var out = []
+        for (var k = 0; k < sel.length; k++) {
+            if (!paragraphMode) {
+                var t = textItems[sel[k]]
+                if (t) out.push([t.x, t.y, t.w, t.h])
+                continue
+            }
+            var p = paragraphs[sel[k]]
+            if (!p) continue
+            for (var i = 0; i < textItems.length; i++) {
+                var l = textItems[i], cx = l.x + l.w / 2, cy = l.y + l.h / 2
+                if (!l.outlined && cx >= p.x && cx <= p.x + p.w && cy >= p.y && cy <= p.y + p.h) out.push([l.x, l.y, l.w, l.h])
+            }
+        }
+        return out
+    }
+    function markSelection(kind) {
+        var boxes = selectedLineBoxes()
+        closeEditor(true)
+        conv.markText(kind, JSON.stringify(boxes), "", "")
+        selection = []
+    }
+    function kindName(k) {
+        return ({ Note: "Note", Highlight: "Highlight", Underline: "Underline", StrikeOut: "Strike-out", Squiggly: "Squiggle",
+                  FreeText: "Text box", Drawing: "Drawing", Stamp: "Stamp", Other: "Comment" })[k] || k
+    }
     property string shapeFill: ""
     property string shapeStroke: "#1f4e79"
     property real shapeWidth: 1.5
@@ -454,6 +489,208 @@ ApplicationWindow {
         defaultSuffix: "pdf"
         nameFilters: ["PDF documents (*.pdf)"]
         onAccepted: conv.saveEditedPdf(selectedFile)
+    }
+
+    // A new sticky note.
+    Dialog {
+        id: noteDialog
+        property real px: 0
+        property real py: 0
+        property string pickedColor: "#ffd966"
+        title: "Add a note"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 80, 420)
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onOpened: { noteText.text = ""; noteText.forceActiveFocus() }
+        onAccepted: conv.addNote(px, py, noteText.text, pickedColor)
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 8
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 110
+                TextArea { id: noteText; wrapMode: TextArea.Wrap; placeholderText: "Your note" }
+            }
+            Row {
+                spacing: 4
+                Repeater {
+                    model: ["#ffd966", "#f4a6a6", "#a8d5a2", "#9fc5e8", "#d5a6e8"]
+                    delegate: Rectangle {
+                        required property string modelData
+                        width: 18; height: 18; radius: 9
+                        color: modelData
+                        border.color: noteDialog.pickedColor === modelData ? window.accent : "#999999"
+                        border.width: noteDialog.pickedColor === modelData ? 3 : 1
+                        MouseArea { anchors.fill: parent; onClicked: noteDialog.pickedColor = parent.modelData }
+                    }
+                }
+            }
+            Label { text: "By " + (conv.commentAuthor || "an unnamed author"); color: window.subtle }
+        }
+    }
+
+    // One comment: its text, answers and state; answer, mark, recolour or remove it.
+    Popup {
+        id: commentPopup
+        property var comment: ({})
+        readonly property var answers: window.comments.filter(function (r) { return r.replyTo === commentPopup.comment.annot })
+        function show(c) { comment = c; commentText.text = c.text || ""; replyField.text = ""; open() }
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 80, 460)
+        padding: 14
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 8
+            Label {
+                font.bold: true
+                text: window.kindName(commentPopup.comment.kind) + " — " + (commentPopup.comment.author || "Unknown") + (commentPopup.comment.date ? ", " + commentPopup.comment.date : "")
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+            }
+            Label {
+                visible: !!commentPopup.comment.state
+                text: commentPopup.comment.state ? commentPopup.comment.state.state + (commentPopup.comment.state.by ? " by " + commentPopup.comment.state.by : "") : ""
+                color: window.subtle
+            }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 80
+                TextArea {
+                    id: commentText
+                    wrapMode: TextArea.Wrap
+                    readOnly: commentPopup.comment.kind === "FreeText"
+                    placeholderText: "No text"
+                }
+            }
+            Button {
+                text: "Save the text"
+                visible: commentText.text !== (commentPopup.comment.text || "") && !commentText.readOnly
+                onClicked: { conv.changeComment(commentPopup.comment.annot, JSON.stringify({ text: commentText.text })); commentPopup.close() }
+            }
+            Repeater {
+                model: commentPopup.answers
+                delegate: Label {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: "↳ <b>" + (modelData.author || "Unknown") + "</b>" + (modelData.date ? " (" + modelData.date + ")" : "") + ": " + modelData.text
+                    textFormat: Text.StyledText
+                }
+            }
+            RowLayout {
+                TextField { id: replyField; Layout.fillWidth: true; placeholderText: "Answer…"; onAccepted: replyButton.clicked() }
+                Button {
+                    id: replyButton
+                    text: "Answer"
+                    enabled: replyField.text.trim().length > 0
+                    onClicked: { conv.changeComment(commentPopup.comment.annot, JSON.stringify({ reply: replyField.text })); commentPopup.close() }
+                }
+            }
+            RowLayout {
+                Label { text: "Status" }
+                Repeater {
+                    model: ["Accepted", "Rejected", "Completed", "Cancelled", "None"]
+                    delegate: Button {
+                        required property string modelData
+                        text: modelData === "None" ? "Clear" : modelData
+                        flat: true
+                        onClicked: { conv.changeComment(commentPopup.comment.annot, JSON.stringify({ state: modelData })); commentPopup.close() }
+                    }
+                }
+            }
+            RowLayout {
+                visible: ["Note", "Highlight", "Underline", "StrikeOut", "Squiggly"].indexOf(commentPopup.comment.kind) >= 0
+                Label { text: "Colour" }
+                Repeater {
+                    model: ["#ffd966", "#ffe100", "#f4a6a6", "#a8d5a2", "#9fc5e8", "#c00000", "#1f4e9c"]
+                    delegate: Rectangle {
+                        required property string modelData
+                        width: 18; height: 18; radius: 9
+                        color: modelData
+                        border.color: commentPopup.comment.color === modelData ? window.accent : "#999999"
+                        border.width: commentPopup.comment.color === modelData ? 3 : 1
+                        MouseArea { anchors.fill: parent; onClicked: { conv.changeComment(commentPopup.comment.annot, JSON.stringify({ color: parent.modelData })); commentPopup.close() } }
+                    }
+                }
+            }
+            RowLayout {
+                Button { text: "Remove the comment"; onClicked: { conv.changeComment(commentPopup.comment.annot, JSON.stringify({ delete: true })); commentPopup.close() } }
+                Item { Layout.fillWidth: true }
+                Button { text: "Close"; onClicked: commentPopup.close() }
+            }
+        }
+    }
+
+    // The page's comments, by author.
+    Dialog {
+        id: commentsDialog
+        title: "Comments on page " + conv.previewPage
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 80, 520)
+        height: Math.min(window.height - 80, 520)
+        standardButtons: Dialog.Close
+        readonly property var authors: {
+            var a = []
+            for (var i = 0; i < window.topComments.length; i++) {
+                var n = window.topComments[i].author || "Unknown"
+                if (a.indexOf(n) < 0) a.push(n)
+            }
+            return ["Everyone"].concat(a)
+        }
+        readonly property var shown: window.topComments.filter(function (c) {
+            return commentAuthorFilter.currentIndex <= 0 || (c.author || "Unknown") === commentAuthorFilter.currentText
+        })
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 8
+            RowLayout {
+                Label { text: "From" }
+                ComboBox { id: commentAuthorFilter; model: commentsDialog.authors; Layout.fillWidth: true }
+            }
+            Label { visible: commentsDialog.shown.length === 0; text: "No comments"; color: window.subtle }
+            ListView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                model: commentsDialog.shown
+                ScrollBar.vertical: ScrollBar {}
+                delegate: ItemDelegate {
+                    required property var modelData
+                    width: ListView.view.width
+                    onClicked: { commentsDialog.close(); commentPopup.show(modelData) }
+                    contentItem: ColumnLayout {
+                        spacing: 2
+                        Label {
+                            text: "<b>" + window.kindName(modelData.kind) + "</b> — " + (modelData.author || "Unknown") + (modelData.date ? ", " + modelData.date : "") + (modelData.state ? "  [" + modelData.state.state + "]" : "")
+                            textFormat: Text.StyledText
+                        }
+                        Label { visible: !!modelData.text; text: modelData.text; elide: Text.ElideRight; Layout.fillWidth: true; color: window.subtle }
+                    }
+                }
+            }
+        }
+    }
+    FileDialog {
+        id: commentExportDialog
+        title: "Save the comments as"
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: "txt"
+        nameFilters: ["Text files (*.txt)"]
+        onAccepted: conv.exportComments(selectedFile)
+    }
+    Dialog {
+        id: authorDialog
+        title: "Your name on comments"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 80, 380)
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onOpened: { authorField.text = conv.commentAuthor; authorField.selectAll(); authorField.forceActiveFocus() }
+        onAccepted: { conv.commentAuthor = authorField.text.trim(); conv.saveSettings() }
+        TextField { id: authorField; anchors.left: parent.left; anchors.right: parent.right; onAccepted: authorDialog.accept() }
     }
 
     // Where a link goes: a page number, or a web or e-mail address.
@@ -1925,6 +2162,63 @@ ApplicationWindow {
                         }
                     }
 
+                    // Comments: notes as a small sheet, marked text as a faint box; click to open.
+                    Repeater {
+                        model: conv.editMode && preview.status === Image.Ready ? window.topComments : []
+                        delegate: Rectangle {
+                            id: cm
+                            required property var modelData
+                            readonly property bool note: modelData.kind === "Note"
+                            readonly property int answers: window.comments.filter(function (r) { return r.replyTo === cm.modelData.annot }).length
+                            x: editOverlay.x + modelData.x * editOverlay.width
+                            y: editOverlay.y + modelData.y * editOverlay.height
+                            width: Math.max(6, modelData.w * editOverlay.width)
+                            height: Math.max(6, modelData.h * editOverlay.height)
+                            z: 13
+                            color: "transparent"
+                            border.color: cmArea.containsMouse ? "#ef6c00" : (note ? "transparent" : Qt.alpha("#ef6c00", 0.5))
+                            border.width: 1
+                            MouseArea {
+                                id: cmArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                acceptedButtons: cm.note ? Qt.LeftButton : Qt.NoButton
+                                onClicked: commentPopup.show(cm.modelData)
+                            }
+                            // Marked text keeps its lines clickable; the badge opens the comment.
+                            Rectangle {
+                                visible: !cm.note
+                                width: 16; height: 16; radius: 8
+                                x: parent.width - 8; y: -8
+                                color: cmBadge.containsMouse ? "#e65100" : "#ef6c00"
+                                Text { anchors.centerIn: parent; text: cm.answers > 0 ? String(cm.answers) : "✎"; font.pixelSize: 9; color: "white" }
+                                MouseArea { id: cmBadge; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: commentPopup.show(cm.modelData) }
+                            }
+                            ToolTip.text: (cm.modelData.author || "Unknown") + ": " + (cm.modelData.text || window.kindName(cm.modelData.kind))
+                            ToolTip.visible: cmArea.containsMouse || cmBadge.containsMouse
+                            ToolTip.delay: 300
+                        }
+                    }
+
+                    // Placing a note: click where it goes.
+                    MouseArea {
+                        visible: conv.editMode && window.noteMode && preview.status === Image.Ready
+                        x: editOverlay.x
+                        y: editOverlay.y
+                        width: editOverlay.width
+                        height: editOverlay.height
+                        z: 16
+                        cursorShape: Qt.CrossCursor
+                        enabled: !conv.editBusy
+                        onClicked: (m) => {
+                            window.noteMode = false
+                            noteDialog.px = m.x / width
+                            noteDialog.py = m.y / height
+                            noteDialog.open()
+                        }
+                    }
+
                     // Drawing a new shape: drag where it goes (a line from where the drag starts).
                     MouseArea {
                         id: drawArea
@@ -2779,6 +3073,29 @@ ApplicationWindow {
                         ToolTip.visible: hovered
                     }
                     Button {
+                        id: commentButton
+                        text: window.noteMode ? "Click for the note (Esc)" : "Comment ▾"
+                        highlighted: window.noteMode
+                        enabled: conv.editMode && !conv.editBusy && !conv.busy
+                        onClicked: window.noteMode ? (window.noteMode = false) : commentMenu.popup(commentButton, 0, commentButton.height)
+                        ToolTip.text: "Notes, highlights and other review comments"
+                        ToolTip.visible: hovered
+                        Menu {
+                            id: commentMenu
+                            readonly property bool hasText: window.selection.length > 0 || window.editIndex >= 0
+                            MenuItem { text: "Add a note"; onTriggered: { window.noteMode = true; conv.status = "Click where the note goes — Esc cancels" } }
+                            MenuSeparator {}
+                            MenuItem { text: "Highlight the selection"; enabled: commentMenu.hasText; onTriggered: window.markSelection("highlight") }
+                            MenuItem { text: "Underline the selection"; enabled: commentMenu.hasText; onTriggered: window.markSelection("underline") }
+                            MenuItem { text: "Strike out the selection"; enabled: commentMenu.hasText; onTriggered: window.markSelection("strikeout") }
+                            MenuItem { text: "Squiggle under the selection"; enabled: commentMenu.hasText; onTriggered: window.markSelection("squiggly") }
+                            MenuSeparator {}
+                            MenuItem { text: "Comments on this page (" + window.topComments.length + ")…"; onTriggered: commentsDialog.open() }
+                            MenuItem { text: "Save a summary of all comments…"; onTriggered: commentExportDialog.open() }
+                            MenuItem { text: "Your name: " + (conv.commentAuthor || "not set") + "…"; onTriggered: authorDialog.open() }
+                        }
+                    }
+                    Button {
                         text: "Flow into a box…"
                         visible: window.paragraphMode && (window.selection.length === 1 || window.editIndex >= 0)
                         enabled: !conv.editBusy
@@ -2871,10 +3188,10 @@ ApplicationWindow {
                 }
                 Shortcut {
                     sequence: "Esc"
-                    enabled: conv.editMode && window.editIndex < 0 && (window.selection.length > 0 || window.painting || window.linking || window.drawShape !== "" || window.cropIndex >= 0)
+                    enabled: conv.editMode && window.editIndex < 0 && (window.selection.length > 0 || window.painting || window.linking || window.drawShape !== "" || window.cropIndex >= 0 || window.noteMode)
                     onActivated: {
                         window.selection = []; window.painting = false
-                        window.drawShape = ""; window.cropIndex = -1
+                        window.drawShape = ""; window.cropIndex = -1; window.noteMode = false
                         if (window.linking) { window.linking = false; window.linkPara = -1; conv.status = "No box linked" }
                     }
                 }
@@ -3886,7 +4203,48 @@ ApplicationWindow {
         interval: 5500
         onTriggered: marksDialog.accept()
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks):/.test(conv.editDemo)
+    // "comment:TEXT" highlights the first heading, adds a note with TEXT,
+    // answers and accepts it, then opens it.
+    Timer {
+        running: conv.editDemo.startsWith("comment:")
+        interval: 3500
+        onTriggered: {
+            var k = 0
+            for (var i = 0; i < window.textItems.length; i++) if (window.textItems[i].text.indexOf("Executive") >= 0) k = i
+            window.selection = [k]
+            window.markSelection("highlight")
+        }
+    }
+    Timer {
+        running: conv.editDemo.startsWith("comment:")
+        interval: 6000
+        onTriggered: conv.addNote(0.82, 0.24, conv.editDemo.substring(8), "#ffd966")
+    }
+    Timer {
+        running: conv.editDemo.startsWith("comment:")
+        interval: 8500
+        onTriggered: {
+            var n = window.topComments.filter(function (c) { return c.kind === "Note" })[0]
+            if (n) conv.changeComment(n.annot, JSON.stringify({ reply: "Done — see the new figure." }))
+        }
+    }
+    Timer {
+        running: conv.editDemo.startsWith("comment:")
+        interval: 11000
+        onTriggered: {
+            var n = window.topComments.filter(function (c) { return c.kind === "Note" })[0]
+            if (n) conv.changeComment(n.annot, JSON.stringify({ state: "Accepted" }))
+        }
+    }
+    Timer {
+        running: conv.editDemo.startsWith("comment:")
+        interval: 13500
+        onTriggered: {
+            var n = window.topComments.filter(function (c) { return c.kind === "Note" })[0]
+            if (n) commentPopup.show(n)
+        }
+    }
+    readonly property bool namedDemo: conv.editDemo === "ocr" || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment):/.test(conv.editDemo)
     Timer {
         running: window.richDemo
         interval: 4000
@@ -3996,7 +4354,7 @@ ApplicationWindow {
     }
     Timer {
         running: conv.screenshotPath.length > 0
-        interval: conv.editDemo.length > 0 ? 10500 : 6000
+        interval: conv.editDemo.startsWith("comment:") ? 15000 : conv.editDemo.length > 0 ? 10500 : 6000
         onTriggered: conv.autoConvert ? conv.convert() : window.screenshot()
     }
     Connections {
