@@ -220,7 +220,13 @@ smaller to fit); drag the
 handles on its sides to change the width it wraps in, or the one on top to
 move it. Click empty space to add text (several lines, any installed font,
 bold, italic, underline, strike-through, any colour), or drag a box there
-for a **text box** whose text wraps inside it, left, centred or right.
+for a **text box** whose text wraps inside it, left, centred, right or
+justified. **Link another box…** in the text box dialog lets the text go on
+in the next box you draw, on this page or another, like threaded text
+frames (the boxes are numbered on the page while you make them); text that
+does not fit the last box is reported. In paragraph mode, **Flow into a
+box…** opens a paragraph's text in that dialog with its look: what no
+longer fits its own place goes on in the box you draw.
 Tab types a tab: it goes to the next **tab stop** (left, right, centred or
 on the decimal point, with dot or other leaders: "300r." is a right tab at
 300 pt with dots), so contents pages and price lists line up; in a box,
@@ -321,6 +327,12 @@ start and end of the line are kept as they were too.
 * **Tab stops.** New text can contain tabs: `NewTextStyle::tabs` holds
   `TabStop`s (left, right, centre, decimal, with an optional leader
   character; `TabStop::parse_list("300r.")`), every half inch without them.
+* **Linked boxes.** `TextEdit::Story` sets new text through a list of
+  `Frame`s (page and box): lines wrap at each box's width, as many as fit
+  its height, and the rest go on in the next box, on any page. Lines left
+  over are reported in the edit's notes. A paragraph that goes on in the
+  next box stays justified there. The boxes are linked when the text is
+  set; editing it later edits each box's text on its own.
 * **OpenType features.** `StyleChange::features` and `NewTextStyle::features`
   take a list like "onum tnum -liga ss01 salt=2" (a tag turns a feature on,
   "-tag" off, "tag=n" picks an alternate). The text is shaped with them in the

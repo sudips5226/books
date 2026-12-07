@@ -1775,3 +1775,65 @@ fn opentype_features_and_small_caps() {
     let text = page_text(&out, None, 0, None).unwrap().items.iter().map(|i| i.text.replace(' ', "")).collect::<String>();
     assert!(text.contains("HELLOWORLD"), "{text}");
 }
+
+/// A copy of `path` with its page twice.
+fn two_pages(path: &Path, name: &str) -> PathBuf {
+    let mut doc = Document::load(path).unwrap();
+    let pages_id = doc.catalog().unwrap().get(b"Pages").unwrap().as_reference().unwrap();
+    let first = *doc.get_pages().get(&1).unwrap();
+    let copy = doc.get_object(first).unwrap().clone();
+    let second = doc.add_object(copy);
+    let pages = doc.get_object_mut(pages_id).unwrap().as_dict_mut().unwrap();
+    pages.set("Kids", vec![first.into(), second.into()]);
+    pages.set("Count", 2);
+    let out = tmp(name);
+    doc.save(&out).unwrap();
+    out
+}
+
+#[test]
+fn stories_flow_through_linked_boxes_across_pages() {
+    use pdf2word_core::edit::Frame;
+    if !pdfium_available() {
+        return;
+    }
+    let input = two_pages(&make_pdf("story1.pdf", "", 0), "story.pdf");
+    let out = tmp("story-out.pdf");
+    let words: Vec<String> = (1..=70).map(|i| format!("word{i}")).collect();
+    let text = words.join(" ");
+    let frames = vec![Frame { page: 0, x: 0.1, y: 0.1, w: 0.3, h: 0.1 }, Frame { page: 1, x: 0.5, y: 0.5, w: 0.4, h: 0.4 }];
+    let story = |frames: Vec<Frame>| TextEdit::Story { frames, text: text.clone(), size: 12.0, color: [0, 0, 0], style: NewTextStyle::default() };
+    let report = apply_edits(&input, None, &[story(frames.clone())], &out, None).unwrap();
+    assert!(report.notes.iter().all(|n| !n.contains("did not fit")), "{:?}", report.notes);
+    let got = |page: usize| -> Vec<TextItem> { text_items(&out, None, page, None).unwrap() };
+    let (p0, p1) = (got(0), got(1));
+    // Each box holds its lines; together they read as the text.
+    for (items, f) in [(&p0, frames[0]), (&p1, frames[1])] {
+        assert!(!items.is_empty());
+        for i in items.iter() {
+            assert!(i.x >= f.x - 0.005 && i.x + i.w <= f.x + f.w + 0.005 && i.y >= f.y - 0.005 && i.y + i.h <= f.y + f.h + 0.005, "{i:?} outside {f:?}");
+        }
+    }
+    let joined = |items: &[TextItem]| items.iter().map(|i| i.text.trim().to_string()).collect::<Vec<_>>().join(" ");
+    assert_eq!(format!("{} {}", joined(&p0), joined(&p1)), text);
+    assert_eq!(p0.len(), 5, "five lines fit the first box");
+
+    // Justified: the lines of the first box (all inside the paragraph) reach its right edge.
+    let justified = TextEdit::Story { frames: frames.clone(), text: text.clone(), size: 12.0, color: [0, 0, 0], style: NewTextStyle { align: Some(pdf2word_core::edit::Align::Justify), ..Default::default() } };
+    apply_edits(&input, None, &[justified], &out, None).unwrap();
+    let p0 = got(0);
+    let mut rights: std::collections::BTreeMap<i32, f32> = std::collections::BTreeMap::new();
+    for i in &p0 {
+        let r = rights.entry((i.y * 1000.0) as i32).or_insert(0.0);
+        *r = r.max(i.x + i.w);
+    }
+    assert_eq!(rights.len(), 5);
+    for r in rights.values() {
+        assert!((r - (frames[0].x + frames[0].w)).abs() < 0.01, "justified line ends at {r}");
+    }
+
+    // Boxes too small: what is left over is reported.
+    let small = vec![Frame { page: 0, x: 0.1, y: 0.1, w: 0.3, h: 0.05 }];
+    let report = apply_edits(&input, None, &[story(small)], &out, None).unwrap();
+    assert!(report.notes.iter().any(|n| n.contains("did not fit")), "{:?}", report.notes);
+}

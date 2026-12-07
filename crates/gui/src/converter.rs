@@ -228,6 +228,14 @@ pub mod qobject {
         #[cxx_name = "insertText"]
         fn insert_text(self: Pin<&mut Converter>, x: f64, y: f64, text: &QString, size: f64, style: &QString);
 
+        /// Adds text flowing through linked boxes: `frames` is JSON
+        /// `[{page, x, y, w, h}]` (pages from 0, fractions of the page),
+        /// `style` as for `insertText`. With `paragraph` ≥ 0 that paragraph
+        /// of the page is taken off, and `text` flows from its box on.
+        #[qinvokable]
+        #[cxx_name = "insertStory"]
+        fn insert_story(self: Pin<&mut Converter>, frames: &QString, text: &QString, size: f64, style: &QString, paragraph: i32);
+
         /// Moves the runs with these indices (JSON array) by (dx, dy), fractions of the page.
         #[qinvokable]
         #[cxx_name = "moveItems"]
@@ -2159,6 +2167,36 @@ impl qobject::Converter {
         let item = json!({ "x": x, "y": y, "text": text.to_string(), "size": size, "style": st });
         let Some(edit) = new_text_edit(self.page_index(), &item) else { return };
         self.apply("Adding text", vec![edit], false);
+    }
+
+    pub fn insert_story(self: Pin<&mut Self>, frames: &QString, text: &QString, size: f64, style: &QString, paragraph: i32) {
+        use pdf2word_core::edit::{Frame, TextEdit};
+        let page = self.page_index();
+        let f = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+        let mut boxes: Vec<Frame> = serde_json::from_str::<Value>(&frames.to_string())
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .map(|v| Frame { page: v.get("page").and_then(Value::as_u64).unwrap_or(page as u64) as usize, x: f(v, "x"), y: f(v, "y"), w: f(v, "w"), h: f(v, "h") })
+            .filter(|b| b.w > 0.0 && b.h > 0.0)
+            .collect();
+        let mut edits = Vec::new();
+        if paragraph >= 0 {
+            let Some(pt) = self.rust().page_text.as_ref() else { return };
+            let Some(p) = pt.paragraphs.get(paragraph as usize) else { return };
+            let objects = p.items.iter().filter_map(|i| pt.items.get(*i)).flat_map(|i| i.objects.clone()).collect();
+            edits.push(TextEdit::Delete { page, objects });
+            boxes.insert(0, Frame { page, x: p.x, y: p.y, w: p.w, h: p.h * 1.02 });
+        }
+        let st: Value = serde_json::from_str(&style.to_string()).unwrap_or(Value::Null);
+        let item = json!({ "x": 0.0, "y": 0.0, "text": text.to_string(), "size": size, "style": st });
+        let Some(TextEdit::Insert { text, size, color, style, .. }) = new_text_edit(page, &item) else { return };
+        if boxes.is_empty() {
+            return;
+        }
+        edits.push(TextEdit::Story { frames: boxes, text, size, color, style: pdf2word_core::edit::NewTextStyle { width: None, ..style } });
+        self.apply(if paragraph >= 0 { "Flowing the paragraph" } else { "Adding text" }, edits, false);
     }
 
     pub fn find_text(mut self: Pin<&mut Self>, query: &QString, match_case: bool, whole_word: bool, options: &QString) {

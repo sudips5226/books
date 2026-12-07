@@ -154,7 +154,7 @@ pub struct NewTextStyle {
     /// inside it. `None`: one line per line of the text.
     pub width: Option<f32>,
     /// Alignment of the lines in the box (left by default; justified lines
-    /// are set flush left).
+    /// spread their words, but the last line of a paragraph is flush left).
     pub align: Option<Align>,
     /// Tab stops for tab characters in the text (lines with tabs are not
     /// wrapped). Without stops, tabs go to every half inch.
@@ -359,6 +359,20 @@ pub enum TextEdit {
     /// the cell's box (fractions of the displayed page). With `fit` the text
     /// is made smaller when it would not fit the cell. A `\n` starts a new line.
     Cell { page: usize, x: f32, y: f32, w: f32, h: f32, objects: Vec<ObjPath>, text: String, fit: bool },
+    /// New text flowing through linked boxes: it wraps in the first, and
+    /// what does not fit goes on in the next (on any page), like threaded
+    /// text frames. Text left over after the last box is reported.
+    Story { frames: Vec<Frame>, text: String, size: f32, color: [u8; 3], style: NewTextStyle },
+}
+
+/// A box on a page (fractions of the displayed page) that text flows through.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Frame {
+    pub page: usize,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 impl TextEdit {
@@ -377,6 +391,7 @@ impl TextEdit {
             | TextEdit::StyledRun { page, .. }
             | TextEdit::Paragraph { page, .. }
             | TextEdit::Cell { page, .. } => *page,
+            TextEdit::Story { frames, .. } => frames.first().map(|f| f.page).unwrap_or(0),
         }
     }
 }
@@ -693,6 +708,14 @@ fn apply_edits_once(input: &Path, password: Option<&str>, edits: &[TextEdit], ou
     let status = conform::status_of(&prev);
     let mut s = Session::new(&pdoc, prev.clone())?;
     s.pdfa1 = status.pdfa.as_deref().is_some_and(|p| p.starts_with("PDF/A-1"));
+    // Stories become text in each of their boxes.
+    let mut expanded = Vec::new();
+    for e in edits {
+        if let TextEdit::Story { frames, text, size, color, style } = e {
+            expanded.extend(s.story_edits(frames, text, *size, *color, style)?);
+        }
+    }
+    let edits: Vec<&TextEdit> = edits.iter().filter(|e| !matches!(e, TextEdit::Story { .. })).chain(expanded.iter()).collect();
     let mut by_page: BTreeMap<usize, Vec<&TextEdit>> = BTreeMap::new();
     for e in edits {
         if e.page() >= s.page_ids.len() {
@@ -1648,7 +1671,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 | TextEdit::Paragraph { objects, .. }
                 | TextEdit::StyledRun { objects, .. }
                 | TextEdit::Cell { objects, .. } => objects,
-                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } => &[],
+                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } | TextEdit::Story { .. } => &[],
             };
             for o in objects {
                 if !touched.insert(o.clone()) {
@@ -1686,6 +1709,8 @@ impl<'a, 'b> Session<'a, 'b> {
                 }
                 TextEdit::Image { path, change, .. } => self.image(&mut plan, &a, path, change)?,
                 TextEdit::InsertImage { x, y, w, h, file, .. } => self.insert_image(&mut plan, &a, [*x, *y, *w, *h], file)?,
+                // Made into text in each box before the pages are edited.
+                TextEdit::Story { .. } => {}
                 TextEdit::AnnotationText { annot, text, .. } => {
                     let page_id = self.page_ids[page];
                     annots::set_text(&mut self.doc, &mut self.ctx, page, page_id, *annot, text, &mut self.pending_aps)?
@@ -1967,29 +1992,44 @@ impl<'a, 'b> Session<'a, 'b> {
         let max = style.width.filter(|w| *w > 0.0).map(|w| w as f64 * dw);
         let page = plan.page;
         let mut measure = |t: &str| -> anyhow::Result<f64> { Ok(self.new_text_parts(page, style, size, t)?.iter().map(|p| p.2).sum()) };
-        // Lines: those of the text, wrapped at word boundaries in a box.
+        // Lines: those of the text, wrapped at word boundaries in a box. A
+        // line separator (U+2028) breaks a line inside a paragraph. Lines
+        // that end inside their paragraph are justified when asked.
         let mut lines: Vec<(String, f64)> = Vec::new();
+        let mut inner: Vec<bool> = Vec::new();
         for para in text.split('\n') {
             let para = para.trim_end_matches('\r');
-            let Some(max) = max.filter(|_| !para.contains('\t')) else {
-                lines.push((para.to_string(), 0.0));
-                continue;
-            };
-            let mut line = String::new();
-            let mut width = 0.0;
-            for word in para.split_whitespace() {
-                let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-                let w = measure(&candidate)?;
-                if w > max && !line.is_empty() {
-                    lines.push((std::mem::take(&mut line), width));
-                    width = measure(word)?;
-                    line = word.to_string();
-                } else {
-                    line = candidate;
-                    width = w;
-                }
+            let mut pieces: Vec<&str> = para.split('\u{2028}').collect();
+            // A separator at the end: the paragraph goes on in another box.
+            let goes_on = pieces.len() > 1 && pieces.last() == Some(&"");
+            if goes_on {
+                pieces.pop();
             }
-            lines.push((line, width));
+            for (pi, para) in pieces.iter().enumerate() {
+                let start = lines.len();
+                let Some(max) = max.filter(|_| !para.contains('\t')) else {
+                    lines.push((para.to_string(), 0.0));
+                    inner.push(pi + 1 < pieces.len() || goes_on);
+                    continue;
+                };
+                let mut line = String::new();
+                let mut width = 0.0;
+                for word in para.split_whitespace() {
+                    let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+                    let w = measure(&candidate)?;
+                    if w > max && !line.is_empty() {
+                        lines.push((std::mem::take(&mut line), width));
+                        width = measure(word)?;
+                        line = word.to_string();
+                    } else {
+                        line = candidate;
+                        width = w;
+                    }
+                }
+                lines.push((line, width));
+                let end = lines.len();
+                inner.extend((start..end).map(|i| i + 1 < end || pi + 1 < pieces.len() || goes_on));
+            }
         }
         // What to draw: (x from the box's left, line, text, leader).
         let mut ops: Vec<(f64, usize, String, bool)> = Vec::new();
@@ -2031,6 +2071,22 @@ impl<'a, 'b> Session<'a, 'b> {
                     cursor = start + pw;
                 }
                 continue;
+            }
+            if let (Some(Align::Justify), Some(m), true) = (style.align, max, inner[i]) {
+                // Words spread to fill the line.
+                let words: Vec<&str> = line.split(' ').filter(|w| !w.is_empty()).collect();
+                if words.len() > 1 {
+                    let widths = words.iter().map(|w| measure(w)).collect::<anyhow::Result<Vec<f64>>>()?;
+                    let gap = (m - widths.iter().sum::<f64>()) / (words.len() - 1) as f64;
+                    if gap > 0.0 && gap < 0.6 * size + 4.0 * (*w - widths.iter().sum::<f64>()) / (words.len() - 1) as f64 {
+                        let mut x = 0.0;
+                        for (word, ww) in words.iter().zip(&widths) {
+                            ops.push((x, i, word.to_string(), false));
+                            x += ww + gap;
+                        }
+                        continue;
+                    }
+                }
             }
             let shift = match (style.align, max) {
                 (Some(Align::Center), Some(m)) => ((m - w) / 2.0).max(0.0),
@@ -2085,6 +2141,83 @@ impl<'a, 'b> Session<'a, 'b> {
         }
         plan.containers[c].appended.push(Out::Block(Segment { prefix: String::new(), reset: false, runs, resume: String::new(), moved: false }));
         Ok(())
+    }
+
+    /// A story's text in each of its boxes: lines wrapped at each box's
+    /// width, as many as fit its height, the rest in the next box.
+    fn story_edits(&mut self, frames: &[Frame], text: &str, size: f32, color: [u8; 3], style: &NewTextStyle) -> anyhow::Result<Vec<TextEdit>> {
+        let n = self.pdoc.pages().len() as usize;
+        let mut boxes = Vec::new();
+        for f in frames {
+            if f.page >= n {
+                bail!("page {} does not exist", f.page + 1);
+            }
+            let page = self.pdoc.pages().get(f.page as PdfPageIndex)?;
+            let tf = crate::extract::PageTransform::new(&page);
+            boxes.push((f.w as f64 * tf.width() as f64, f.h as f64 * tf.height() as f64));
+        }
+        let pt = size as f64;
+        let pitch = 1.2 * pt;
+        // Lines that fit a box: the first baseline is 0.8 em down, and
+        // descenders need a quarter em below the last.
+        let holds = |h: f64| if h < 1.05 * pt { 0 } else { ((h - 1.05 * pt) / pitch).floor() as usize + 1 };
+        let caps: Vec<usize> = boxes.iter().map(|b| holds(b.1)).collect();
+        let mut out: Vec<Vec<(String, bool)>> = vec![Vec::new(); frames.len()];
+        // The first box from `k` with room (`out.len()` when none has).
+        let room = |out: &[Vec<(String, bool)>], mut k: usize| {
+            while k < out.len() && out[k].len() >= caps[k] {
+                k += 1;
+            }
+            k
+        };
+        let mut over = 0usize;
+        // Lines with whether they end inside their paragraph.
+        let mut put = |out: &mut Vec<Vec<(String, bool)>>, line: String, inner: bool| {
+            let k = room(out, 0);
+            match out.get_mut(k) {
+                Some(v) => v.push((line, inner)),
+                None => over += 1,
+            }
+        };
+        let page0 = frames.first().map(|f| f.page).unwrap_or(0);
+        let width = |k: usize| boxes.get(k).or(boxes.last()).map(|b| b.0).unwrap_or(0.0);
+        for para in text.split('\n') {
+            let para = para.trim_end_matches('\r');
+            if para.contains('\t') || para.trim().is_empty() {
+                put(&mut out, para.to_string(), false);
+                continue;
+            }
+            let mut line = String::new();
+            for word in para.split_whitespace() {
+                let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+                let w: f64 = self.new_text_parts(page0, style, pt, &candidate)?.iter().map(|p| p.2).sum();
+                if w > width(room(&out, 0)) && !line.is_empty() {
+                    put(&mut out, std::mem::take(&mut line), true);
+                    line = word.to_string();
+                } else {
+                    line = candidate;
+                }
+            }
+            put(&mut out, line, false);
+        }
+        if over > 0 {
+            self.ctx.note(format!("{over} line{} of the text did not fit in its boxes: make them larger or link another box.", if over == 1 { "" } else { "s" }));
+        }
+        Ok(frames
+            .iter()
+            .zip(out)
+            .filter(|(_, lines)| !lines.is_empty())
+            .map(|(f, lines)| TextEdit::Insert {
+                page: f.page,
+                x: f.x,
+                y: f.y,
+                // Lines go on in their paragraph with a line separator.
+                text: lines.iter().enumerate().map(|(i, (l, inner))| format!("{l}{}", if *inner { "\u{2028}" } else if i + 1 == lines.len() { "" } else { "\n" })).collect(),
+                size,
+                color,
+                style: NewTextStyle { width: Some(f.w), ..style.clone() },
+            })
+            .collect())
     }
 
     /// New text in installed fonts: parts with their font, pieces, advance

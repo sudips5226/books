@@ -114,6 +114,7 @@ fn expected_areas(input: &Path, password: Option<&str>, page: usize, pt: &PageTe
             }
             TextEdit::Outlined { y, h, .. } => out.push([0.0, y - h * 0.3, 1.0, h * 1.6]),
             TextEdit::Redact { x, y, w, h, .. } | TextEdit::InsertImage { x, y, w, h, .. } => out.push([*x, *y, *w, *h]),
+            TextEdit::Story { frames, .. } => out.extend(frames.iter().filter(|f| f.page == page).map(|f| [f.x, f.y, f.w, f.h])),
             TextEdit::Image { path, change, .. } => {
                 if let Some(im) = pt.images.iter().find(|i| &i.path == path) {
                     out.push([im.x, im.y, im.w, im.h]);
@@ -215,7 +216,14 @@ pub fn check_edits(before: &Path, after: &Path, password: Option<&str>, edits: &
     let db = pdfium.load_pdf_from_file(after, password).map_err(|e| anyhow!("could not open {}: {e}", after.display()))?;
     let mut by_page: std::collections::BTreeMap<usize, Vec<&TextEdit>> = std::collections::BTreeMap::new();
     for e in edits {
-        by_page.entry(e.page()).or_default().push(e);
+        match e {
+            TextEdit::Story { frames, .. } => {
+                for p in frames.iter().map(|f| f.page).collect::<BTreeSet<_>>() {
+                    by_page.entry(p).or_default().push(e);
+                }
+            }
+            _ => by_page.entry(e.page()).or_default().push(e),
+        }
     }
     let n = da.pages().len() as usize;
     let mut pages: BTreeSet<usize> = by_page.keys().copied().filter(|p| *p < n).collect();

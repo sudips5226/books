@@ -115,6 +115,57 @@ ApplicationWindow {
     // The look copied with "Copy look": pasted on selected text, or painted
     // on each line or paragraph clicked while `painting`.
     property var copiedLook: null
+    // Linking text boxes: the next box drawn continues the text of the
+    // insert dialog, or of paragraph `linkPara` (≥ 0).
+    property bool linking: false
+    property int linkPara: -1
+    function startLinking(para) {
+        linkPara = para
+        linking = true
+        conv.status = (para >= 0 ? "Draw the box the paragraph continues in" : "Draw the box the text continues in") + " — on this page or another; Esc cancels"
+    }
+    // A box drawn while linking (fractions of the page).
+    function linkBox(b) {
+        linking = false
+        var f = { page: conv.previewPage - 1, x: b.x, y: b.y, w: b.width, h: b.height }
+        if (linkPara >= 0) {
+            // The paragraph's text in the text box dialog, with its look:
+            // what does not fit its own place goes on in the new box.
+            var p = paragraphs[linkPara], look = lookOf(linkPara)
+            var st = look ? look.style : {}
+            insertDialog.para = linkPara
+            insertDialog.frames = [{ page: f.page, x: p.x, y: p.y, w: p.w, h: p.h * 1.02 }]
+            insertDialog.page = f.page
+            insertDialog.px = f.x; insertDialog.py = f.y; insertDialog.pw = f.w; insertDialog.ph = f.h
+            insertDialog.keep = true
+            insertDialog.open()
+            insertField.text = p.text
+            insertFamily.editText = st.family || ""
+            insertSize.value = Math.round(st.size || 11)
+            insertBold.checked = !!st.bold
+            insertItalic.checked = !!st.italic
+            insertDialog.pickedColor = st.color || "#000000"
+            insertAlign.currentIndex = Math.max(0, ["left", "center", "right", "justify"].indexOf(p.align))
+            linkPara = -1
+            conv.status = "Edit the paragraph: what does not fit its place flows into the new box"
+            return
+        }
+        insertDialog.frames = insertDialog.frames.concat([{ page: insertDialog.page, x: insertDialog.px, y: insertDialog.py, w: insertDialog.pw, h: insertDialog.ph }])
+        insertDialog.page = f.page
+        insertDialog.px = f.x; insertDialog.py = f.y; insertDialog.pw = f.w; insertDialog.ph = f.h
+        insertDialog.keep = true
+        insertDialog.open()
+        conv.status = (insertDialog.frames.length + 1) + " linked boxes: the text flows through them in order"
+    }
+    // Linked boxes on the page shown (numbered), while they are being made.
+    readonly property var linkOutlines: {
+        if (!insertDialog.visible && !linking) return []
+        var all = insertDialog.frames.concat(insertDialog.pw > 0 && insertDialog.ph > 0 ? [{ page: insertDialog.page, x: insertDialog.px, y: insertDialog.py, w: insertDialog.pw, h: insertDialog.ph }] : [])
+        var out = []
+        for (var i = 0; i < all.length; i++)
+            if (all[i].page === conv.previewPage - 1 && all.length > 1) out.push(Object.assign({ n: i + 1 }, all[i]))
+        return out
+    }
     property bool painting: false
     property var savedStyles: { try { return JSON.parse(conv.textStyles) } catch (e) { return [] } }
     function installedFamily(font) {
@@ -389,19 +440,27 @@ ApplicationWindow {
         property real py: 0
         // Width of the text box (fraction of the page); 0 for a point.
         property real pw: 0
+        property real ph: 0
+        property int page: 0
+        // Boxes before this one that the text flows through (linked boxes).
+        property var frames: []
+        // Reopened after drawing a linked box: the text stays.
+        property bool keep: false
+        // A paragraph of the page the text replaces (its box is the first), or -1.
+        property int para: -1
         property string pickedColor: "#000000"
         title: pw > 0 ? "Add a text box" : "Add text"
         modal: true
         anchors.centerIn: parent
         width: Math.min(window.width - 80, 600)
         standardButtons: Dialog.Ok | Dialog.Cancel
-        onOpened: { insertField.text = ""; insertField.forceActiveFocus() }
+        onOpened: { if (!keep) insertField.text = ""; keep = false; insertField.forceActiveFocus() }
         function styleJson() {
             var fam = ["", "serif", "mono"][insertFamily.currentIndex]
             if (insertFamily.editText && insertFamily.find(insertFamily.editText) < 0) fam = insertFamily.editText
             var st = { family: fam, bold: insertBold.checked, italic: insertItalic.checked,
                        underline: insertUnderline.checked, strike: insertStrike.checked, color: pickedColor }
-            if (pw > 0) { st.width = pw; st.align = ["left", "center", "right"][insertAlign.currentIndex] }
+            if (pw > 0) { st.width = pw; st.align = ["left", "center", "right", "justify"][insertAlign.currentIndex] }
             if (insertFeatures.features) st.features = insertFeatures.features
             if (insertFeatures.smallCaps) st.smallCaps = true
             if (insertTabs.text.trim()) st.tabs = insertTabs.text
@@ -410,7 +469,18 @@ ApplicationWindow {
             else if (pw > 0 && insertField.text.indexOf("\t") >= 0) st.tabs = Math.round(pw * (window.pageText.w || 612)) + "r."
             return JSON.stringify(st)
         }
-        onAccepted: conv.insertText(px, py, insertField.text, insertSize.value, styleJson())
+        onAccepted: {
+            var all = frames.concat([{ page: page, x: px, y: py, w: pw, h: ph }])
+            if (para >= 0)
+                conv.insertStory(JSON.stringify(all.slice(1)), insertField.text, insertSize.value, styleJson(), para)
+            else if (frames.length > 0)
+                conv.insertStory(JSON.stringify(all), insertField.text, insertSize.value, styleJson(), -1)
+            else
+                conv.insertText(px, py, insertField.text, insertSize.value, styleJson())
+            frames = []
+            para = -1
+        }
+        onRejected: { frames = []; para = -1 }
 
         ColumnLayout {
             anchors.fill: parent
@@ -464,7 +534,14 @@ ApplicationWindow {
                 ComboBox {
                     id: insertAlign
                     visible: insertDialog.pw > 0
-                    model: ["Left", "Centre", "Right"]
+                    model: ["Left", "Centre", "Right", "Justify"]
+                }
+                Button {
+                    visible: insertDialog.pw > 0 && insertDialog.ph > 0
+                    text: insertDialog.frames.length > 0 ? "Link another box (" + (insertDialog.frames.length + 1) + " linked)" : "Link another box…"
+                    onClicked: { insertDialog.keep = true; insertDialog.close(); window.startLinking(-1) }
+                    ToolTip.text: "Text that does not fit this box goes on in the next box you draw, on this page or another (like threaded text frames)"
+                    ToolTip.visible: hovered
                 }
                 TextField {
                     id: insertTabs
@@ -868,6 +945,26 @@ ApplicationWindow {
                         height: preview.paintedHeight
                         enabled: !conv.busy
 
+                        Repeater {
+                            model: window.linkOutlines
+                            delegate: Rectangle {
+                                required property var modelData
+                                x: modelData.x * editOverlay.width
+                                y: modelData.y * editOverlay.height
+                                width: modelData.w * editOverlay.width
+                                height: modelData.h * editOverlay.height
+                                color: "transparent"
+                                border.color: window.accent
+                                border.width: 1.5
+                                z: 20
+                                Rectangle {
+                                    width: 16; height: 16; radius: 8
+                                    x: -8; y: -8
+                                    color: window.accent
+                                    Label { anchors.centerIn: parent; text: modelData.n; color: "white"; font.pixelSize: 10; font.bold: true }
+                                }
+                            }
+                        }
                         // A click on empty space adds text there; dragging
                         // draws a text box the text wraps in.
                         MouseArea {
@@ -892,6 +989,15 @@ ApplicationWindow {
                                 }
                                 window.selection = []
                                 var box = b.width > 12
+                                if (window.linking) {
+                                    if (box && b.height > 6) window.linkBox(Qt.rect(b.x / width, b.y / height, b.width / width, b.height / height))
+                                    else { window.linking = false; window.linkPara = -1; conv.status = "No box linked" }
+                                    return
+                                }
+                                insertDialog.page = conv.previewPage - 1
+                                insertDialog.ph = box ? b.height / height : 0
+                                insertDialog.frames = []
+                                insertDialog.para = -1
                                 insertDialog.px = (box ? b.x : m.x) / width
                                 insertDialog.py = (box ? b.y : m.y) / height
                                 insertDialog.pw = box ? b.width / width : 0
@@ -2234,6 +2340,19 @@ ApplicationWindow {
                         }
                     }
                     Button {
+                        text: "Flow into a box…"
+                        visible: window.paragraphMode && (window.selection.length === 1 || window.editIndex >= 0)
+                        enabled: !conv.editBusy
+                        onClicked: {
+                            var i = window.editIndex >= 0 ? window.editIndex : window.selection[0]
+                            window.closeEditor(true)
+                            window.selection = []
+                            window.startLinking(i)
+                        }
+                        ToolTip.text: "Let the paragraph go on in a box you draw next, on this page or another: what does not fit its own place flows there"
+                        ToolTip.visible: hovered
+                    }
+                    Button {
                         text: "Join paragraphs"
                         visible: window.paragraphMode && window.selection.length > 1
                         enabled: !conv.editBusy
@@ -2313,8 +2432,11 @@ ApplicationWindow {
                 }
                 Shortcut {
                     sequence: "Esc"
-                    enabled: conv.editMode && window.editIndex < 0 && (window.selection.length > 0 || window.painting)
-                    onActivated: { window.selection = []; window.painting = false }
+                    enabled: conv.editMode && window.editIndex < 0 && (window.selection.length > 0 || window.painting || window.linking)
+                    onActivated: {
+                        window.selection = []; window.painting = false
+                        if (window.linking) { window.linking = false; window.linkPara = -1; conv.status = "No box linked" }
+                    }
                 }
                 // Arrow keys move the selected lines by a point (Shift: ten).
                 Shortcut {
@@ -3198,7 +3320,55 @@ ApplicationWindow {
         interval: 8000
         onTriggered: if (conv.editDemo.startsWith("feat:")) runFeatures.clicked()
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?):/.test(conv.editDemo)
+    // "link:text" types text into a small box, links a second box and adds
+    // it ("link0:" stops with the dialog open after linking).
+    readonly property bool linkDemo: /^link0?:/.test(conv.editDemo)
+    Timer {
+        running: window.linkDemo
+        interval: 4000
+        onTriggered: {
+            insertDialog.page = conv.previewPage - 1
+            insertDialog.px = 0.08; insertDialog.py = 0.80; insertDialog.pw = 0.38; insertDialog.ph = 0.07
+            insertDialog.frames = []
+            insertDialog.open()
+            insertField.text = conv.editDemo.substring(conv.editDemo.indexOf(":") + 1)
+        }
+    }
+    Timer {
+        running: window.linkDemo
+        interval: 5500
+        onTriggered: { insertDialog.keep = true; insertDialog.close(); window.startLinking(-1) }
+    }
+    Timer {
+        running: window.linkDemo
+        interval: 6500
+        onTriggered: window.linkBox(Qt.rect(0.54, 0.80, 0.38, 0.1))
+    }
+    Timer {
+        running: window.linkDemo && conv.editDemo.startsWith("link:")
+        interval: 7500
+        onTriggered: insertDialog.accept()
+    }
+    // "linkp:" lets the longest paragraph flow on into a box drawn below.
+    Timer {
+        running: conv.editDemo === "linkp:"
+        interval: 4000
+        onTriggered: {
+            window.paragraphMode = true
+            var k = 0
+            for (var i = 0; i < window.paragraphs.length; i++)
+                if (window.paragraphs[i].lines > window.paragraphs[k].lines) k = i
+            window.startLinking(k)
+            window.linkBox(Qt.rect(0.1, 0.8, 0.8, 0.1))
+            insertField.text += " Added text that no longer fits the paragraph's own place goes on in the box drawn for it below, wrapped to that box's width."
+        }
+    }
+    Timer {
+        running: conv.editDemo === "linkp:"
+        interval: 6000
+        onTriggered: insertDialog.accept()
+    }
+    readonly property bool namedDemo: conv.editDemo === "ocr" || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp):/.test(conv.editDemo)
     Timer {
         running: window.richDemo
         interval: 4000
