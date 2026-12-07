@@ -124,6 +124,8 @@ fn expected_areas(input: &Path, password: Option<&str>, page: usize, pt: &PageTe
                     }
                 }
             }
+            // Links are not drawn.
+            TextEdit::Link { .. } => {}
             TextEdit::InsertShape { x, y, w, h, line_width, .. } => {
                 let m = 0.01 + line_width / pt.width.max(1.0) * 4.0;
                 out.push([x.min(x + w) - m, y.min(y + h) - m, w.abs() + 2.0 * m, h.abs() + 2.0 * m]);

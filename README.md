@@ -256,6 +256,10 @@ mirror, fade or delete it; drag it to move it, its corner to resize it.
 its fill, outline colour or width or to delete it, drag it to move it.
 **Draw ▾** draws a rectangle, ellipse, line or arrow (choose its fill,
 outline and width in the same menu) where you drag.
+Links are outlined in blue with a 🔗 badge: click it to send the link
+elsewhere or remove it. Select lines or paragraphs and **Link…** makes them
+a link: type a page number, a web address (https:// is added) or an e-mail
+address.
 While a line is edited, characters its font lacks are named with the font
 that will show them. After each edit the page is compared with how it was, in the background so
 the next edit is not held up: if anything outside the edited text changed,
@@ -357,6 +361,10 @@ start and end of the line are kept as they were too.
   ends with `n`, so a clip it sets keeps working), moves it or changes its
   colours, width and fill/outline (the painting operator is rewritten);
   `TextEdit::InsertShape` draws rectangles, ellipses, lines and arrows.
+* **Links.** `page_links()` lists a page's links with their boxes and
+  targets (`LinkTarget::Uri`, or `Page` with the spot on it, from /Dest or
+  GoTo actions, named destinations included); `TextEdit::Link` adds one
+  over a box, sends one elsewhere or removes it (the text stays).
 * **Outlined text** (letters converted to vector shapes, common in print and
   design exports) is recognised with Tesseract; editing removes the shapes of
   those letters and writes real text in an installed font of the recognised

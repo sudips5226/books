@@ -375,6 +375,18 @@ pub mod qobject {
         #[cxx_name = "insertShape"]
         fn insert_shape(self: Pin<&mut Converter>, kind: &QString, x: f64, y: f64, w: f64, h: f64, style: &QString);
 
+        /// Adds a link over a box (fractions of the page) to `target`: a page
+        /// number, or a web or e-mail address.
+        #[qinvokable]
+        #[cxx_name = "addLink"]
+        fn add_link(self: Pin<&mut Converter>, x: f64, y: f64, w: f64, h: f64, target: &QString);
+
+        /// Sends link `annot` (its index among the page's annotations) to
+        /// `target` (as for `addLink`), or removes it when `target` is empty.
+        #[qinvokable]
+        #[cxx_name = "setLink"]
+        fn set_link(self: Pin<&mut Converter>, annot: i32, target: &QString);
+
         /// Shows another picture file in place of picture `index`.
         #[qinvokable]
         #[cxx_name = "replaceImage"]
@@ -529,6 +541,8 @@ pub struct ConverterRust {
     outlined: Vec<pdf2word_core::edit::TextItem>,
     /// Form fields and free-text annotations of the previewed page.
     annots: Vec<pdf2word_core::edit::AnnotItem>,
+    /// Links of the page shown.
+    links: Vec<pdf2word_core::edit::LinkItem>,
     /// Notes of the edit shown as a preview (kept when it is applied).
     preview_notes: Vec<String>,
     /// Spell checker for text being typed, loaded on first use.
@@ -702,6 +716,7 @@ impl Default for ConverterRust {
             matches_source: PathBuf::new(),
             preview_edit: None,
             annots: Vec::new(),
+            links: Vec::new(),
             preview_notes: Vec::new(),
             speller: None,
             page_lang: None,
@@ -836,6 +851,29 @@ fn parse_change(st: &Value) -> pdf2word_core::edit::StyleChange {
         small_caps: st.get("smallCaps").and_then(Value::as_bool),
         size_scale: None,
     }
+}
+
+/// A link target typed by the user: a page number ("12", "p. 12", "#12"),
+/// an e-mail address, or a web address (https:// is added when missing).
+fn parse_link_target(s: &str, pages: i32) -> Option<pdf2word_core::edit::LinkTarget> {
+    use pdf2word_core::edit::LinkTarget;
+    let t = s.trim();
+    let digits = t.trim_start_matches(|c: char| !c.is_ascii_digit());
+    let lower = t.to_ascii_lowercase();
+    if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) && (t == digits || lower.starts_with('#') || lower.starts_with('p')) {
+        let n: usize = digits.parse().ok()?;
+        return (n >= 1 && n as i32 <= pages.max(1)).then_some(LinkTarget::Page { page: n - 1, y: None });
+    }
+    if t.is_empty() || t.contains(char::is_whitespace) {
+        return None;
+    }
+    if t.contains("://") || lower.starts_with("mailto:") || lower.starts_with("tel:") {
+        return Some(LinkTarget::Uri(t.to_string()));
+    }
+    if t.contains('@') {
+        return Some(LinkTarget::Uri(format!("mailto:{t}")));
+    }
+    t.contains('.').then(|| LinkTarget::Uri(format!("https://{t}")))
 }
 
 fn parse_align(s: &str) -> Option<pdf2word_core::edit::Align> {
@@ -1292,6 +1330,7 @@ impl qobject::Converter {
             let items = if editing { pdf2word_core::edit::page_text(&source, password.as_deref(), (page - 1) as usize, None).ok() } else { None };
             let outlined = if editing && ocr { pdf2word_core::edit::outlined_text(&source, password.as_deref(), (page - 1) as usize, &ocr_language, None).ok() } else { None };
             let annots = if editing { pdf2word_core::edit::annotation_texts(&source, password.as_deref(), Some((page - 1) as usize)).unwrap_or_default() } else { Vec::new() };
+            let links = if editing { pdf2word_core::edit::page_links(&source, password.as_deref(), (page - 1) as usize).unwrap_or_default() } else { Vec::new() };
             let status = if editing { pdf2word_core::edit::document_status(&source, password.as_deref()).ok() } else { None };
             let _ = qt_thread.queue(move |mut obj| {
                 // Ignore stale renders.
@@ -1306,6 +1345,7 @@ impl qobject::Converter {
                 if let Some(pt) = items.filter(|_| *obj.edit_mode()) {
                     obj.as_mut().rust_mut().outlined = outlined.unwrap_or_default();
                     obj.as_mut().rust_mut().annots = annots;
+                    obj.as_mut().rust_mut().links = links;
                     obj.as_mut().set_page_text_value(pt);
                 }
                 match result {
@@ -1613,7 +1653,21 @@ impl qobject::Converter {
                     "x": a.x, "y": a.y, "w": a.w, "h": a.h, "multiline": a.multiline, "readOnly": a.read_only, "maxLen": a.max_len })
             })
             .collect();
-        let v = json!({ "w": pt.width, "h": pt.height, "outlined": pt.outlined_shapes, "recognised": !self.rust().outlined.is_empty(), "items": items,
+        let links: Vec<Value> = self
+            .rust()
+            .links
+            .iter()
+            .map(|l| {
+                use pdf2word_core::edit::LinkTarget;
+                let (kind, label) = match &l.target {
+                    LinkTarget::Uri(u) => ("uri", u.clone()),
+                    LinkTarget::Page { page, .. } => ("page", format!("Page {}", page + 1)),
+                    LinkTarget::Other(s) => ("other", if s.is_empty() { "Another kind of link".to_string() } else { format!("{s} link") }),
+                };
+                json!({ "annot": l.annot, "x": l.x, "y": l.y, "w": l.w, "h": l.h, "kind": kind, "label": label })
+            })
+            .collect();
+        let v = json!({ "w": pt.width, "h": pt.height, "outlined": pt.outlined_shapes, "links": links, "recognised": !self.rust().outlined.is_empty(), "items": items,
             "paragraphs": paras, "images": images, "shapes": shapes, "tables": tables, "cells": cells, "annots": annots });
         // The page's language, for checking short pieces being typed.
         let sample: String = self.runs().iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
@@ -2561,6 +2615,34 @@ impl qobject::Converter {
         let change = pdf2word_core::edit::ImageChange::Place { x: x as f32, y: y as f32, w: w as f32, h: h as f32 };
         let edit = pdf2word_core::edit::TextEdit::Image { page: self.page_index(), path, change };
         self.apply("Placing the picture", vec![edit], false);
+    }
+
+    pub fn add_link(mut self: Pin<&mut Self>, x: f64, y: f64, w: f64, h: f64, target: &QString) {
+        use pdf2word_core::edit::{LinkChange, TextEdit};
+        let Some(target) = parse_link_target(&target.to_string(), *self.page_count()) else {
+            self.as_mut().set_status(QString::from("Give a page number or a web or e-mail address"));
+            return;
+        };
+        let change = LinkChange::Add { x: x as f32, y: y as f32, w: w as f32, h: h as f32, target };
+        let page = self.page_index();
+        self.apply("Adding a link", vec![TextEdit::Link { page, change }], false);
+    }
+
+    pub fn set_link(mut self: Pin<&mut Self>, annot: i32, target: &QString) {
+        use pdf2word_core::edit::{LinkChange, TextEdit};
+        let Ok(annot) = usize::try_from(annot) else { return };
+        let t = target.to_string();
+        let change = if t.trim().is_empty() {
+            LinkChange::Delete { annot }
+        } else {
+            let Some(target) = parse_link_target(&t, *self.page_count()) else {
+                self.as_mut().set_status(QString::from("Give a page number or a web or e-mail address"));
+                return;
+            };
+            LinkChange::Target { annot, target }
+        };
+        let page = self.page_index();
+        self.apply(if t.trim().is_empty() { "Removing the link" } else { "Changing the link" }, vec![TextEdit::Link { page, change }], false);
     }
 
     pub fn change_image(self: Pin<&mut Self>, index: i32, change: &QString) {

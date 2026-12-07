@@ -24,6 +24,7 @@ mod flow;
 mod fontmatch;
 mod fonts;
 mod history;
+mod links;
 mod objects;
 mod quality;
 mod tables;
@@ -46,6 +47,7 @@ pub use objects::{Align, ObjPath};
 pub use annots::{annotation_texts, AnnotItem, AnnotKind};
 pub use conform::{document_status, DocumentStatus};
 pub use history::History;
+pub use links::{page_links, LinkChange, LinkItem, LinkTarget};
 pub use quality::{check_edits, EditQuality, PageQuality};
 pub use search::{dictionaries, personal_words_path, spell_check, Misspelling, SpellCheck, Speller, StyleFilter};
 pub use tables::{TableCell, TableInfo};
@@ -418,6 +420,8 @@ pub enum TextEdit {
     /// from its top-left to its bottom-right corner, so `w` or `h` can be
     /// negative). `line_width` in points.
     InsertShape { page: usize, kind: ShapeKind, x: f32, y: f32, w: f32, h: f32, fill: Option<[u8; 3]>, stroke: Option<[u8; 3]>, line_width: f32 },
+    /// Adds, retargets or removes a link ([`page_links`]).
+    Link { page: usize, change: LinkChange },
 }
 
 /// A box on a page (fractions of the displayed page) that text flows through.
@@ -447,7 +451,8 @@ impl TextEdit {
             | TextEdit::Paragraph { page, .. }
             | TextEdit::Cell { page, .. }
             | TextEdit::Shape { page, .. }
-            | TextEdit::InsertShape { page, .. } => *page,
+            | TextEdit::InsertShape { page, .. }
+            | TextEdit::Link { page, .. } => *page,
             TextEdit::Story { frames, .. } => frames.first().map(|f| f.page).unwrap_or(0),
         }
     }
@@ -1737,7 +1742,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 | TextEdit::Paragraph { objects, .. }
                 | TextEdit::StyledRun { objects, .. }
                 | TextEdit::Cell { objects, .. } => objects,
-                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } | TextEdit::Story { .. } | TextEdit::Shape { .. } | TextEdit::InsertShape { .. } => &[],
+                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } | TextEdit::Story { .. } | TextEdit::Shape { .. } | TextEdit::InsertShape { .. } | TextEdit::Link { .. } => &[],
             };
             for o in objects {
                 if !touched.insert(o.clone()) {
@@ -1779,6 +1784,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 TextEdit::Story { .. } => {}
                 TextEdit::Shape { path, change, .. } => self.shape(&mut plan, &a, path, change)?,
                 TextEdit::InsertShape { kind, x, y, w, h, fill, stroke, line_width, .. } => self.insert_shape(&mut plan, &a, *kind, [*x, *y, *w, *h], *fill, *stroke, *line_width)?,
+                TextEdit::Link { change, .. } => links::apply(&mut self.doc, &self.page_ids, page, change)?,
                 TextEdit::AnnotationText { annot, text, .. } => {
                     let page_id = self.page_ids[page];
                     annots::set_text(&mut self.doc, &mut self.ctx, page, page_id, *annot, text, &mut self.pending_aps)?

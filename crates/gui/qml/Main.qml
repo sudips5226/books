@@ -34,6 +34,19 @@ ApplicationWindow {
     property string shapeStroke: "#1f4e79"
     property real shapeWidth: 1.5
     readonly property var shapes: pageText.shapes || []
+    readonly property var links: pageText.links || []
+    // The box around the selected lines or paragraphs (fractions of the page), or null.
+    function selectionBox() {
+        var sel = editIndex >= 0 ? [editIndex] : selection
+        if (sel.length === 0) return null
+        var x0 = 1, y0 = 1, x1 = 0, y1 = 0
+        for (var k = 0; k < sel.length; k++) {
+            var t = paragraphMode ? paragraphs[sel[k]] : textItems[sel[k]]
+            if (!t) continue
+            x0 = Math.min(x0, t.x); y0 = Math.min(y0, t.y); x1 = Math.max(x1, t.x + t.w); y1 = Math.max(y1, t.y + t.h)
+        }
+        return x1 > x0 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : null
+    }
     // A picture being cropped (its index), or -1.
     property int cropIndex: -1
     // Edit whole paragraphs instead of single lines.
@@ -441,6 +454,46 @@ ApplicationWindow {
         defaultSuffix: "pdf"
         nameFilters: ["PDF documents (*.pdf)"]
         onAccepted: conv.saveEditedPdf(selectedFile)
+    }
+
+    // Where a link goes: a page number, or a web or e-mail address.
+    Dialog {
+        id: linkDialog
+        // The link changed (its annotation index), or -1 for a new one over `box`.
+        property int annot: -1
+        property var box: null
+        property string current: ""
+        title: annot >= 0 ? "Change the link" : "Add a link"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 80, 460)
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onOpened: { linkField.text = current; linkField.selectAll(); linkField.forceActiveFocus() }
+        onAccepted: {
+            if (annot >= 0) conv.setLink(annot, linkField.text)
+            else if (box) conv.addLink(box.x, box.y, box.w, box.h, linkField.text)
+        }
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 8
+            TextField {
+                id: linkField
+                Layout.fillWidth: true
+                placeholderText: "example.com, name@example.com or a page number"
+                onAccepted: linkDialog.accept()
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                color: window.subtle
+                text: "A number goes to that page of this document (1 to " + conv.pageCount + "); an address opens in the browser or the mail program."
+            }
+            Button {
+                visible: linkDialog.annot >= 0
+                text: "Remove the link"
+                onClicked: { conv.setLink(linkDialog.annot, ""); linkDialog.close() }
+            }
+        }
     }
 
     // Add new text where the page was clicked, or in a box drawn on it.
@@ -1649,6 +1702,38 @@ ApplicationWindow {
                         MenuItem { text: "Delete picture"; onTriggered: conv.deleteImage(imageMenu.index) }
                     }
 
+                    // Links: a thin blue box, and a badge to change or remove the link.
+                    Repeater {
+                        model: conv.editMode && preview.status === Image.Ready ? window.links : []
+                        delegate: Rectangle {
+                            id: lnk
+                            required property var modelData
+                            x: editOverlay.x + modelData.x * editOverlay.width
+                            y: editOverlay.y + modelData.y * editOverlay.height
+                            width: modelData.w * editOverlay.width
+                            height: modelData.h * editOverlay.height
+                            z: 12
+                            color: "transparent"
+                            border.color: "#1565c0"
+                            border.width: 1
+                            Rectangle {
+                                width: 16; height: 16; radius: 8
+                                x: parent.width - 8; y: -8
+                                color: badge.containsMouse ? "#0d47a1" : "#1565c0"
+                                Text { anchors.centerIn: parent; text: "🔗"; font.pixelSize: 9; color: "white" }
+                                MouseArea {
+                                    id: badge
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: { linkDialog.annot = lnk.modelData.annot; linkDialog.box = null; linkDialog.current = lnk.modelData.kind === "page" ? lnk.modelData.label.replace("Page ", "") : lnk.modelData.label; linkDialog.open() }
+                                }
+                                ToolTip.text: lnk.modelData.label
+                                ToolTip.visible: badge.containsMouse
+                            }
+                        }
+                    }
+
                     // Shapes: in shape mode, click one to change it, drag to move it.
                     Repeater {
                         model: conv.editMode && window.shapeMode && preview.status === Image.Ready ? window.shapes : []
@@ -2581,6 +2666,22 @@ ApplicationWindow {
                                 }
                             }
                         }
+                    }
+                    Button {
+                        text: "Link…"
+                        visible: window.selection.length > 0 || window.editIndex >= 0
+                        enabled: !conv.editBusy
+                        onClicked: {
+                            var b = window.selectionBox()
+                            if (!b) return
+                            window.closeEditor(true)
+                            linkDialog.annot = -1
+                            linkDialog.box = b
+                            linkDialog.current = ""
+                            linkDialog.open()
+                        }
+                        ToolTip.text: "Make the selected text a link to a page or a web or e-mail address"
+                        ToolTip.visible: hovered
                     }
                     Button {
                         text: "Flow into a box…"
@@ -3647,7 +3748,28 @@ ApplicationWindow {
             shapePopup.open()
         }
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape):/.test(conv.editDemo)
+    // "link-add:target" links the "Visit our website" line to the target
+    // and opens the link's badge dialog.
+    Timer {
+        running: conv.editDemo.startsWith("link-add:")
+        interval: 4000
+        onTriggered: {
+            for (var i = 0; i < window.textItems.length; i++)
+                if (window.textItems[i].text.indexOf("Revenue grew") === 0) { window.selection = [i]; break }
+            var b = window.selectionBox()
+            conv.addLink(b.x, b.y, b.w, b.h, conv.editDemo.substring(9))
+        }
+    }
+    Timer {
+        running: conv.editDemo.startsWith("link-add:")
+        interval: 8000
+        onTriggered: {
+            var l = window.links[window.links.length - 1]
+            if (!l) return
+            linkDialog.annot = l.annot; linkDialog.box = null; linkDialog.current = l.label; linkDialog.open()
+        }
+    }
+    readonly property bool namedDemo: conv.editDemo === "ocr" || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add):/.test(conv.editDemo)
     Timer {
         running: window.richDemo
         interval: 4000

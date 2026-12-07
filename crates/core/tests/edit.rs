@@ -1939,3 +1939,44 @@ fn shapes_are_listed_restyled_moved_deleted_and_drawn() {
     assert_eq!(page_pixel(&out, 0.2, 0.25), [200, 0, 0]);
     assert_eq!(page_pixel(&out, 0.11, 0.21), [255, 255, 255], "outside the ellipse");
 }
+
+#[test]
+fn links_are_added_sent_elsewhere_and_removed() {
+    use pdf2word_core::edit::{page_links, LinkChange, LinkTarget};
+    if !pdfium_available() {
+        return;
+    }
+    let input = two_pages(&make_pdf("links1.pdf", LINES, 0), "links.pdf");
+    assert!(page_links(&input, None, 0).unwrap().is_empty());
+    let hello = item(&text_items(&input, None, 0, None).unwrap(), "Hello world").clone();
+    let out = tmp("links-out.pdf");
+    let add = |target| TextEdit::Link { page: 0, change: LinkChange::Add { x: hello.x, y: hello.y, w: hello.w, h: hello.h, target } };
+    let edits = [add(LinkTarget::Uri("https://example.com/".into())), add(LinkTarget::Page { page: 1, y: Some(0.25) })];
+    apply_edits(&input, None, &edits, &out, None).unwrap();
+    let links = page_links(&out, None, 0).unwrap();
+    assert_eq!(links.len(), 2);
+    assert!((links[0].x - hello.x).abs() < 0.002 && (links[0].w - hello.w).abs() < 0.002 && (links[0].y - hello.y).abs() < 0.002, "{:?} {hello:?}", links[0]);
+    assert_eq!(links[0].target, LinkTarget::Uri("https://example.com/".into()));
+    match &links[1].target {
+        LinkTarget::Page { page: 1, y: Some(y) } => assert!((y - 0.25).abs() < 0.002, "{y}"),
+        t => panic!("{t:?}"),
+    }
+    // PDFium sees the web link too.
+    {
+        let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+        let doc = pdfium.load_pdf_from_file(&out, None).unwrap();
+        let page = doc.pages().get(0).unwrap();
+        let uris: Vec<String> = page.links().iter().filter_map(|l| l.action().and_then(|a| a.as_uri_action().and_then(|u| u.uri().ok()))).collect();
+        assert_eq!(uris, vec!["https://example.com/".to_string()]);
+    }
+
+    // Sent elsewhere, then the first removed.
+    let out2 = tmp("links-out2.pdf");
+    let edits = [TextEdit::Link { page: 0, change: LinkChange::Target { annot: links[1].annot, target: LinkTarget::Uri("mailto:someone@example.com".into()) } }];
+    apply_edits(&out, None, &edits, &out2, None).unwrap();
+    let out3 = tmp("links-out3.pdf");
+    apply_edits(&out2, None, &[TextEdit::Link { page: 0, change: LinkChange::Delete { annot: links[0].annot } }], &out3, None).unwrap();
+    let left = page_links(&out3, None, 0).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].target, LinkTarget::Uri("mailto:someone@example.com".into()));
+}
