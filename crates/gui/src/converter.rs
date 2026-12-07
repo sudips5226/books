@@ -1550,7 +1550,7 @@ impl qobject::Converter {
             return Vec::new();
         }
         let objects = p.items.iter().filter_map(|i| pt.items.get(*i)).flat_map(|i| i.objects.clone()).collect();
-        vec![pdf2word_core::edit::TextEdit::Paragraph { page: self.page_index(), objects, text, fit, push_down, flow }]
+        vec![pdf2word_core::edit::TextEdit::Paragraph { page: self.page_index(), objects, text, fit, push_down, flow, spans: Vec::new(), format: Default::default() }]
     }
 
     pub fn edit_paragraph(self: Pin<&mut Self>, index: i32, text: &QString, fit: bool, push_down: bool, flow: bool) {

@@ -9,6 +9,7 @@ use crate::extract::PageTransform;
 /// Indices from the page's objects down through nested form objects.
 pub type ObjPath = Vec<usize>;
 
+#[derive(Clone, Debug)]
 pub(crate) struct PObj {
     pub path: ObjPath,
     /// Origin of the first glyph (container space).

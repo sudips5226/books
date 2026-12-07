@@ -3,3 +3,4 @@
 /dist
 .qmlls.ini
 __pycache__/
+/pdfium

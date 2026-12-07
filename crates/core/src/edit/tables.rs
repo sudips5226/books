@@ -249,7 +249,7 @@ impl Session<'_, '_> {
             // Text inside a form: write with an installed font like it.
             let base = fonts::strip_subset(&o.font).to_string();
             let family = if base.is_empty() { crate::fonts::analyse_font_name(&o.font).family } else { crate::fonts::analyse_font_name(&base).family };
-            let style = NewTextStyle { family, bold: o.bold_flag || o.fill_stroke, italic: o.italic_flag || o.skewed() };
+            let style = NewTextStyle { family, bold: o.bold_flag || o.fill_stroke, italic: o.italic_flag || o.skewed(), ..Default::default() };
             for (i, l) in lines.iter().enumerate() {
                 self.draw_text(plan, a, cell[0] + pad, first_base + i as f64 * 1.2 * size, l, size, o.color, &style, Some(cell[2] - cell[0] - 2.0 * pad))?;
             }

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use lopdf::{dictionary, Document, Object, Stream};
 use pdf2word_core::edit::{
-    apply_edits, compact, find_replace, find_text, outlined_text, page_text, replace_matches, text_items, FindOptions, ImageChange, NewTextStyle, StyleChange,
-    TextEdit, TextItem,
+    apply_edits, compact, find_replace, find_text, outlined_text, page_text, replace_matches, text_items, Align, FindOptions, ImageChange, NewTextStyle, ParagraphFormat,
+    Script, StyleChange, StyledSpan, TextEdit, TextItem,
 };
 
 fn pdfium_available() -> bool {
@@ -292,7 +292,7 @@ fn paragraphs_rewrap_and_push_text_down() {
     let objects = para.items.iter().flat_map(|i| pt.items[*i].objects.clone()).collect();
     let text = format!("{} It was a very long day for everybody involved, and the fox was tired.", para.text);
     let out = tmp("para-out.pdf");
-    apply_edits(&input, None, &[TextEdit::Paragraph { page: 0, objects, text: text.clone(), fit: false, push_down: true, flow: false }], &out, None).unwrap();
+    apply_edits(&input, None, &[TextEdit::Paragraph { page: 0, objects, text: text.clone(), fit: false, push_down: true, flow: false, spans: Vec::new(), format: Default::default() }], &out, None).unwrap();
     let after = page_text(&out, None, 0, None).unwrap();
     let p2 = after.paragraphs.iter().find(|p| p.text.starts_with("The quick")).unwrap();
     assert!(p2.lines >= 4, "{} lines: {}", p2.lines, p2.text);
@@ -728,7 +728,7 @@ fn text_flows_into_the_next_column_and_a_new_page() {
     let extra = "added words ".repeat(40);
     let text = format!("{} {}", p.text, extra.trim());
     let out = tmp("flow-out.pdf");
-    let report = apply_edits(&input, None, &[TextEdit::Paragraph { page: 0, objects, text, fit: false, push_down: true, flow: true }], &out, None).unwrap();
+    let report = apply_edits(&input, None, &[TextEdit::Paragraph { page: 0, objects, text, fit: false, push_down: true, flow: true, spans: Vec::new(), format: Default::default() }], &out, None).unwrap();
     assert!(!report.notes.is_empty());
     assert_eq!(pdf2word_core::inspect(&out, None, None).unwrap().pages, 2, "a page is added for the text that no longer fits");
     let words = |page: usize| -> Vec<String> {
@@ -753,4 +753,146 @@ fn text_flows_into_the_next_column_and_a_new_page() {
     // The last lines of the second column moved to the new page.
     assert!(words(1).iter().any(|w| w == "c1l39"));
     assert!(!words(0).iter().any(|w| w == "c1l39"));
+}
+
+fn para_objects(pt: &pdf2word_core::edit::PageText, start: &str) -> Vec<Vec<usize>> {
+    let para = pt.paragraphs.iter().find(|p| p.text.starts_with(start)).unwrap_or_else(|| panic!("no paragraph {start:?}"));
+    para.items.iter().flat_map(|i| pt.items[*i].objects.clone()).collect()
+}
+
+/// Right edges (points) of the lines of the paragraph starting with `start`.
+fn line_rights(pt: &pdf2word_core::edit::PageText, start: &str) -> Vec<f32> {
+    let para = pt.paragraphs.iter().find(|p| p.text.starts_with(start)).unwrap();
+    let mut lines: Vec<(f32, f32)> = Vec::new();
+    for i in &para.items {
+        let it = &pt.items[*i];
+        let r = (it.x + it.w) * pt.width;
+        match lines.iter_mut().find(|l| (l.0 - it.baseline).abs() < 0.002) {
+            Some(l) => l.1 = l.1.max(r),
+            None => lines.push((it.baseline, r)),
+        }
+    }
+    lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    lines.into_iter().map(|l| l.1).collect()
+}
+
+#[test]
+fn justified_paragraphs_are_composed_and_hyphenated() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = make_pdf("just.pdf", PARA, 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let objects = para_objects(&pt, "The quick");
+    let text = "The quick brown fox jumps over the lazy dog and keeps running through the extraordinarily long grass of the meadow until the evening comes, unquestionably exhausted.".to_string();
+    let format = ParagraphFormat { align: Some(Align::Justify), hyphenate: Some(true), ..Default::default() };
+    let out = tmp("just-out.pdf");
+    let edit = TextEdit::Paragraph { page: 0, objects, text: text.clone(), fit: false, push_down: true, flow: false, spans: Vec::new(), format };
+    apply_edits(&input, None, &[edit], &out, None).unwrap();
+    let after = page_text(&out, None, 0, None).unwrap();
+    let rights = line_rights(&after, "The quick");
+    assert!(rights.len() >= 3, "{rights:?}");
+    // Every line but the last ends at the same right edge.
+    let full = &rights[..rights.len() - 1];
+    let max = full.iter().cloned().fold(0.0f32, f32::max);
+    assert!(full.iter().all(|r| (max - r).abs() < 1.5), "justified lines end at {rights:?}");
+    assert!(rights.last().unwrap() < &(max - 5.0), "the last line is not stretched: {rights:?}");
+    // The words are all there (a hyphenated word is joined again).
+    let p2 = after.paragraphs.iter().find(|p| p.text.starts_with("The quick")).unwrap();
+    assert_eq!(p2.text.replace("- ", "").split_whitespace().collect::<Vec<_>>(), text.split_whitespace().collect::<Vec<_>>(), "{}", p2.text);
+}
+
+#[test]
+fn paragraph_spans_and_formatting() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = make_pdf("spans.pdf", PARA, 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let objects = para_objects(&pt, "The quick");
+    let text = "The quick brown fox jumps over the lazy dog. E=mc2 is famous.".to_string();
+    let at = |w: &str| text.find(w).unwrap();
+    let spans = vec![
+        StyledSpan { start: at("brown"), end: at("brown") + 5, change: StyleChange { bold: Some(true), color: Some([200, 0, 0]), ..Default::default() } },
+        StyledSpan { start: at("lazy"), end: at("lazy") + 8, change: StyleChange { underline: Some(true), ..Default::default() } },
+        StyledSpan { start: at("mc2") + 2, end: at("mc2") + 3, change: StyleChange { script: Some(Script::Super), ..Default::default() } },
+        StyledSpan { start: at("famous"), end: at("famous") + 6, change: StyleChange { size: Some(14.0), letter_spacing: Some(0.1), ..Default::default() } },
+    ];
+    let format = ParagraphFormat { list: Some("•".into()), line_spacing: Some(1.6), space_before: Some(6.0), ..Default::default() };
+    let out = tmp("spans-out.pdf");
+    let edit = TextEdit::Paragraph { page: 0, objects, text: text.clone(), fit: false, push_down: true, flow: false, spans, format };
+    let report = apply_edits(&input, None, &[edit], &out, None).unwrap();
+    let after = page_text(&out, None, 0, None).unwrap();
+    let brown = after.items.iter().find(|i| i.text.trim() == "brown").unwrap_or_else(|| panic!("{:?}", texts(&after.items)));
+    assert!(brown.bold && brown.color == [200, 0, 0], "{brown:?} {:?}", report.notes);
+    let two = after.items.iter().find(|i| i.text.trim() == "2").unwrap();
+    let mc = after.items.iter().find(|i| i.text.contains("mc")).unwrap();
+    assert!(two.size < mc.size * 0.8 && two.baseline < mc.baseline, "superscript {two:?} {mc:?}");
+    let famous = after.items.iter().find(|i| i.text.contains("famous")).unwrap();
+    assert!((famous.size - 14.0).abs() < 0.6, "{famous:?}");
+    // The list marker hangs before the text, the underline is drawn.
+    let bullet = after.items.iter().find(|i| i.text.trim() == "•").unwrap_or_else(|| panic!("{:?}", texts(&after.items)));
+    let the = after.items.iter().find(|i| i.text.starts_with("The")).unwrap();
+    assert!(bullet.x < the.x - 0.005, "{bullet:?} {the:?}");
+    assert!(page_content(&out).contains(" h f Q"), "no underline drawn");
+    // Space before moved the paragraph down.
+    let old_top = pt.items.iter().find(|i| i.text.starts_with("The quick")).unwrap().baseline;
+    assert!((the.baseline - old_top) * 792.0 > 4.0, "{} {}", the.baseline, old_top);
+}
+
+#[test]
+fn paragraph_box_and_alignment() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = make_pdf("box.pdf", PARA, 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let objects = para_objects(&pt, "The quick");
+    let para = pt.paragraphs.iter().find(|p| p.text.starts_with("The quick")).unwrap().clone();
+    // A narrower box, centred.
+    let format = ParagraphFormat { align: Some(Align::Center), left: Some(para.x + 0.1), right: Some(para.x + para.w - 0.1), ..Default::default() };
+    let out = tmp("box-out.pdf");
+    let edit = TextEdit::Paragraph { page: 0, objects, text: para.text.clone(), fit: false, push_down: true, flow: false, spans: Vec::new(), format };
+    apply_edits(&input, None, &[edit], &out, None).unwrap();
+    let after = page_text(&out, None, 0, None).unwrap();
+    let p2 = after.paragraphs.iter().find(|p| p.text.starts_with("The quick")).unwrap();
+    assert!(p2.lines > para.lines, "{} lines", p2.lines);
+    assert!(p2.x >= para.x + 0.09 && p2.x + p2.w <= para.x + para.w - 0.09, "{p2:?}");
+    let mid = para.x + para.w / 2.0;
+    for i in &p2.items {
+        let it = &after.items[*i];
+        assert!(((it.x + it.w / 2.0) - mid).abs() < 0.02, "line not centred: {it:?}");
+    }
+}
+
+#[test]
+fn runs_get_lines_scripts_spacing_and_families() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = make_pdf("deco.pdf", LINES, 0);
+    let items = text_items(&input, None, 0, None).unwrap();
+    let hello = item(&items, "Hello world");
+    let second = item(&items, "Second line");
+    let out = tmp("deco-out.pdf");
+    let edits = [
+        TextEdit::Restyle {
+            page: 0,
+            objects: hello.objects.clone(),
+            text: None,
+            change: StyleChange { underline: Some(true), letter_spacing: Some(0.2), family: Some("Liberation Serif".into()), ..Default::default() },
+            fit: false,
+        },
+        TextEdit::Restyle { page: 0, objects: second.objects.clone(), text: None, change: StyleChange { script: Some(Script::Sub), strike: Some(true), scale: Some(0.8), ..Default::default() }, fit: false },
+    ];
+    let report = apply_edits(&input, None, &edits, &out, None).unwrap();
+    let after = text_items(&out, None, 0, None).unwrap();
+    let h = after.iter().find(|i| i.text.contains("Hello")).unwrap();
+    assert!(h.w > hello.w * 1.15, "letter spacing widens the run: {h:?} {hello:?} {:?}", report.notes);
+    if std::path::Path::new("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf").exists() {
+        assert!(h.font.contains("Serif"), "{h:?}");
+    }
+    let s = after.iter().find(|i| i.text.contains("Second")).unwrap();
+    assert!(s.size < second.size * 0.8 && s.baseline > second.baseline, "subscript: {s:?} {second:?}");
+    assert!(page_content(&out).matches(" h f Q").count() >= 2, "underline and strike-through drawn");
 }

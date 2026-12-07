@@ -16,11 +16,13 @@
 //! Edits are saved as incremental updates (fast for big files); [`compact`]
 //! rewrites a file without its earlier revisions.
 
+mod compose;
 mod content;
 mod flow;
 mod fonts;
 mod objects;
 mod tables;
+mod typeset;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -131,9 +133,20 @@ pub struct NewTextStyle {
     pub family: String,
     pub bold: bool,
     pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
 }
 
-/// Changes to the look of a run (`None` keeps the current value).
+/// Raised or lowered text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Script {
+    #[default]
+    Normal,
+    Super,
+    Sub,
+}
+
+/// Changes to the look of text (`None` keeps the current value).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StyleChange {
     pub bold: Option<bool>,
@@ -141,6 +154,70 @@ pub struct StyleChange {
     /// Font size in points as it appears on the page.
     pub size: Option<f32>,
     pub color: Option<[u8; 3]>,
+    /// Another font family (an installed font).
+    pub family: Option<String>,
+    pub underline: Option<bool>,
+    pub strike: Option<bool>,
+    pub script: Option<Script>,
+    /// Space added between letters, in em (0.1 = a tenth of the font size).
+    pub letter_spacing: Option<f32>,
+    /// Horizontal scale of the letters (1 = unchanged).
+    pub scale: Option<f32>,
+}
+
+impl StyleChange {
+    /// Whether it changes nothing.
+    pub fn is_empty(&self) -> bool {
+        *self == StyleChange::default()
+    }
+
+    /// `other`'s values where it has them, else this one's.
+    pub fn merged(&self, other: &StyleChange) -> StyleChange {
+        StyleChange {
+            bold: other.bold.or(self.bold),
+            italic: other.italic.or(self.italic),
+            size: other.size.or(self.size),
+            color: other.color.or(self.color),
+            family: other.family.clone().or_else(|| self.family.clone()),
+            underline: other.underline.or(self.underline),
+            strike: other.strike.or(self.strike),
+            script: other.script.or(self.script),
+            letter_spacing: other.letter_spacing.or(self.letter_spacing),
+            scale: other.scale.or(self.scale),
+        }
+    }
+}
+
+/// A style change for characters `start..end` of a text (char offsets).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StyledSpan {
+    pub start: usize,
+    pub end: usize,
+    pub change: StyleChange,
+}
+
+/// Paragraph formatting (`None` keeps what the paragraph has). Lengths are
+/// in points of the displayed page; positions are fractions of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParagraphFormat {
+    pub align: Option<Align>,
+    /// Distance between baselines as a multiple of the font size (1.2 is usual).
+    pub line_spacing: Option<f32>,
+    /// Left and right edges of the paragraph's box (fractions of the page width).
+    pub left: Option<f32>,
+    pub right: Option<f32>,
+    /// Top of the paragraph's box (fraction of the page height): moves it.
+    pub top: Option<f32>,
+    /// Indent of the first line (negative: hanging).
+    pub first_indent: Option<f32>,
+    /// Extra space before and after the paragraph.
+    pub space_before: Option<f32>,
+    pub space_after: Option<f32>,
+    /// A list marker ("•", "1.", "a)") set before the first line, with the
+    /// lines indented after it.
+    pub list: Option<String>,
+    /// Hyphenate words at line ends (default: justified paragraphs only).
+    pub hyphenate: Option<bool>,
 }
 
 /// One change to a PDF's text. Pages are 0-based; objects are [`TextItem::objects`].
@@ -174,8 +251,9 @@ pub enum TextEdit {
     /// taking more lines; with `push_down` the text below moves down when the
     /// paragraph grows; with `flow` lines that no longer fit in the column
     /// move on to the next column and page (pages are added when needed).
-    /// A `\n` in `text` starts a new line.
-    Paragraph { page: usize, objects: Vec<ObjPath>, text: String, fit: bool, push_down: bool, flow: bool },
+    /// A `\n` in `text` starts a new line. `spans` style parts of the text
+    /// (char offsets in `text`); `format` changes the paragraph's layout.
+    Paragraph { page: usize, objects: Vec<ObjPath>, text: String, fit: bool, push_down: bool, flow: bool, spans: Vec<StyledSpan>, format: ParagraphFormat },
     /// Rewrites the text of a table cell ([`TableCell`]), wrapping it inside
     /// the cell's box (fractions of the displayed page). With `fit` the text
     /// is made smaller when it would not fit the cell. A `\n` starts a new line.
@@ -788,10 +866,23 @@ struct SegRun {
     tm: Option<Mat>,
     items: Vec<Item>,
     base_rise: f64,
+    /// Underlines and strike-through lines, in the run's text space.
+    deco: Vec<Deco>,
+}
+
+/// A line drawn with text (underline, strike-through): from `x0` to `x1` at
+/// height `y` (the run's text space, before its matrix), `thick` thick.
+#[derive(Clone, Debug)]
+struct Deco {
+    x0: f64,
+    x1: f64,
+    y: f64,
+    thick: f64,
+    color: [u8; 3],
 }
 
 /// How a paragraph is laid out again.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Wrap {
     /// Make the text smaller (down to 70 %, or 60 % in a frame) rather than use more lines.
     fit: bool,
@@ -801,6 +892,9 @@ struct Wrap {
     flow: bool,
     /// A box to wrap in (display points: left, top, right, bottom), such as a table cell.
     frame: Option<[f64; 4]>,
+    /// Styles of parts of the new text.
+    spans: Vec<StyledSpan>,
+    format: ParagraphFormat,
 }
 
 /// A paragraph laid out again.
@@ -821,6 +915,8 @@ struct Wrapped {
     runs: Vec<usize>,
     /// More lines than the frame holds.
     overfull: bool,
+    /// How much taller the paragraph got (anchor text space, downwards).
+    grown: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -1096,8 +1192,9 @@ impl<'a, 'b> Session<'a, 'b> {
                     let v = display_to_page_vec(&a.tf, *dx as f64 * a.tf.width() as f64, *dy as f64 * a.tf.height() as f64);
                     self.move_objects(&mut plan, &a, objects, v)?
                 }
-                TextEdit::Paragraph { objects, text, fit, push_down, flow, .. } => {
-                    self.paragraph(&mut plan, &a, objects, text, Wrap { fit: *fit, push_down: *push_down, flow: *flow, frame: None }, &mut touched)?
+                TextEdit::Paragraph { objects, text, fit, push_down, flow, spans, format, .. } => {
+                    let wrap = Wrap { fit: *fit, push_down: *push_down, flow: *flow, frame: None, spans: spans.clone(), format: format.clone() };
+                    self.paragraph(&mut plan, &a, objects, text, wrap, &mut touched)?
                 }
                 TextEdit::Cell { x, y, w, h, objects, text, fit, .. } => {
                     let (dw, dh) = (a.tf.width() as f64, a.tf.height() as f64);
@@ -1361,7 +1458,15 @@ impl<'a, 'b> Session<'a, 'b> {
         let width = pieces_advance(&pieces, size, 0.0, 0.0, 1.0);
         let tz = max_width.filter(|w| *w > 0.0 && width > *w * 1.01).map(|w| (w / width).max(0.5));
         let c = self.container(plan, &a.po, &[])?;
-        let run = SegRun { font: Some(RunFont::Fallback(fb)), size, color: Some(color), tz, tm: Some(m), items: pieces.into_iter().map(Item::Piece).collect(), ..Default::default() };
+        let shown = width * tz.unwrap_or(1.0);
+        let mut deco = Vec::new();
+        if style.underline {
+            deco.push(Deco { x0: 0.0, x1: shown, y: -0.12 * size, thick: 0.055 * size, color });
+        }
+        if style.strike {
+            deco.push(Deco { x0: 0.0, x1: shown, y: 0.28 * size, thick: 0.05 * size, color });
+        }
+        let run = SegRun { font: Some(RunFont::Fallback(fb)), size, color: Some(color), tz, tm: Some(m), items: pieces.into_iter().map(Item::Piece).collect(), deco, ..Default::default() };
         plan.containers[c].appended.push(Out::Block(Segment { prefix: String::new(), reset: false, runs: vec![run], resume: String::new() }));
         Ok(())
     }
@@ -1679,63 +1784,78 @@ impl<'a, 'b> Session<'a, 'b> {
         if text.trim().is_empty() {
             return self.delete(plan, a, objects);
         }
-        let meta_info = plan.containers[c].fonts.get(&content::decode_name(&first.font)).map(|m| (m.family.clone(), m.base.clone(), m.bold, m.italic));
-        let (family, base, font_bold, font_italic) = meta_info.unwrap_or_else(|| ("Arial".into(), String::new(), o.bold_flag, o.italic_flag));
-        let cur_bold = font_bold || o.fill_stroke;
-        let cur_italic = font_italic || o.skewed();
-        let want_bold = change.bold.unwrap_or(cur_bold);
-        let want_italic = change.italic.unwrap_or(cur_italic);
-
-        // The font: the run's own when its style already matches, else the
-        // installed face of the family, else synthetic bold/italic.
-        let mut synth_bold = false;
-        let mut synth_italic = false;
-        let (fb, pieces) = if want_bold == font_bold && want_italic == font_italic {
-            self.pieces_for(page, plan, c, &first, o, &text)?
-        } else if let Some(f) = installed_variant(&family, want_bold, want_italic, &text) {
-            let fb = self.ctx.fallback(&family, f);
-            (Some(fb), fallback_pieces(&mut self.ctx, fb, &text))
-        } else {
-            if (!want_bold && font_bold) || (!want_italic && font_italic) {
-                bail!("no {} style of {} is installed", if !want_bold && font_bold { "regular" } else { "upright" }, if base.is_empty() { &family } else { &base });
-            }
-            synth_bold = want_bold && !font_bold;
-            synth_italic = want_italic && !font_italic;
-            self.pieces_for(page, plan, c, &first, o, &text)?
+        let meta_info = plan.containers[c].fonts.get(&content::decode_name(&first.font)).map(|m| (m.family.clone(), m.bold, m.italic));
+        let (family, font_bold, font_italic) = meta_info.unwrap_or_else(|| ("Arial".into(), o.bold_flag, o.italic_flag));
+        // The run's look, changed: the font (its own, an installed face of
+        // the family or another family), synthetic bold/slant, size, colour,
+        // lines, raised or lowered text, spacing and scale.
+        let base = compose::PStyle {
+            font: first.font.clone(),
+            forced: None,
+            size: first.size,
+            display_size: o.size as f64,
+            color: o.color,
+            stroke: o.fill_stroke,
+            skew: o.skewed(),
+            underline: false,
+            strike: false,
+            rise: 0.0,
+            spacing: 0.0,
+            scale: 1.0,
+            obj: std::rc::Rc::new(o.clone()),
+            show: shows[0],
+            family,
+            font_bold,
+            font_italic,
         };
-        let k = change.size.map(|s| s as f64 / o.size.max(0.1) as f64).unwrap_or(1.0);
-        let size = first.size * k;
+        let st = self.derive_style(plan, &base, change, &text);
+        let (fb, pieces) = match st.forced {
+            Some(fb) => (Some(fb), fallback_pieces(&mut self.ctx, fb, &text)),
+            None => self.pieces_for(page, plan, c, &first, o, &text)?,
+        };
+        let size = st.size;
         let mut tm = first.tm();
-        if o.skewed() && !want_italic {
+        if o.skewed() && !st.skew {
             // Undo a synthetic slant: make the vertical axis perpendicular again.
             let len_ab = (tm[0] * tm[0] + tm[1] * tm[1]).sqrt().max(1e-9);
             let len_cd = (tm[2] * tm[2] + tm[3] * tm[3]).sqrt();
             tm[2] = -tm[1] / len_ab * len_cd;
             tm[3] = tm[0] / len_ab * len_cd;
         }
-        if synth_italic && !o.skewed() {
+        if st.skew && !o.skewed() {
             tm = mul(&[1.0, 0.0, 0.2126, 1.0, 0.0, 0.0], &tm);
         }
-        let color = change.color.or(if synth_bold { Some(o.color) } else { None });
+        let tc = change.letter_spacing.map(|l| l as f64 * size);
         let tw = if fb.is_some() { 0.0 } else { first.tw };
-        let new_adv = pieces_advance(&pieces, size, first.tc, tw, first.th);
+        let th = first.th * st.scale;
+        let new_adv = pieces_advance(&pieces, size, tc.unwrap_or(first.tc), tw, th);
         let m = mul(&first.tm(), &first.ctm);
         let pobjs: Vec<&PObj> = shows.iter().filter_map(|k| a.po.find(&objects_path(&plan.containers[c], *k))).collect();
         let ext = pobjs.iter().map(|oo| objects::extent(o, oo)).fold(0.0f64, f64::max);
         let old_adv = ext / x_scale(&m).max(1e-9);
+        let fitted = fit_scale(fit, th, old_adv, new_adv);
+        let tz = fitted.or(((st.scale - 1.0).abs() > 1e-9).then_some(th));
+        let shown = new_adv * fitted.map(|t| t / th).unwrap_or(1.0);
+        let tm = mul(&translate(anchor_shift(a, Some(r), &text, old_adv, shown), st.rise), &tm);
+        let mut deco = Vec::new();
+        if st.underline {
+            deco.push(Deco { x0: 0.0, x1: shown, y: -0.12 * size - st.rise, thick: 0.055 * size, color: st.color });
+        }
+        if st.strike {
+            deco.push(Deco { x0: 0.0, x1: shown, y: 0.28 * size, thick: 0.05 * size, color: st.color });
+        }
         let run = SegRun {
             font: Some(fb.map(RunFont::Fallback).unwrap_or(RunFont::Res(first.font.clone()))),
             size,
-            color,
-            stroke: synth_bold.then(|| 0.03 * size * x_scale(&tm)),
-            render: (o.fill_stroke && !want_bold).then_some(0),
-            tz: fit_scale(fit, first.th, old_adv, new_adv),
-            tm: Some({
-                let shown = new_adv * fit_scale(fit, first.th, old_adv, new_adv).map(|t| t / first.th).unwrap_or(1.0);
-                mul(&translate(anchor_shift(a, Some(r), &text, old_adv, shown), 0.0), &tm)
-            }),
+            color: (change.color.is_some() || st.stroke).then_some(st.color),
+            stroke: st.stroke.then(|| 0.03 * size * x_scale(&tm)),
+            render: (o.fill_stroke && !st.stroke).then_some(0),
+            tz,
+            tc,
+            tm: Some(tm),
             items: pieces.into_iter().map(Item::Piece).collect(),
             base_rise: first.rise,
+            deco,
             ..Default::default()
         };
         self.place_segment(plan, c, &shows, Segment { prefix: quote_prefix(&first, false), reset: false, runs: vec![run], resume: resume(&first) })
@@ -1758,305 +1878,6 @@ impl<'a, 'b> Session<'a, 'b> {
             cp.splices.push((op.start, op.end, Out::Seg(Segment { prefix: quote_prefix(&sh, false), reset: false, runs: vec![run], resume: resume(&sh) })));
         }
         Ok(())
-    }
-
-    /// Lays a paragraph out again with new text. `tab` holds the lines that
-    /// `para.lines` refers to. A `\n` in `text` starts a new line.
-    fn layout_paragraph(&mut self, plan: &mut PagePlan, a: &Analysis, tab: &[Line], para: &Para, text: &str, opt: &Wrap) -> anyhow::Result<Wrapped> {
-        let text = text.trim_matches('\n');
-        let runs: Vec<usize> = para.lines.iter().flat_map(|l| tab[*l].runs.iter().copied()).collect();
-        let paths: Vec<ObjPath> = runs.iter().flat_map(|r| a.run_paths(*r)).collect();
-        let (c, shows) = self.shows_of(plan, a, &paths)?;
-        let page = plan.page;
-        let anchor = plan.containers[c].scan.shows[shows[0]].clone();
-        let ma = mul(&anchor.tm(), &anchor.ctm);
-        let ia = invert(&ma).ok_or_else(|| anyhow!("degenerate text matrix"))?;
-        let scale_a = x_scale(&ma).max(1e-9);
-        let to_page = a.po.container(&plan.containers[c].path).map(|i| i.to_page).unwrap_or(IDENTITY);
-        let inv_page = invert(&to_page).ok_or_else(|| anyhow!("degenerate form matrix"))?;
-        // Displayed page → the anchor's text space.
-        let to_text = |x: f64, y: f64| {
-            let p = a.tf.to_user(x as f32, y as f32);
-            let q = apply(&inv_page, p.0 as f64, p.1 as f64);
-            apply(&ia, q.0, q.1)
-        };
-
-        // Geometry of the original lines in the anchor's text space.
-        struct L {
-            left: f64,
-            right: f64,
-            base: f64,
-        }
-        let mut lines: Vec<L> = Vec::new();
-        for l in &para.lines {
-            let (mut left, mut right) = (f64::MAX, f64::MIN);
-            let mut base = None;
-            for r in &tab[*l].runs {
-                for k in &a.runs[*r] {
-                    let o = &a.po.objs[*k];
-                    for cn in o.corners() {
-                        let p = apply(&ia, cn.0, cn.1);
-                        left = left.min(p.0);
-                        right = right.max(p.0);
-                    }
-                    if base.is_none() {
-                        base = Some(apply(&ia, o.origin.0, o.origin.1).1);
-                    }
-                }
-            }
-            lines.push(L { left, right, base: base.unwrap_or(0.0) });
-        }
-        let mut left = lines.iter().map(|l| l.left).fold(f64::MAX, f64::min);
-        let mut right = lines.iter().map(|l| l.right).fold(f64::MIN, f64::max);
-        let rtl_para = objects::first_strong_rtl(&para.text);
-        let mut indent = match (para.align, rtl_para) {
-            (Align::Left | Align::Justify, false) => lines[0].left - left,
-            (Align::Right | Align::Justify, true) => right - lines[0].right,
-            _ => 0.0,
-        };
-        // A frame (a table cell) sets the width and the lowest baseline.
-        let mut floor = None;
-        if let Some([fl, ft, fr, fb]) = opt.frame {
-            let y = (ft + fb) / 2.0;
-            let (p, q) = (to_text(fl, y), to_text(fr, y));
-            left = p.0.min(q.0);
-            right = p.0.max(q.0);
-            indent = 0.0;
-            floor = Some(to_text(fl, fb).1);
-        }
-        let mut pitches: Vec<f64> = lines.windows(2).map(|w| w[0].base - w[1].base).filter(|d| *d > 0.0).collect();
-        pitches.sort_by(|x, y| x.total_cmp(y));
-
-        // Styles: one per run.
-        struct St {
-            font: Vec<u8>,
-            size: f64,
-            color: [u8; 3],
-            stroke: bool,
-            skew: bool,
-            obj: usize,
-        }
-        let mut styles: Vec<St> = Vec::new();
-        let mut style_of_run: HashMap<usize, usize> = HashMap::new();
-        for r in &runs {
-            let o = &a.po.objs[a.runs[*r][0]];
-            let k = plan.containers[c].show_of(o.index()).ok_or_else(|| anyhow!("text object not in content"))?;
-            let sh = &plan.containers[c].scan.shows[k];
-            let size_c = o.size as f64 / x_len(&o.to_page).max(1e-9);
-            style_of_run.insert(*r, styles.len());
-            styles.push(St { font: sh.font.clone(), size: size_c / scale_a, color: o.color, stroke: o.fill_stroke, skew: o.skewed(), obj: a.runs[*r][0] });
-        }
-        let max_size = styles.iter().map(|s| s.size).fold(0.0f64, f64::max).max(0.1);
-        let pitch = pitches.get(pitches.len() / 2).copied().unwrap_or(1.2 * max_size);
-
-        // Styles of the new characters: unchanged ones keep theirs, new ones
-        // take the style of the character before them.
-        let mut old_styles: Vec<usize> = Vec::new();
-        for s in &para.src {
-            let st = match s {
-                Src::Run(r, _) => style_of_run.get(r).copied().unwrap_or(0),
-                Src::Join => old_styles.last().copied().unwrap_or(0),
-            };
-            old_styles.push(st);
-        }
-        let old: Vec<char> = para.text.chars().collect();
-        let new: Vec<char> = text.chars().collect();
-        let mut p = 0;
-        while p < old.len() && p < new.len() && old[p] == new[p] {
-            p += 1;
-        }
-        let mut sfx = 0;
-        while sfx < old.len() - p && sfx < new.len() - p && old[old.len() - 1 - sfx] == new[new.len() - 1 - sfx] {
-            sfx += 1;
-        }
-        let mut new_styles = Vec::with_capacity(new.len());
-        for i in 0..new.len() {
-            let st = if i < p {
-                old_styles[i]
-            } else if i >= new.len() - sfx {
-                old_styles[old.len() - (new.len() - i)]
-            } else if p > 0 {
-                old_styles[p - 1]
-            } else {
-                old_styles.get(old.len() - sfx).copied().unwrap_or(0)
-            };
-            new_styles.push(st);
-        }
-
-        // Words: pieces per style part, the width of the space before them,
-        // and the line breaks before them.
-        struct WPart {
-            style: usize,
-            text: String,
-            fb: Option<usize>,
-            pieces: Vec<Piece>,
-            width: f64,
-        }
-        struct Word {
-            parts: Vec<WPart>,
-            width: f64,
-            space: f64,
-            brk: usize,
-        }
-        let mut words: Vec<Word> = Vec::new();
-        let mut i = 0;
-        let mut space = 0.0;
-        let mut brk = 0;
-        let mut space_cache: HashMap<usize, f64> = HashMap::new();
-        while i < new.len() {
-            if new[i] == '\n' {
-                brk += 1;
-                i += 1;
-                continue;
-            }
-            if new[i].is_whitespace() {
-                let st = new_styles[i];
-                let em = match space_cache.get(&st) {
-                    Some(v) => *v,
-                    None => {
-                        let v = match plan.containers[c].fonts.get(&content::decode_name(&styles[st].font)) {
-                            Some(meta) => fonts::space_em(&mut self.ctx, &self.doc, meta),
-                            None => 0.28,
-                        };
-                        space_cache.insert(st, v);
-                        v
-                    }
-                };
-                space += em * styles[st].size;
-                i += 1;
-                continue;
-            }
-            let mut j = i;
-            while j < new.len() && !new[j].is_whitespace() {
-                j += 1;
-            }
-            let mut parts = Vec::new();
-            let mut s = i;
-            while s < j {
-                let st = new_styles[s];
-                let mut e = s;
-                while e < j && new_styles[e] == st {
-                    e += 1;
-                }
-                let chunk: String = new[s..e].iter().collect();
-                let o = &a.po.objs[styles[st].obj];
-                let k = plan.containers[c].show_of(o.index()).unwrap();
-                let sh = plan.containers[c].scan.shows[k].clone();
-                let (fb, pieces) = self.pieces_for(page, plan, c, &sh, o, &chunk)?;
-                let width = pieces_advance(&pieces, styles[st].size, 0.0, 0.0, 1.0);
-                parts.push(WPart { style: st, text: chunk, fb, pieces, width });
-                s = e;
-            }
-            let width = parts.iter().map(|p| p.width).sum();
-            words.push(Word { parts, width, space: if words.is_empty() { 0.0 } else { space }, brk });
-            space = 0.0;
-            brk = 0;
-            i = j;
-        }
-
-        // Break into lines, smaller when asked to fit.
-        let avail = |line: usize, k: f64| (right - left - if line == 0 { indent } else { 0.0 }) / k;
-        let break_lines = |k: f64| -> Vec<Vec<usize>> {
-            let mut out: Vec<Vec<usize>> = Vec::new();
-            let mut cur: Vec<usize> = Vec::new();
-            let mut w = 0.0;
-            for (wi, word) in words.iter().enumerate() {
-                if word.brk > 0 {
-                    out.push(std::mem::take(&mut cur));
-                    for _ in 1..word.brk {
-                        out.push(Vec::new());
-                    }
-                    w = 0.0;
-                }
-                let add = if cur.is_empty() { word.width } else { word.space + word.width };
-                if !cur.is_empty() && w + add > avail(out.len(), k) + 1e-6 {
-                    out.push(std::mem::take(&mut cur));
-                    w = word.width;
-                } else {
-                    w += add;
-                }
-                cur.push(wi);
-            }
-            if !cur.is_empty() {
-                out.push(cur);
-            }
-            out
-        };
-        // Lines that fit: the frame's height, or as many as before.
-        let max_lines = |k: f64| match floor {
-            Some(f) => ((lines[0].base - f - 0.25 * max_size * k) / (pitch * k)).floor().max(0.0) as usize + 1,
-            None => lines.len(),
-        };
-        let mut k = 1.0;
-        let mut broken = break_lines(k);
-        if opt.fit {
-            let min_k = if floor.is_some() { 0.6 } else { 0.7 };
-            while broken.len() > max_lines(k) && k > min_k + 1e-9 {
-                k -= 0.05;
-                broken = break_lines(k);
-            }
-        }
-        let overfull = floor.is_some() && broken.len() > max_lines(k);
-
-        // Place the words, in display order.
-        let word_dir: Vec<Option<bool>> = words
-            .iter()
-            .map(|w| {
-                let t: String = w.parts.iter().map(|p| p.text.as_str()).collect();
-                t.chars().find(|c| c.is_alphabetic()).map(is_rtl)
-            })
-            .collect();
-        let mut out_lines = Vec::new();
-        for (li, ws) in broken.iter().enumerate() {
-            let y = lines[0].base - li as f64 * pitch * k;
-            let mut seg_runs = Vec::new();
-            let natural: f64 = ws.iter().enumerate().map(|(n, w)| words[*w].width + if n > 0 { words[*w].space } else { 0.0 }).sum::<f64>() * k;
-            let width = avail(li, k) * k;
-            // The last line of the paragraph, or before a line break, is not justified.
-            let last = broken.get(li + 1).is_none_or(|n| n.first().is_none_or(|w| words[*w].brk > 0));
-            let gaps = ws.len().saturating_sub(1);
-            let extra = if para.align == Align::Justify && !last && gaps > 0 { ((width - natural) / gaps as f64).max(0.0) } else { 0.0 };
-            let first_indent = if li == 0 { indent } else { 0.0 };
-            let mut x = match (para.align, rtl_para) {
-                (Align::Center, _) => (left + right) / 2.0 - natural / 2.0,
-                (Align::Right, _) | (Align::Justify, true) if extra == 0.0 => right - first_indent - natural,
-                (_, true) => left,
-                _ => left + first_indent,
-            };
-            let order = visual_order_of(&ws.iter().map(|w| word_dir[*w]).collect::<Vec<_>>(), rtl_para);
-            for (n, &vi) in order.iter().enumerate() {
-                let w = ws[vi];
-                if n > 0 {
-                    let prev = ws[order[n - 1]];
-                    x += words[w].space.max(words[prev].space) * k + extra;
-                }
-                let rtl_word = word_dir[w] == Some(true);
-                let parts: Vec<&WPart> = if rtl_word { words[w].parts.iter().rev().collect() } else { words[w].parts.iter().collect() };
-                for part in parts {
-                    let st = &styles[part.style];
-                    let mut tm = mul(&translate(x, y), &anchor.tm());
-                    if st.skew {
-                        tm = mul(&[1.0, 0.0, 0.2126, 1.0, 0.0, 0.0], &tm);
-                    }
-                    let size = st.size * k;
-                    seg_runs.push(SegRun {
-                        font: Some(part.fb.map(RunFont::Fallback).unwrap_or_else(|| RunFont::Res(st.font.clone()))),
-                        size,
-                        color: Some(st.color),
-                        stroke: st.stroke.then(|| 0.03 * size * x_scale(&tm)),
-                        render: if st.stroke { None } else { Some(0) },
-                        tz: None,
-                        tm: Some(tm),
-                        items: part.pieces.iter().cloned().map(Item::Piece).collect(),
-                        base_rise: 0.0,
-                        ..Default::default()
-                    });
-                    x += part.width * k;
-                }
-            }
-            out_lines.push(seg_runs);
-        }
-        Ok(Wrapped { c, shows, anchor, ma, to_page, lines: out_lines, pitch: pitch * k, old_lines: lines.len(), runs, overfull })
     }
 
     /// Writes the lines of a laid-out paragraph in place of the old ones.
@@ -2087,10 +1908,9 @@ impl<'a, 'b> Session<'a, 'b> {
         let page = plan.page;
 
         // More lines than before: move the text below down, when there is room.
-        let grown = w.lines.len() as f64 - w.old_lines as f64;
-        if grown > 0.0 && !opt.fit {
-            let (vp, shift_d) = Self::wrapped_shift(a, &w, -grown * w.pitch);
-            let pitch_d = shift_d.abs() / grown.max(1.0);
+        if w.grown > 1e-6 * w.pitch.abs().max(1e-9) {
+            let (vp, shift_d) = Self::wrapped_shift(a, &w, -w.grown);
+            let pitch_d = Self::wrapped_shift(a, &w, -w.pitch).1.abs();
             let moved = if opt.push_down || opt.flow { self.text_below(a, para, &w.runs, shift_d.abs(), pitch_d.max(1.0)) } else { None };
             match moved {
                 Some(below) => {
@@ -2323,11 +2143,11 @@ impl<'a, 'b> Session<'a, 'b> {
             }
             Out::Seg(seg) => {
                 let body = self.render_runs(cp, seg)?;
-                format!("{}ET q BT {body}ET Q {}", seg.prefix, seg.resume)
+                format!("{}ET q BT {body}ET {}Q {}", seg.prefix, render_deco(seg), seg.resume)
             }
             Out::Block(seg) => {
                 let body = self.render_runs(cp, seg)?;
-                format!("q BT {body}ET Q\n")
+                format!("q BT {body}ET {}Q\n", render_deco(seg))
             }
         })
     }
@@ -2372,6 +2192,35 @@ impl<'a, 'b> Session<'a, 'b> {
         cp.content = content;
         Ok(out)
     }
+}
+
+/// Underlines and strike-through lines of a segment's runs, as filled shapes
+/// (drawn where the text was drawn, after it).
+fn render_deco(seg: &Segment) -> String {
+    let mut s = String::new();
+    for run in &seg.runs {
+        let Some(tm) = run.tm else { continue };
+        for d in &run.deco {
+            let h = d.thick / 2.0;
+            let pts = [(d.x0, d.y - h), (d.x1, d.y - h), (d.x1, d.y + h), (d.x0, d.y + h)].map(|(x, y)| apply(&tm, x, y));
+            let [r, g, b] = d.color;
+            s.push_str(&format!(
+                "q {} {} {} rg {} {} m {} {} l {} {} l {} {} l h f Q ",
+                fmt(r as f64 / 255.0),
+                fmt(g as f64 / 255.0),
+                fmt(b as f64 / 255.0),
+                fmt(pts[0].0),
+                fmt(pts[0].1),
+                fmt(pts[1].0),
+                fmt(pts[1].1),
+                fmt(pts[2].0),
+                fmt(pts[2].1),
+                fmt(pts[3].0),
+                fmt(pts[3].1)
+            ));
+        }
+    }
+    s
 }
 
 /// How far a redrawn run moves along its baseline (text space) so that it

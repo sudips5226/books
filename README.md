@@ -231,6 +231,24 @@ start and end of the line are kept as they were too.
 * **Paragraphs** are rebuilt line by line with their alignment (left, right,
   centred, justified), first-line indent and line spacing; unchanged words
   keep their fonts and colours, new words take the style of the word before.
+* **Typesetting.** Lines are broken over the whole paragraph (total fit, as
+  in TeX and InDesign's paragraph composer) rather than line by line, so
+  justified text has even spacing. Words are **hyphenated** with the
+  patterns of the paragraph's language (detected; on by default in justified
+  paragraphs), never twice in a row or just before the last line. Justified
+  lines stretch their spaces to 133 %, then space their letters (up to 3 %
+  of an em) and widen glyphs (up to 2 %). *Make smaller to fit* first sets
+  letters closer and narrower, and only then reduces the size. When text
+  flows on to the next column or page, a paragraph never leaves a single
+  first line (orphan) or last line (widow) alone.
+* **Formatting.** Parts of a paragraph can be styled (`StyledSpan`): bold,
+  italic, another installed font family, size, colour, underline,
+  strike-through, superscript and subscript, letter spacing and horizontal
+  scale. Paragraphs take an alignment, line spacing, first-line or hanging
+  indent, space before and after, a list marker (bullet or number) with a
+  hanging indent, and a new box (left and right edges, top), so they can be
+  narrowed, widened and moved, re-wrapping as they go. Single lines can be
+  restyled the same way.
 * **Keep within the width** condenses longer text (down to half its width).
   Otherwise text after the edit on the same line moves along.
 * Text inside **form XObjects** is edited in a copy of the form used only at

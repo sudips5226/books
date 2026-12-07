@@ -24,6 +24,7 @@ unicode-normalization = "0.1"
 unicode-bidi = "0.3"
 lopdf = { version = "0.47", default-features = false }
 whatlang = "0.16"
+hypher = "0.1"
 
 
 [build-dependencies]
