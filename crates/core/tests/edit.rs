@@ -1021,3 +1021,23 @@ fn pdfa_and_signed_files() {
     // The embedded font subset lists its CIDs.
     assert!(doc.objects.values().any(|o| o.as_dict().is_ok_and(|d| d.has(b"CIDSet"))));
 }
+
+#[test]
+fn glyphs_are_checked_before_editing() {
+    if !pdfium_available() {
+        return;
+    }
+    // A standard font that is not embedded can show its whole encoding.
+    let input = make_pdf("check-glyphs.pdf", LINES, 0);
+    let items = text_items(&input, None, 0, None).unwrap();
+    let hello = item(&items, "Hello world");
+    let check = pdf2word_core::edit::check_glyphs(&input, None, 0, &hello.objects, "Héllo wörld", None).unwrap();
+    assert!(check.missing.is_empty(), "{check:?}");
+    // An embedded subset lacks most letters; the closest installed font shows them.
+    let input = fixture("embedded.pdf");
+    let items = text_items(&input, None, 0, None).unwrap();
+    let first = items.iter().find(|i| i.text.trim().len() > 3).unwrap();
+    let check = pdf2word_core::edit::check_glyphs(&input, None, 0, &first.objects, "Zebra ☃ Ж", None).unwrap();
+    assert!(check.missing.contains(&'☃'), "{check:?}");
+    assert!(check.substitute.is_some(), "{check:?}");
+}

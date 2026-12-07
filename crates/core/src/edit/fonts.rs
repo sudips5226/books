@@ -15,6 +15,7 @@ use crate::metrics::{FontData, FontLibrary};
 /// Identity of a font: its dictionary's object, or the owner and resource name.
 pub(crate) type FontKey = (ObjectId, Vec<u8>);
 
+#[derive(Clone)]
 pub(crate) struct FontMeta {
     pub key: FontKey,
     /// The font dictionary's object, when it is an indirect object.
@@ -281,6 +282,7 @@ pub(crate) struct Ctx {
     pub notes: Vec<String>,
     pub fallbacks: Vec<Fallback>,
     pub additions: HashMap<ObjectId, Additions>,
+    pub rankings: HashMap<String, std::rc::Rc<Vec<(String, f64)>>>,
 }
 
 impl Ctx {
@@ -292,7 +294,15 @@ impl Ctx {
             notes: Vec::new(),
             fallbacks: Vec::new(),
             additions: HashMap::new(),
+            rankings: HashMap::new(),
         }
+    }
+
+    /// Installed families by likeness to `like` (cached).
+    pub fn ranking(&mut self, like: &super::fontmatch::FontSig, bold: bool, italic: bool) -> std::rc::Rc<Vec<(String, f64)>> {
+        let sum: f64 = like.widths.values().sum();
+        let key = format!("{sum:.4}/{}/{:?}/{:?}/{:?}/{:?}/{}/{}/{bold}/{italic}", like.widths.len(), like.weight, like.x_height, like.cap_height, like.serif, like.mono, like.italic);
+        self.rankings.entry(key).or_insert_with(|| std::rc::Rc::new(super::fontmatch::ranked(like, bold, italic))).clone()
     }
 
     pub fn note(&mut self, note: String) {
@@ -360,7 +370,7 @@ impl Ctx {
 }
 
 /// Code of `c` in a font that is not embedded (so it has every glyph its encoding names).
-fn encode_simple(doc: &lopdf::Document, meta: &FontMeta, c: char) -> Option<Vec<u8>> {
+pub(crate) fn encode_simple(doc: &lopdf::Document, meta: &FontMeta, c: char) -> Option<Vec<u8>> {
     if !meta.simple || meta.subtype == b"Type3" {
         return None;
     }
@@ -516,9 +526,25 @@ pub(crate) fn space_em(ctx: &mut Ctx, doc: &lopdf::Document, meta: &FontMeta) ->
 // ---------------------------------------------------------------------------
 
 /// An installed font for text that the PDF's own font cannot show.
-pub(crate) fn fallback_font(family: &str, base: &str, bold: bool, italic: bool, serif: bool, mono: bool, text: &str) -> Option<(String, Arc<FontData>)> {
+pub(crate) fn fallback_font(family: &str, base: &str, bold: bool, italic: bool, serif: bool, mono: bool, text: &str, ranking: Option<&[(String, f64)]>) -> Option<(String, Arc<FontData>)> {
     use crate::metrics::installed_font;
     let usable = |f: &Arc<FontData>| f.embeddable() && f.covers(text);
+    // The family itself, then the installed font that looks most like it.
+    if let Some(ranking) = ranking {
+        if let Some(f) = installed_font(family, bold, italic).filter(usable) {
+            return Some((family.to_string(), f));
+        }
+        for (name, d) in ranking.iter().take(40) {
+            if *d > 3.0 {
+                break;
+            }
+            let name = name.clone();
+            if let Some(f) = installed_font(&name, bold, italic).filter(usable) {
+                let shown = crate::metrics::installed_font(&name, bold, italic).and_then(|f| f.face().map(|face| crate::metrics::face_families(&face).into_iter().next().unwrap_or(name.clone()))).unwrap_or(name);
+                return Some((shown, f));
+            }
+        }
+    }
     let generic = match crate::fonts::generic_of(family) {
         crate::model::Generic::Mono => "mono",
         crate::model::Generic::Sans => "sans",
@@ -677,9 +703,11 @@ pub(crate) fn fallback_text(
     serif: bool,
     mono: bool,
     text: &str,
+    like: Option<&super::fontmatch::FontSig>,
 ) -> anyhow::Result<(usize, Vec<Piece>)> {
     let probe: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    let (used, font) = fallback_font(family, base, bold, italic, serif, mono, &probe).ok_or_else(|| anyhow!("no installed font can show “{text}”"))?;
+    let ranking = like.map(|l| ctx.ranking(l, bold, italic));
+    let (used, font) = fallback_font(family, base, bold, italic, serif, mono, &probe, ranking.as_ref().map(|r| r.as_slice())).ok_or_else(|| anyhow!("no installed font can show “{text}”"))?;
     if note.is_some() {
         ctx.note_substitution(page, if base.is_empty() { family } else { base }, &used);
     }

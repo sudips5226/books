@@ -345,6 +345,11 @@ pub fn face_families(face: &ttf_parser::Face) -> Vec<String> {
     v
 }
 
+/// Installed faces: family (lower case), bold, italic, file and index in it.
+pub fn installed_faces() -> Vec<(String, bool, bool, PathBuf, u32)> {
+    system_index().iter().map(|((f, b, i), (p, n))| (f.clone(), *b, *i, p.clone(), *n)).collect()
+}
+
 /// Installed family names (lower case).
 pub fn installed_families() -> Vec<String> {
     let mut v: Vec<String> = system_index().keys().map(|k| k.0.clone()).collect();

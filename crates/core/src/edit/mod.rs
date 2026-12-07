@@ -20,6 +20,7 @@ mod compose;
 mod conform;
 mod content;
 mod flow;
+mod fontmatch;
 mod fonts;
 mod objects;
 mod tables;
@@ -466,6 +467,58 @@ pub fn apply_edits(input: &Path, password: Option<&str>, edits: &[TextEdit], out
     drop(pdoc);
     pdfium.load_pdf_from_file(output, password).map_err(|e| anyhow!("the edited PDF could not be read back ({e})"))?;
     Ok(report)
+}
+
+/// Which characters of a text the font of a run can show.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GlyphCheck {
+    /// The run's font.
+    pub font: String,
+    /// Characters it lacks (they would be set in `substitute`).
+    pub missing: Vec<char>,
+    /// The installed font chosen for them: the one that looks most like the
+    /// run's font (letter widths, weight, x-height, serif or sans).
+    pub substitute: Option<String>,
+}
+
+/// Checks, before editing, which characters of `text` the font of the run
+/// made of `objects` (page 0-based) cannot show, and which installed font
+/// would show them.
+pub fn check_glyphs(input: &Path, password: Option<&str>, page: usize, objects: &[ObjPath], text: &str, pdfium_path: Option<&Path>) -> anyhow::Result<GlyphCheck> {
+    let pdfium = crate::load_pdfium(pdfium_path)?;
+    let bytes = std::fs::read(input).with_context(|| format!("could not read {}", input.display()))?;
+    let pdoc = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
+    let doc = load_lopdf(&bytes, password)?;
+    let mut s = Session::new(&pdoc, doc)?;
+    let ppage = s.pdoc.pages().get(page as PdfPageIndex)?;
+    let a = analyse(&ppage)?;
+    s.learn_page(page);
+    let mut plan = PagePlan { page, page_id: s.page_ids[page], containers: Vec::new() };
+    let (c, shows) = s.shows_of(&mut plan, &a, objects)?;
+    let sh = plan.containers[c].scan.shows[shows[0]].clone();
+    let o = a.po.find(&objects_path(&plan.containers[c], shows[0])).cloned().ok_or_else(|| anyhow!("text object not found"))?;
+    let Some(meta) = plan.containers[c].fonts.get(&content::decode_name(&sh.font)).cloned() else {
+        return Ok(GlyphCheck { font: fonts::strip_subset(&o.font).to_string(), ..Default::default() });
+    };
+    if meta.embedded {
+        s.learn_for(&meta.key, text);
+    }
+    let mut missing: Vec<char> = Vec::new();
+    for ch in text.chars().filter(|c| !c.is_whitespace()) {
+        if !missing.contains(&ch) && encode_in_font(&mut s.ctx, &s.doc, &meta, &ch.to_string()).is_none() {
+            missing.push(ch);
+        }
+    }
+    let font = if meta.base.is_empty() { meta.family.clone() } else { meta.base.clone() };
+    let substitute = if missing.is_empty() {
+        None
+    } else {
+        let like = fontmatch::sig_of_meta(&mut s.ctx, &s.doc, &meta);
+        let ranking = s.ctx.ranking(&like, meta.bold, meta.italic);
+        let probe: String = missing.iter().collect();
+        fonts::fallback_font(&meta.family, &meta.base, meta.bold, meta.italic, o.serif, o.mono, &probe, Some(ranking.as_slice())).map(|f| f.0)
+    };
+    Ok(GlyphCheck { font, missing, substitute })
 }
 
 /// Rewrites a PDF without the earlier revisions kept by incremental updates
@@ -1297,10 +1350,11 @@ impl<'a, 'b> Session<'a, 'b> {
             if let Some(p) = encode_in_font(&mut self.ctx, &self.doc, meta, text) {
                 return Ok((None, p));
             }
-            let (fb, p) = fallback_text(&mut self.ctx, page, Some(()), &meta.family, &meta.base, meta.bold, meta.italic, o.serif, o.mono, text)?;
+            let like = fontmatch::sig_of_meta(&mut self.ctx, &self.doc, meta);
+            let (fb, p) = fallback_text(&mut self.ctx, page, Some(()), &meta.family, &meta.base, meta.bold, meta.italic, o.serif, o.mono, text, Some(&like))?;
             return Ok((Some(fb), p));
         }
-        let (fb, p) = fallback_text(&mut self.ctx, page, Some(()), "Arial", "", o.bold_flag, o.italic_flag, o.serif, o.mono, text)?;
+        let (fb, p) = fallback_text(&mut self.ctx, page, Some(()), "Arial", "", o.bold_flag, o.italic_flag, o.serif, o.mono, text, None)?;
         Ok((Some(fb), p))
     }
 
@@ -1408,7 +1462,8 @@ impl<'a, 'b> Session<'a, 'b> {
         let (pieces, fb) = match encode_in_font(&mut self.ctx, &self.doc, meta, &middle) {
             Some(p) => (p, None),
             None => {
-                let (fb, p) = fallback_text(&mut self.ctx, page, Some(()), &meta.family, &meta.base, meta.bold, meta.italic, o.serif, o.mono, &middle)?;
+                let like = fontmatch::sig_of_meta(&mut self.ctx, &self.doc, meta);
+                let (fb, p) = fallback_text(&mut self.ctx, page, Some(()), &meta.family, &meta.base, meta.bold, meta.italic, o.serif, o.mono, &middle, Some(&like))?;
                 (p, Some(fb))
             }
         };
@@ -1475,7 +1530,7 @@ impl<'a, 'b> Session<'a, 'b> {
             "mono" | "monospace" => "Courier New".to_string(),
             _ => style.family.clone(),
         };
-        let (fb, pieces) = fallback_text(&mut self.ctx, plan.page, None, &family, "", style.bold, style.italic, family == "Times New Roman", family == "Courier New", text)?;
+        let (fb, pieces) = fallback_text(&mut self.ctx, plan.page, None, &family, "", style.bold, style.italic, family == "Times New Roman", family == "Courier New", text, None)?;
         let used = self.ctx.fallbacks[fb].family.clone();
         let generic = matches!(style.family.to_ascii_lowercase().as_str(), "" | "sans" | "sans-serif" | "serif" | "mono" | "monospace");
         if !generic && !used.eq_ignore_ascii_case(&family) {

@@ -216,10 +216,14 @@ start and end of the line are kept as they were too.
   that are not embedded can show any letter of their encoding, and fonts
   embedded in full any letter of their program (the font's widths and text
   mapping are extended).
-* Letters the font lacks are set in a **similar installed font** (the same
-  family if installed, then a metric-compatible clone such as Liberation
-  Sans for Arial, then a generic serif/sans/monospace font, then any font
-  with the letters; the app says when this happens), shaped
+* Letters the font lacks are set in a **similar installed font**: the same
+  family if installed, else the installed font that **looks most like it**,
+  compared by the widths of its letters (so metric-compatible clones such
+  as Liberation Sans for Arial come first), its weight, x-height and cap
+  height, and whether it is italic, serif or monospaced; then a generic
+  serif/sans/monospace font, then any font with the letters. The app says
+  when this happens, and `edit::check_glyphs()` tells before editing which
+  characters of a new text the font lacks and which font would show them. Shaped
   (kerning, ligatures, Arabic joining, Indic scripts) and embedded as a
   **subset** of the glyphs used, so a correction adds kilobytes, not the whole
   font. TrueType and CFF/OpenType fonts are used.
