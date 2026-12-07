@@ -1688,3 +1688,53 @@ fn a_heading_made_bigger_widens_to_its_column_and_pushes_whole_lines_down() {
     assert!((marker.baseline - rev.baseline).abs() < 0.005, "the line moved together: {marker:?} {rev:?}");
     assert!(rev.y > h.y + h.h, "below the bigger heading: {h:?} {rev:?}");
 }
+
+#[test]
+fn dot_leaders_give_way_to_longer_text() {
+    if !pdfium_available() {
+        return;
+    }
+    let content = "BT /F1 12 Tf 72 700 Td (Coffee) Tj ET BT /F1 12 Tf 140 700 Td (. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .) Tj ET BT /F1 12 Tf 400 700 Td (40.00) Tj ET";
+    let input = make_pdf("leaders.pdf", content, 0);
+    let out = tmp("leaders-out.pdf");
+    let (n, _) = find_replace(&input, None, "Coffee", "Iced coffee with cream", FindOptions::default(), &out, None).unwrap();
+    assert_eq!(n, 1);
+    let before = text_items(&input, None, 0, None).unwrap();
+    let after = text_items(&out, None, 0, None).unwrap();
+    let dots = |items: &[pdf2word_core::edit::TextItem]| items.iter().map(|i| i.text.matches('.').count()).sum::<usize>() - 1;
+    // The longer entry takes the room of the first leader dots, at full
+    // width (not condensed); the price stays.
+    let entry = after.iter().find(|i| i.text.starts_with("Iced")).unwrap();
+    assert!(entry.w > 0.15, "not condensed: {entry:?}");
+    assert!(dots(&after) < dots(&before) - 5 && dots(&after) > 10, "{} → {after:?}", dots(&before));
+    let right = |items: &[pdf2word_core::edit::TextItem]| items.iter().find(|i| i.text.ends_with("40.00")).map(|i| i.x + i.w).unwrap();
+    assert!((right(&after) - right(&before)).abs() < 0.002, "the price stays: {after:?}");
+    let lead = after.iter().find(|i| i.text.starts_with(". .")).unwrap_or_else(|| panic!("{after:?}"));
+    assert!(lead.x >= entry.x + entry.w, "{entry:?} {lead:?}");
+}
+
+#[test]
+fn tabs_in_new_text_go_to_their_stops_with_leaders() {
+    use pdf2word_core::edit::{TabKind, TabStop};
+    if !pdfium_available() {
+        return;
+    }
+    assert_eq!(TabStop::parse_list("300r., 120 200d_"), vec![
+        TabStop { pos: 120.0, kind: TabKind::Left, leader: None },
+        TabStop { pos: 200.0, kind: TabKind::Decimal, leader: Some('_') },
+        TabStop { pos: 300.0, kind: TabKind::Right, leader: Some('.') },
+    ]);
+    let input = make_pdf("tabs.pdf", "", 0);
+    let out = tmp("tabs-out.pdf");
+    let style = NewTextStyle { tabs: TabStop::parse_list("300r."), ..Default::default() };
+    let edit = TextEdit::Insert { page: 0, x: 0.1, y: 0.1, text: "Coffee\t4.50\nIced tea with lemon\t12.00".into(), size: 12.0, color: [0, 0, 0], style };
+    apply_edits(&input, None, &[edit], &out, None).unwrap();
+    let pt = page_text(&out, None, 0, None).unwrap();
+    let w = pt.width;
+    // Each line reads as one run: entry, leaders, price.
+    let line = |t: &str| pt.items.iter().find(|i| i.text.ends_with(t)).unwrap_or_else(|| panic!("{t} in {:?}", pt.items.iter().map(|i| &i.text).collect::<Vec<_>>()));
+    let (a, b) = (line("4.50"), line("12.00"));
+    let right = 0.1 * w + 300.0;
+    assert!(((a.x + a.w) * w - right).abs() < 2.0 && ((b.x + b.w) * w - right).abs() < 2.0, "right edges on the stop: {a:?} {b:?}");
+    assert!(a.text.contains("....") && b.text.contains("...."), "dot leaders on both lines");
+}

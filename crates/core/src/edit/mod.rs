@@ -31,7 +31,7 @@ mod search;
 mod tags;
 mod typeset;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context};
@@ -156,6 +156,58 @@ pub struct NewTextStyle {
     /// Alignment of the lines in the box (left by default; justified lines
     /// are set flush left).
     pub align: Option<Align>,
+    /// Tab stops for tab characters in the text (lines with tabs are not
+    /// wrapped). Without stops, tabs go to every half inch.
+    pub tabs: Vec<TabStop>,
+}
+
+/// How text after a tab is aligned on its stop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabKind {
+    #[default]
+    Left,
+    Right,
+    Center,
+    /// The decimal point (or the end of a number without one) on the stop.
+    Decimal,
+}
+
+/// A tab stop: `pos` points from the left of the text, with an optional
+/// leader character filling the gap before the text (".", "-", "_").
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TabStop {
+    pub pos: f32,
+    pub kind: TabKind,
+    pub leader: Option<char>,
+}
+
+impl TabStop {
+    /// Parses stops like "300r." (right-aligned at 300 pt, dot leaders),
+    /// "120", "200c", "250d_" separated by commas or spaces: the position in
+    /// points, then l/r/c/d for the alignment, then the leader character.
+    pub fn parse_list(s: &str) -> Vec<TabStop> {
+        let mut out: Vec<TabStop> = s
+            .split([',', ' ', ';'])
+            .filter_map(|t| {
+                let t = t.trim();
+                let num: String = t.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+                let num = num.trim_end_matches('.');
+                let pos: f32 = num.parse().ok()?;
+                let mut rest = t[num.len()..].chars().peekable();
+                let kind = match rest.peek().map(|c| c.to_ascii_lowercase()) {
+                    Some('r') => TabKind::Right,
+                    Some('c') => TabKind::Center,
+                    Some('d') => TabKind::Decimal,
+                    Some('l') => TabKind::Left,
+                    _ => return Some(TabStop { pos, kind: TabKind::Left, leader: rest.next() }),
+                };
+                rest.next();
+                Some(TabStop { pos, kind, leader: rest.next() })
+            })
+            .collect();
+        out.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+        out
+    }
 }
 
 /// Raised or lowered text.
@@ -459,6 +511,142 @@ pub fn text_items(input: &Path, password: Option<&str>, page: usize, pdfium_path
 /// Applies `edits` to `input` and writes the result to `output` (a different
 /// file) as an incremental update of the original.
 pub fn apply_edits(input: &Path, password: Option<&str>, edits: &[TextEdit], output: &Path, pdfium_path: Option<&Path>) -> anyhow::Result<EditReport> {
+    // Text followed by dot leaders is not condensed to keep its width:
+    // the leaders give way instead.
+    let mut edits = edits.to_vec();
+    let fitted: BTreeSet<usize> = edits.iter().filter(|e| matches!(e, TextEdit::Replace { fit: true, .. } | TextEdit::Restyle { fit: true, .. } | TextEdit::StyledRun { fit: true, .. })).map(TextEdit::page).collect();
+    for page in fitted {
+        let Ok((objs, _, _)) = object_boxes(input, password, page, pdfium_path) else { continue };
+        if !objs.iter().any(|o| is_leader(&o.text)) {
+            continue;
+        }
+        for e in edits.iter_mut().filter(|e| e.page() == page) {
+            let (TextEdit::Replace { objects, fit, .. } | TextEdit::Restyle { objects, fit, .. } | TextEdit::StyledRun { objects, fit, .. }) = e else { continue };
+            let mine: Vec<&ObjBox> = objs.iter().filter(|o| objects.contains(&o.path)).collect();
+            let Some(last) = mine.iter().max_by(|a, b| a.r.total_cmp(&b.r)) else { continue };
+            if objs.iter().any(|l| is_leader(&l.text) && !objects.contains(&l.path) && (l.base - last.base).abs() < 0.3 * last.size && l.l >= last.r - 1.0 && l.l - last.r < 3.0 * last.size) {
+                *fit = false;
+            }
+        }
+    }
+    let edits = edits.as_slice();
+    let report = apply_edits_once(input, password, edits, output, pdfium_path)?;
+    // Text that got longer runs into dot leaders after it: the leaders
+    // give way, redrawn in the room that is left.
+    let lines_edited: BTreeSet<usize> = edits
+        .iter()
+        .filter(|e| matches!(e, TextEdit::Replace { .. } | TextEdit::Restyle { .. } | TextEdit::StyledRun { .. }))
+        .map(TextEdit::page)
+        .collect();
+    let mut fixes = Vec::new();
+    for page in lines_edited {
+        fixes.extend(leader_fixes(input, output, password, page, pdfium_path).unwrap_or_default());
+    }
+    if fixes.is_empty() {
+        return Ok(report);
+    }
+    let tmp = output.with_extension("leaders.pdf");
+    std::fs::copy(output, &tmp)?;
+    let r = apply_edits_once(&tmp, password, &fixes, output, pdfium_path);
+    let _ = std::fs::remove_file(&tmp);
+    r?;
+    Ok(report)
+}
+
+/// Whether a run is a leader: dots, dashes or rules between an entry and its
+/// page number or price.
+fn is_leader(text: &str) -> bool {
+    let t = text.trim();
+    t.chars().filter(|c| matches!(c, '.' | '·' | '…' | '-' | '_')).count() >= 4 && t.chars().all(|c| matches!(c, '.' | '·' | '…' | '-' | '_') || c.is_whitespace())
+}
+
+/// A text object's text and box on the displayed page (left, top, right,
+/// bottom), its baseline and size.
+struct ObjBox {
+    path: ObjPath,
+    text: String,
+    l: f64,
+    r: f64,
+    base: f64,
+    size: f64,
+    font: String,
+    serif: bool,
+    color: [u8; 3],
+}
+
+fn object_boxes(input: &Path, password: Option<&str>, page: usize, pdfium_path: Option<&Path>) -> anyhow::Result<(Vec<ObjBox>, f64, f64)> {
+    let pdfium = crate::load_pdfium(pdfium_path)?;
+    let doc = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
+    let p = doc.pages().get(page as i32).map_err(|e| anyhow!("page {}: {e}", page + 1))?;
+    let a = analyse(&p)?;
+    let out = a
+        .po
+        .objs
+        .iter()
+        .filter_map(|o| {
+            let text: String = o.seq.iter().filter(|(_, g)| !g).map(|(c, _)| *c).collect();
+            let (mut l, mut r) = (f64::MAX, f64::MIN);
+            for bx in o.boxes.iter().zip(&o.seq).filter(|(_, (_, g))| !g).map(|(b, _)| b) {
+                for (x, y) in [(bx[0], bx[1]), (bx[2], bx[3])] {
+                    let d = a.tf.point(x as f32, y as f32);
+                    l = l.min(d.0 as f64);
+                    r = r.max(d.0 as f64);
+                }
+            }
+            let o0 = apply(&o.to_page, o.origin.0, o.origin.1);
+            let base = a.tf.point(o0.0 as f32, o0.1 as f32).1 as f64;
+            (l < r).then(|| ObjBox { path: o.path.clone(), text, l, r, base, size: o.size as f64, font: o.font.clone(), serif: o.serif, color: o.color })
+        })
+        .collect();
+    Ok((out, a.tf.width() as f64, a.tf.height() as f64))
+}
+
+/// Edits that redraw the leaders of `page` that the text before them now
+/// overlaps (and did not before), in the room left before their end.
+fn leader_fixes(before: &Path, after: &Path, password: Option<&str>, page: usize, pdfium_path: Option<&Path>) -> anyhow::Result<Vec<TextEdit>> {
+    // The objects ending in a leader's room on its line.
+    let into = |objs: &[ObjBox], l: &ObjBox| -> Option<f64> {
+        objs.iter()
+            .filter(|p| !is_leader(&p.text) && (p.base - l.base).abs() < 0.3 * l.size && p.l < l.l && p.r > l.l - 0.2 * l.size)
+            .map(|p| p.r)
+            .reduce(f64::max)
+    };
+    let (objs, dw, dh) = object_boxes(after, password, page, pdfium_path)?;
+    let hit: Vec<(&ObjBox, f64)> = objs.iter().filter(|l| is_leader(&l.text)).filter_map(|l| into(&objs, l).map(|e| (l, e))).collect();
+    if hit.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (old, _, _) = object_boxes(before, password, page, pdfium_path)?;
+    let mut out = Vec::new();
+    for (l, edge) in hit {
+        if old.iter().any(|o| o.text == l.text && (o.l - l.l).abs() < 1.0 && (o.base - l.base).abs() < 1.0 && into(&old, o).is_some()) {
+            continue;
+        }
+        let start = edge + 0.3 * l.size;
+        // The leader's repeating unit (". " or "."), and its width.
+        let t = l.text.trim();
+        let unit = if t.contains(' ') { t.split_inclusive(' ').next().unwrap_or(t).to_string() } else { t.chars().next().map(String::from).unwrap_or_default() };
+        let units = (t.chars().count() as f64 / unit.chars().count().max(1) as f64).max(1.0);
+        let unit_w = (l.r - l.l) / units;
+        let n = ((l.r - start) / unit_w * 0.95).floor();
+        out.push(TextEdit::Delete { page, objects: vec![l.path.clone()] });
+        if n >= 2.0 {
+            let serif = l.serif || l.font.to_ascii_lowercase().contains("times");
+            out.push(TextEdit::Insert {
+                page,
+                x: ((l.r - n * unit_w) / dw) as f32,
+                y: ((l.base - 0.8 * l.size) / dh) as f32,
+                text: unit.repeat(n as usize).trim_end().to_string(),
+                size: l.size as f32,
+                color: l.color,
+                style: NewTextStyle { family: if serif { "serif".into() } else { String::new() }, ..Default::default() },
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn apply_edits_once(input: &Path, password: Option<&str>, edits: &[TextEdit], output: &Path, pdfium_path: Option<&Path>) -> anyhow::Result<EditReport> {
     let pdfium = crate::load_pdfium(pdfium_path)?;
     let bytes = std::fs::read(input).with_context(|| format!("could not read {}", input.display()))?;
     let pdoc = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
@@ -1740,7 +1928,7 @@ impl<'a, 'b> Session<'a, 'b> {
         let mut lines: Vec<(String, f64)> = Vec::new();
         for para in text.split('\n') {
             let para = para.trim_end_matches('\r');
-            let Some(max) = max else {
+            let Some(max) = max.filter(|_| !para.contains('\t')) else {
                 lines.push((para.to_string(), 0.0));
                 continue;
             };
@@ -1760,14 +1948,60 @@ impl<'a, 'b> Session<'a, 'b> {
             }
             lines.push((line, width));
         }
-        let pitch = 1.2 * size;
+        // What to draw: (x from the box's left, line, text, leader).
+        let mut ops: Vec<(f64, usize, String, bool)> = Vec::new();
         for (i, (line, w)) in lines.iter().enumerate() {
+            if line.contains('\t') {
+                // Pieces placed on the tab stops, leaders filling the gaps.
+                let mut cursor = 0.0;
+                let space = measure(" ")?.max(0.2 * size);
+                for (k, piece) in line.split('\t').enumerate() {
+                    let pw = if piece.is_empty() { 0.0 } else { measure(piece)? };
+                    let (start, leader) = if k == 0 {
+                        (0.0, None)
+                    } else {
+                        let stop = style.tabs.iter().find(|t| t.pos as f64 > cursor + 0.5).copied().unwrap_or_else(|| TabStop { pos: ((cursor / 36.0).floor() as f32 + 1.0) * 36.0, ..Default::default() });
+                        let at = stop.pos as f64;
+                        let start = match stop.kind {
+                            TabKind::Left => at,
+                            TabKind::Right => at - pw,
+                            TabKind::Center => at - pw / 2.0,
+                            TabKind::Decimal => {
+                                let point = piece.rfind(['.', ',']).filter(|p| piece[p + 1..].chars().all(|c| c.is_ascii_digit())).unwrap_or(piece.len());
+                                at - if point == 0 { 0.0 } else { measure(&piece[..point])? }
+                            }
+                        };
+                        (start.max(cursor + if cursor > 0.0 { space } else { 0.0 }), stop.leader)
+                    };
+                    if let Some(ch) = leader.filter(|c| !c.is_whitespace()) {
+                        // Leader characters on a grid, so they line up from line to line.
+                        let lw = measure(&ch.to_string())?.max(0.1 * size);
+                        let first = ((cursor + space) / lw).ceil();
+                        let n = ((start - space) / lw).floor() - first;
+                        if n >= 1.0 {
+                            ops.push((first * lw, i, std::iter::repeat_n(ch, n as usize).collect(), true));
+                        }
+                    }
+                    if !piece.is_empty() {
+                        ops.push((start, i, piece.to_string(), false));
+                    }
+                    cursor = start + pw;
+                }
+                continue;
+            }
             let shift = match (style.align, max) {
                 (Some(Align::Center), Some(m)) => ((m - w) / 2.0).max(0.0),
                 (Some(Align::Right), Some(m)) => (m - w).max(0.0),
                 _ => 0.0,
             };
-            self.draw_text(plan, a, x as f64 * dw + shift, y as f64 * dh + 0.8 * size + i as f64 * pitch, line, size, color, style, max)?;
+            ops.push((shift, i, line.clone(), false));
+        }
+        let pitch = 1.2 * size;
+        let plain = NewTextStyle { underline: false, strike: false, ..style.clone() };
+        for (dx, i, t, leader) in ops {
+            let baseline = y as f64 * dh + 0.8 * size + i as f64 * pitch;
+            let tabbed = lines[i].0.contains('\t');
+            self.draw_text(plan, a, x as f64 * dw + dx, baseline, &t, size, color, if leader { &plain } else { style }, if tabbed { None } else { max })?;
         }
         Ok(())
     }

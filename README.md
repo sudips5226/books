@@ -220,7 +220,11 @@ smaller to fit); drag the
 handles on its sides to change the width it wraps in, or the one on top to
 move it. Click empty space to add text (several lines, any installed font,
 bold, italic, underline, strike-through, any colour), or drag a box there
-for a **text box** whose text wraps inside it, left, centred or right. **Recognise outlined text** appears on pages whose
+for a **text box** whose text wraps inside it, left, centred or right.
+Tab types a tab: it goes to the next **tab stop** (left, right, centred or
+on the decimal point, with dot or other leaders: "300r." is a right tab at
+300 pt with dots), so contents pages and price lists line up; in a box,
+tabs without stops go to its right edge with dot leaders. **Recognise outlined text** appears on pages whose
 letters are drawn as shapes, and makes them editable too. Ctrl-click
 paragraphs and **Join paragraphs** rewraps them as one; select lines and
 **Make a paragraph** splits them off the paragraph they are in (or joins
@@ -307,7 +311,13 @@ start and end of the line are kept as they were too.
   narrowed, widened and moved, re-wrapping as they go. Single lines can be
   restyled the same way.
 * **Keep within the width** condenses longer text (down to half its width).
-  Otherwise text after the edit on the same line moves along.
+  Otherwise text after the edit on the same line moves along. Text followed
+  by **dot leaders** (a contents line, a price list) is not condensed: the
+  leaders give way, redrawn in the room left before the page number or
+  price, which stays where it was.
+* **Tab stops.** New text can contain tabs: `NewTextStyle::tabs` holds
+  `TabStop`s (left, right, centre, decimal, with an optional leader
+  character; `TabStop::parse_list("300r.")`), every half inch without them.
 * Text inside **form XObjects** is edited in a copy of the form used only at
   that place, so other pages using the same form keep it.
 * **Outlined text** (letters converted to vector shapes, common in print and

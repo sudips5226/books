@@ -928,6 +928,7 @@ fn new_text_edit(page: usize, it: &Value) -> Option<pdf2word_core::edit::TextEdi
             strike: flag("strike"),
             width: st.get("width").and_then(Value::as_f64).filter(|w| *w > 0.0).map(|w| w as f32),
             align: st.get("align").and_then(Value::as_str).and_then(parse_align),
+            tabs: st.get("tabs").and_then(Value::as_str).map(pdf2word_core::edit::TabStop::parse_list).unwrap_or_default(),
         },
     })
 }

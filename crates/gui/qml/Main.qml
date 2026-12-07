@@ -402,6 +402,10 @@ ApplicationWindow {
             var st = { family: fam, bold: insertBold.checked, italic: insertItalic.checked,
                        underline: insertUnderline.checked, strike: insertStrike.checked, color: pickedColor }
             if (pw > 0) { st.width = pw; st.align = ["left", "center", "right"][insertAlign.currentIndex] }
+            if (insertTabs.text.trim()) st.tabs = insertTabs.text
+            // Tabs and no stops in a box: a right tab with dot leaders at its
+            // right edge, as in a list of contents or prices.
+            else if (pw > 0 && insertField.text.indexOf("\t") >= 0) st.tabs = Math.round(pw * (window.pageText.w || 612)) + "r."
             return JSON.stringify(st)
         }
         onAccepted: conv.insertText(px, py, insertField.text, insertSize.value, styleJson())
@@ -423,6 +427,12 @@ ApplicationWindow {
                     color: insertDialog.pickedColor
                     Keys.onReturnPressed: (event) => {
                         if (event.modifiers & Qt.ControlModifier) insertDialog.accept(); else event.accepted = false
+                    }
+                    // Tab types a tab (to the next tab stop); Ctrl+Tab leaves the field.
+                    Keys.onTabPressed: (event) => {
+                        if (event.modifiers & Qt.ControlModifier) { event.accepted = false; return }
+                        insertField.insert(insertField.cursorPosition, "\t")
+                        event.accepted = true
                     }
                 }
             }
@@ -451,6 +461,13 @@ ApplicationWindow {
                     id: insertAlign
                     visible: insertDialog.pw > 0
                     model: ["Left", "Centre", "Right"]
+                }
+                TextField {
+                    id: insertTabs
+                    Layout.preferredWidth: 120
+                    placeholderText: "Tab stops"
+                    ToolTip.text: "Where Tab goes, in points from the left: 300r. is right-aligned at 300 pt with dot leaders; l, r, c, d (decimal point) set the alignment, a character after it the leader. In a box, tabs without stops go to a right tab with dots at its edge."
+                    ToolTip.visible: hovered || activeFocus
                 }
             }
             RowLayout {
