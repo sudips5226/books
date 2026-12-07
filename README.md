@@ -199,8 +199,10 @@ space to add text. **Recognise outlined text** appears on pages whose
 letters are drawn as shapes, and makes them editable too. **Find and
 replace…** lists every match (also across line breaks and hyphenated words,
 optionally matching case or whole words) to tick before replacing. **Undo**
-and **Redo** step through the edits, and **Save PDF…** writes the corrected
-PDF. A file with edits shows ✎ in the list, and converting it uses the
+and **Redo** step through the edits (each kept as just the bytes it added
+to the file, so long editing sessions take little disk space; they are
+restored when the file is opened again), and **Save PDF…** writes the
+corrected PDF. A file with edits shows ✎ in the list, and converting it uses the
 edited version.
 
 ### Editing the text of a PDF

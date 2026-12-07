@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QList, QString, QUrl};
+use pdf2word_core::edit::History;
 use pdf2word_core::{CancelToken, ConvertOptions, LayoutMode, OcrMode, Progress};
 use serde_json::{json, Value};
 
@@ -338,10 +339,9 @@ struct QueueItem {
     status: ItemStatus,
     progress: f64,
     message: String,
-    /// Edited copies of the PDF, oldest first (the last one is current).
-    versions: Vec<PathBuf>,
-    /// Undone versions, most recently undone last.
-    redo: Vec<PathBuf>,
+    /// The edited versions of the PDF (each kept as the bytes its edit
+    /// appended), for undo and redo.
+    history: History,
     /// The current version was saved as a PDF.
     saved: Option<PathBuf>,
 }
@@ -349,36 +349,31 @@ struct QueueItem {
 impl QueueItem {
     /// The PDF as it is now (with the user's text edits).
     fn source(&self) -> PathBuf {
-        self.versions.last().cloned().unwrap_or_else(|| self.input.clone())
+        self.history.current()
+    }
+
+    /// Number of edits that can be undone.
+    fn edits(&self) -> usize {
+        self.history.undo_count()
     }
 
     fn discard_versions(&mut self) {
-        for v in self.versions.drain(..).chain(self.redo.drain(..)) {
-            let _ = std::fs::remove_file(v);
-        }
-        if let Some(dir) = session_dir(&self.input) {
-            let _ = std::fs::remove_dir_all(dir);
-        }
+        self.history.clear();
+        let _ = std::fs::remove_dir_all(history_dir(&self.input));
     }
 
     /// Records the versions so that they come back when the file is opened again.
     fn save_session(&self) {
-        let Some(dir) = session_dir(&self.input) else { return };
-        if self.versions.is_empty() && self.redo.is_empty() {
+        let dir = history_dir(&self.input);
+        if self.history.undo_count() == 0 && self.history.redo_count() == 0 {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
         let (size, mtime) = file_stamp(&self.input).unwrap_or((0, 0));
-        let names = |v: &[PathBuf]| v.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>();
-        let v = json!({ "input": self.input.to_string_lossy(), "size": size, "mtime": mtime, "versions": names(&self.versions), "redo": names(&self.redo) });
+        let v = json!({ "input": self.input.to_string_lossy(), "size": size, "mtime": mtime });
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("session.json"), v.to_string());
-    }
-
-    fn clear_redo(&mut self) {
-        for v in self.redo.drain(..) {
-            let _ = std::fs::remove_file(v);
-        }
+        let _ = self.history.save();
     }
 }
 
@@ -500,20 +495,45 @@ fn file_stamp(p: &Path) -> Option<(u64, u64)> {
     Some((m.len(), t))
 }
 
+/// Where the versions of `input` are kept (its session folder, or a
+/// temporary folder when there is no place for sessions).
+fn history_dir(input: &Path) -> PathBuf {
+    session_dir(input).unwrap_or_else(|| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        input.to_string_lossy().hash(&mut h);
+        std::env::temp_dir().join(format!("pdf2word-history-{:016x}", h.finish()))
+    })
+}
+
 /// The versions kept for `input`, when the file has not changed since.
-fn load_session(input: &Path) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
-    let dir = session_dir(input)?;
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("session.json")).ok()?).ok()?;
-    let (size, mtime) = file_stamp(input)?;
-    if v.get("size").and_then(Value::as_u64) != Some(size) || v.get("mtime").and_then(Value::as_u64) != Some(mtime) {
+fn load_session(input: &Path) -> History {
+    let dir = history_dir(input);
+    let fresh = History::new(input, &dir);
+    let Some(v) = std::fs::read_to_string(dir.join("session.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return fresh };
+    let same = file_stamp(input).is_some_and(|(size, mtime)| v.get("size").and_then(Value::as_u64) == Some(size) && v.get("mtime").and_then(Value::as_u64) == Some(mtime));
+    if !same {
         let _ = std::fs::remove_dir_all(&dir);
-        return None;
+        return fresh;
     }
+    if let Some(h) = History::load(input, &dir) {
+        return h;
+    }
+    // Sessions of earlier releases: whole copies of each version.
     let paths = |k: &str| -> Vec<PathBuf> {
         v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(PathBuf::from).filter(|p| p.is_file()).collect()).unwrap_or_default()
     };
     let (versions, redo) = (paths("versions"), paths("redo"));
-    (!versions.is_empty() || !redo.is_empty()).then_some((versions, redo))
+    let mut h = fresh;
+    for p in versions.iter().chain(redo.iter().rev()) {
+        if h.commit(p).is_err() {
+            break;
+        }
+    }
+    for _ in 0..redo.len() {
+        let _ = h.undo();
+    }
+    h
 }
 
 impl Default for ConverterRust {
@@ -731,7 +751,7 @@ impl qobject::Converter {
                     },
                     "progress": q.progress,
                     "message": q.message,
-                    "edits": q.versions.len(),
+                    "edits": q.edits(),
                 })
             })
             .collect();
@@ -742,8 +762,8 @@ impl qobject::Converter {
         if let Some(q) = usize::try_from(sel).ok().and_then(|i| self.rust().queue.get(i).cloned()) {
             self.as_mut().set_output_path(qs(&q.output));
             self.as_mut().set_last_output(if q.status == ItemStatus::Done { qs(&q.output) } else { QString::default() });
-            self.as_mut().set_edit_count(q.versions.len() as i32);
-            self.as_mut().set_redo_count(q.redo.len() as i32);
+            self.as_mut().set_edit_count(q.edits() as i32);
+            self.as_mut().set_redo_count(q.history.redo_count() as i32);
         } else {
             self.as_mut().set_edit_count(0);
             self.as_mut().set_redo_count(0);
@@ -769,10 +789,11 @@ impl qobject::Converter {
             return i;
         }
         let output = output_for(&path, self.folder().as_deref());
-        let (versions, redo) = load_session(&path).unwrap_or_default();
-        if !versions.is_empty() {
+        let history = load_session(&path);
+        let restored = history.undo_count();
+        if restored > 0 {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            self.as_mut().set_status(QString::from(&format!("{name}: {} edit{} from last time restored", versions.len(), if versions.len() == 1 { "" } else { "s" })));
+            self.as_mut().set_status(QString::from(&format!("{name}: {restored} edit{} from last time restored", if restored == 1 { "" } else { "s" })));
         }
         self.as_mut().rust_mut().queue.push(QueueItem {
             input: path,
@@ -781,8 +802,7 @@ impl qobject::Converter {
             status: ItemStatus::Waiting,
             progress: 0.0,
             message: String::new(),
-            versions,
-            redo,
+            history,
             saved: None,
         });
         self.rust().queue.len() - 1
@@ -1389,19 +1409,14 @@ impl qobject::Converter {
 
     /// Makes `out` the new version of queue item `index`.
     fn commit_version(mut self: Pin<&mut Self>, index: usize, out: PathBuf, what: &str, notes: &[String]) {
+        let mut failed = None;
         if let Some(item) = self.as_mut().rust_mut().queue.get_mut(index) {
-            item.clear_redo();
-            // Into the file's session folder, where it outlives this run.
-            let kept = session_dir(&item.input)
-                .and_then(|dir| {
-                    std::fs::create_dir_all(&dir).ok()?;
-                    let n = PREVIEW_COUNTER.fetch_add(1, Ordering::SeqCst);
-                    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-                    let target = dir.join(format!("v{stamp}-{n}.pdf"));
-                    (std::fs::rename(&out, &target).is_ok() || (std::fs::copy(&out, &target).is_ok() && std::fs::remove_file(&out).is_ok())).then_some(target)
-                })
-                .unwrap_or(out);
-            item.versions.push(kept);
+            // Into the file's session folder, where it outlives this run:
+            // only the bytes the edit appended are kept for undo.
+            if let Err(e) = item.history.commit(&out) {
+                failed = Some(format!("{e:#}"));
+                let _ = std::fs::remove_file(&out);
+            }
             item.save_session();
             if item.status == ItemStatus::Done {
                 item.status = ItemStatus::Waiting;
@@ -1411,10 +1426,14 @@ impl qobject::Converter {
         for n in notes {
             self.as_mut().append_log(&format!("  ⚠ {n}"));
         }
-        let msg = match notes.first() {
-            Some(n) => format!("{what}: done — {n}"),
-            None => format!("{what}: done"),
+        let msg = match (&failed, notes.first()) {
+            (Some(e), _) => format!("{what} could not be kept: {e}"),
+            (None, Some(n)) => format!("{what}: done — {n}"),
+            (None, None) => format!("{what}: done"),
         };
+        if failed.is_some() {
+            self.as_mut().append_log(&format!("✖ {msg}"));
+        }
         self.as_mut().set_status(QString::from(&msg));
         self.as_mut().set_previewing(false);
         self.as_mut().sync_queue();
@@ -1756,21 +1775,24 @@ impl qobject::Converter {
         self.as_mut().drop_pending();
         let Ok(i) = usize::try_from(*self.selected()) else { return };
         let undone = match self.as_mut().rust_mut().queue.get_mut(i) {
-            Some(item) => match item.versions.pop() {
-                Some(v) => {
-                    item.redo.push(v);
+            Some(item) => match item.history.undo() {
+                Ok(Some(_)) => {
                     item.save_session();
                     if item.status == ItemStatus::Done {
                         item.status = ItemStatus::Waiting;
                         item.progress = 0.0;
                     }
-                    true
+                    Ok(true)
                 }
-                None => false,
+                Ok(None) => Ok(false),
+                Err(e) => Err(e),
             },
-            None => false,
+            None => Ok(false),
         };
-        if undone {
+        if let Err(e) = &undone {
+            self.as_mut().set_status(QString::from(&format!("Could not undo: {e:#}")));
+        }
+        if undone.unwrap_or(false) {
             self.as_mut().set_status(QString::from("Edit undone"));
             self.as_mut().sync_queue();
             self.as_mut().refresh_page_count();
@@ -1786,17 +1808,20 @@ impl qobject::Converter {
         self.as_mut().drop_pending();
         let Ok(i) = usize::try_from(*self.selected()) else { return };
         let redone = match self.as_mut().rust_mut().queue.get_mut(i) {
-            Some(item) => match item.redo.pop() {
-                Some(v) => {
-                    item.versions.push(v);
+            Some(item) => match item.history.redo() {
+                Ok(Some(_)) => {
                     item.save_session();
-                    true
+                    Ok(true)
                 }
-                None => false,
+                Ok(None) => Ok(false),
+                Err(e) => Err(e),
             },
-            None => false,
+            None => Ok(false),
         };
-        if redone {
+        if let Err(e) = &redone {
+            self.as_mut().set_status(QString::from(&format!("Could not redo: {e:#}")));
+        }
+        if redone.unwrap_or(false) {
             self.as_mut().set_status(QString::from("Edit redone"));
             self.as_mut().sync_queue();
             self.as_mut().refresh_page_count();
@@ -1824,7 +1849,7 @@ impl qobject::Converter {
             let _ = qt_thread.queue(move |mut obj| {
                 let msg = match result {
                     Ok(()) => {
-                        if let Some(q) = obj.as_mut().rust_mut().queue.iter_mut().find(|q| q.versions.last() == Some(&source)) {
+                        if let Some(q) = obj.as_mut().rust_mut().queue.iter_mut().find(|q| q.edits() > 0 && q.source() == source) {
                             q.saved = Some(source.clone());
                         }
                         format!("Saved {}", path.display())
@@ -2014,7 +2039,7 @@ impl qobject::Converter {
     }
 
     pub fn unsaved_files(&self) -> i32 {
-        self.rust().queue.iter().filter(|q| !q.versions.is_empty() && q.saved.as_ref() != q.versions.last()).count() as i32
+        self.rust().queue.iter().filter(|q| q.edits() > 0 && q.saved.as_ref() != Some(&q.source())).count() as i32
     }
 
     pub fn save_all_edited(mut self: Pin<&mut Self>, folder: &QUrl) {
@@ -2027,7 +2052,7 @@ impl qobject::Converter {
             .queue
             .iter()
             .enumerate()
-            .filter(|(_, q)| !q.versions.is_empty())
+            .filter(|(_, q)| q.edits() > 0)
             .map(|(i, q)| (i, q.input.clone(), q.source()))
             .collect();
         for (i, input, source) in items {

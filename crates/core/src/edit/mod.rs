@@ -23,6 +23,7 @@ mod content;
 mod flow;
 mod fontmatch;
 mod fonts;
+mod history;
 mod objects;
 mod tables;
 mod search;
@@ -43,6 +44,7 @@ use objects::{group_lines, group_lines_of, group_paragraphs, group_runs, page_ob
 pub use objects::{Align, ObjPath};
 pub use annots::{annotation_texts, AnnotItem, AnnotKind};
 pub use conform::{document_status, DocumentStatus};
+pub use history::History;
 pub use search::{dictionaries, spell_check, Misspelling, SpellCheck, StyleFilter};
 pub use tables::{TableCell, TableInfo};
 

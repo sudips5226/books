@@ -1472,3 +1472,34 @@ fn spelling_is_checked_with_dictionaries() {
     pdf2word_core::edit::replace_matches(&input, None, std::slice::from_ref(&m.found), &m.suggestions[0], &out, None).unwrap();
     assert!(texts(&text_items(&out, None, 0, None).unwrap()).join(" ").contains("a misspelled word"));
 }
+
+#[test]
+fn edit_history_keeps_only_what_each_edit_added() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = fixture("report.pdf");
+    let dir = tmp("history");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut h = pdf2word_core::edit::History::new(&input, &dir);
+    let size = std::fs::metadata(&input).unwrap().len();
+    let mut texts_after = Vec::new();
+    for (i, word) in ["Annual", "Yearly", "Biennial"].iter().enumerate() {
+        let out = tmp(&format!("history-step{i}.pdf"));
+        let prev = h.current();
+        let found = find_text(&prev, None, if i == 0 { "Quarterly" } else { ["Annual", "Yearly"][i - 1] }, FindOptions::default(), None).unwrap();
+        pdf2word_core::edit::replace_matches(&prev, None, &found, word, &out, None).unwrap();
+        let cur = h.commit(&out).unwrap();
+        texts_after.push(texts(&text_items(&cur, None, 0, None).unwrap()).join(" "));
+    }
+    // Three versions: the current file and the bytes each edit appended,
+    // no copies of earlier versions.
+    let cur = std::fs::metadata(h.current()).unwrap().len();
+    assert_eq!(h.disk_usage(), cur + (cur - size), "{size}-byte original");
+    h.undo().unwrap();
+    assert_eq!(texts(&text_items(&h.current(), None, 0, None).unwrap()).join(" "), texts_after[1]);
+    h.undo().unwrap();
+    h.redo().unwrap();
+    assert_eq!(texts(&text_items(&h.current(), None, 0, None).unwrap()).join(" "), texts_after[1]);
+    h.clear();
+}
