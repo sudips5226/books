@@ -209,9 +209,21 @@ handles on its sides to change the width it wraps in, or the one on top to
 move it. Click empty space to add text (several lines, any installed font,
 bold, italic, underline, strike-through, any colour), or drag a box there
 for a **text box** whose text wraps inside it, left, centred or right. **Recognise outlined text** appears on pages whose
-letters are drawn as shapes, and makes them editable too. **Find and
-replace…** lists every match (also across line breaks and hyphenated words,
-optionally matching case or whole words) to tick before replacing. **Undo**
+letters are drawn as shapes, and makes them editable too. Ctrl-click
+paragraphs and **Join paragraphs** rewraps them as one; select lines and
+**Make a paragraph** splits them off the paragraph they are in (or joins
+lines taken for separate paragraphs). Form fields and free-text notes are
+outlined in purple: click a text field, list or note to fill it in, a check
+box or radio button to tick it. **Find and replace…** lists every match
+(also across line breaks and hyphenated words, optionally matching case or
+whole words, as a regular expression, or only in bold, italic, a font or a
+size) to tick before replacing, and can give the replacement its own look
+(bold, italic, underlined, coloured); **Check spelling** lists the words the
+installed Hunspell dictionaries do not know, each with suggestions to click.
+While a line is edited, characters its font lacks are named with the font
+that will show them. After each edit the page is compared with how it was:
+if anything outside the edited text changed, the status line says so.
+Signed, PDF/A and tagged documents say what editing does to them. **Undo**
 and **Redo** step through the edits (each kept as just the bytes it added
 to the file, so long editing sessions take little disk space; they are
 restored when the file is opened again), and **Save PDF…** writes the

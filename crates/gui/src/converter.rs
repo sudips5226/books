@@ -79,6 +79,8 @@ pub mod qobject {
         #[qproperty(QString, find_json, cxx_name = "findJson")]
         #[qproperty(bool, find_busy, cxx_name = "findBusy")]
         #[qproperty(QString, edit_demo, cxx_name = "editDemo")]
+        #[qproperty(QString, doc_status, cxx_name = "docStatus")]
+        #[qproperty(QString, glyph_hint, cxx_name = "glyphHint")]
         type Converter = super::ConverterRust;
     }
 
@@ -222,6 +224,27 @@ pub mod qobject {
         #[cxx_name = "moveItems"]
         fn move_items(self: Pin<&mut Converter>, indices: &QString, dx: f64, dy: f64);
 
+        /// Sets the text or value of form field / free-text annotation `index` of the page.
+        #[qinvokable]
+        #[cxx_name = "setAnnotation"]
+        fn set_annotation(self: Pin<&mut Converter>, index: i32, text: &QString);
+
+        /// Joins the paragraphs (or makes one paragraph of the lines) with
+        /// these indices (JSON array).
+        #[qinvokable]
+        #[cxx_name = "joinItems"]
+        fn join_items(self: Pin<&mut Converter>, indices: &QString, paragraphs: bool);
+
+        /// Checks the spelling of the document (results in `findJson`, with suggestions).
+        #[qinvokable]
+        #[cxx_name = "checkSpelling"]
+        fn check_spelling(self: Pin<&mut Converter>);
+
+        /// Says which characters of `text` the font of run `index` lacks (in `glyphHint`).
+        #[qinvokable]
+        #[cxx_name = "checkGlyphs"]
+        fn check_glyphs(self: Pin<&mut Converter>, index: i32, text: &QString);
+
         /// Adds pieces of text (JSON array of `{x, y, text, size, style}`) in one step.
         #[qinvokable]
         #[cxx_name = "insertItems"]
@@ -230,12 +253,12 @@ pub mod qobject {
         /// Searches the document (results in `findJson`).
         #[qinvokable]
         #[cxx_name = "findText"]
-        fn find_text(self: Pin<&mut Converter>, query: &QString, match_case: bool, whole_word: bool);
+        fn find_text(self: Pin<&mut Converter>, query: &QString, match_case: bool, whole_word: bool, options: &QString);
 
         /// Replaces the found matches with these indices (JSON array).
         #[qinvokable]
         #[cxx_name = "replaceFound"]
-        fn replace_found(self: Pin<&mut Converter>, indices: &QString, replacement: &QString);
+        fn replace_found(self: Pin<&mut Converter>, indices: &QString, replacement: &QString, style: &QString);
 
         /// Recognises letters drawn as outlines on the page (OCR) so they can be edited.
         #[qinvokable]
@@ -440,12 +463,18 @@ pub struct ConverterRust {
     find_json: QString,
     find_busy: bool,
     edit_demo: QString,
+    doc_status: QString,
+    glyph_hint: QString,
 
     queue: Vec<QueueItem>,
     cancel: Option<CancelToken>,
     /// Text of the previewed page (`page_text_json`): runs, then runs recognised in outlines.
     page_text: Option<pdf2word_core::edit::PageText>,
     outlined: Vec<pdf2word_core::edit::TextItem>,
+    /// Form fields and free-text annotations of the previewed page.
+    annots: Vec<pdf2word_core::edit::AnnotItem>,
+    /// Notes of the edit shown as a preview (kept when it is applied).
+    preview_notes: Vec<String>,
     /// Pages whose outlines are recognised (file, page).
     ocr_pages: std::collections::HashSet<(PathBuf, i32)>,
     /// Search results and the version they were found in.
@@ -601,6 +630,8 @@ impl Default for ConverterRust {
             find_json: QString::from("[]"),
             find_busy: false,
             edit_demo: QString::from(&std::env::var("PDF2WORD_EDIT_DEMO").unwrap_or_default()),
+            doc_status: QString::from("{}"),
+            glyph_hint: QString::default(),
             queue: Vec::new(),
             cancel: None,
             page_text: None,
@@ -609,6 +640,8 @@ impl Default for ConverterRust {
             matches: Vec::new(),
             matches_source: PathBuf::new(),
             preview_edit: None,
+            annots: Vec::new(),
+            preview_notes: Vec::new(),
             queued_preview: None,
             goto_after_edit: None,
             render_gen: 0,
@@ -761,6 +794,35 @@ fn parse_format(v: &Value) -> pdf2word_core::edit::ParagraphFormat {
         list: v.get("list").and_then(Value::as_str).map(str::to_string),
         hyphenate: v.get("hyphenate").and_then(Value::as_bool),
     }
+}
+
+/// Warnings when an edit changed more of its pages than the edited text.
+fn quality_notes(before: &Path, after: &Path, password: Option<&str>, edits: &[pdf2word_core::edit::TextEdit]) -> Vec<String> {
+    let Ok(q) = pdf2word_core::edit::check_edits(before, after, password, edits, None) else { return Vec::new() };
+    let mut notes = Vec::new();
+    for p in q.pages.iter().filter(|p| p.score < 99.0) {
+        if !p.text_moved.is_empty() {
+            notes.push(format!("Page {}: check the result — other text moved or changed: {}", p.page + 1, p.text_moved.join(" | ")));
+        } else if !p.unexpected.is_empty() {
+            notes.push(format!("Page {}: check the result — the page also changed outside the edited text", p.page + 1));
+        }
+    }
+    notes
+}
+
+/// Search options from the find dialog's JSON: `regex`, and a style
+/// filter `bold`, `italic`, `font`, `minSize`, `maxSize`, `color`.
+fn parse_find(v: &Value) -> (bool, pdf2word_core::edit::StyleFilter) {
+    let f = |k: &str| v.get(k).and_then(Value::as_f64).filter(|x| *x > 0.0).map(|x| x as f32);
+    let filter = pdf2word_core::edit::StyleFilter {
+        font: v.get("font").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string()),
+        bold: v.get("bold").and_then(Value::as_bool),
+        italic: v.get("italic").and_then(Value::as_bool),
+        min_size: f("minSize"),
+        max_size: f("maxSize"),
+        color: v.get("color").and_then(Value::as_str).and_then(parse_color),
+    };
+    (v.get("regex").and_then(Value::as_bool).unwrap_or(false), filter)
 }
 
 /// New text from `{x, y, text, size, style}` (see `insert_text`).
@@ -1113,14 +1175,21 @@ impl qobject::Converter {
             let boxes = if structure { structure_json(&source, password.as_deref(), page) } else { None };
             let items = if editing { pdf2word_core::edit::page_text(&source, password.as_deref(), (page - 1) as usize, None).ok() } else { None };
             let outlined = if editing && ocr { pdf2word_core::edit::outlined_text(&source, password.as_deref(), (page - 1) as usize, &ocr_language, None).ok() } else { None };
+            let annots = if editing { pdf2word_core::edit::annotation_texts(&source, password.as_deref(), Some((page - 1) as usize)).unwrap_or_default() } else { Vec::new() };
+            let status = if editing { pdf2word_core::edit::document_status(&source, password.as_deref()).ok() } else { None };
             let _ = qt_thread.queue(move |mut obj| {
                 // Ignore stale renders.
                 if obj.rust().render_gen != gen || *obj.preview_page() != page || obj.input_path().to_string() != input.to_string_lossy() {
                     let _ = std::fs::remove_file(&out);
                     return;
                 }
+                if let Some(st) = status {
+                    let v = json!({ "tagged": st.tagged, "pdfa": st.pdfa, "signatures": st.signatures });
+                    obj.as_mut().set_doc_status(QString::from(&v.to_string()));
+                }
                 if let Some(pt) = items.filter(|_| *obj.edit_mode()) {
                     obj.as_mut().rust_mut().outlined = outlined.unwrap_or_default();
+                    obj.as_mut().rust_mut().annots = annots;
                     obj.as_mut().set_page_text_value(pt);
                 }
                 match result {
@@ -1362,6 +1431,7 @@ impl qobject::Converter {
         self.as_mut().set_page_text_json(QString::from("{}"));
         self.as_mut().rust_mut().page_text = None;
         self.as_mut().rust_mut().outlined.clear();
+        self.as_mut().rust_mut().annots.clear();
     }
 
     /// All runs of the page: its text, then the runs recognised in outlines.
@@ -1399,7 +1469,7 @@ impl qobject::Converter {
             .iter()
             .enumerate()
             .map(|(i, p)| json!({ "i": i, "items": p.items, "text": p.text, "x": p.x, "y": p.y, "w": p.w, "h": p.h, "lines": p.lines,
-                "align": format!("{:?}", p.align).to_lowercase() }))
+                "align": format!("{:?}", p.align).to_lowercase(), "role": p.role }))
             .collect();
         let images: Vec<Value> = pt.images.iter().enumerate().map(|(i, im)| json!({ "i": i, "x": im.x, "y": im.y, "w": im.w, "h": im.h })).collect();
         let mut cells: Vec<Value> = Vec::new();
@@ -1411,8 +1481,18 @@ impl qobject::Converter {
                     "text": c.text, "lines": c.text.lines().count().max(1), "align": "left" }));
             }
         }
+        let annots: Vec<Value> = self
+            .rust()
+            .annots
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                json!({ "i": i, "kind": format!("{:?}", a.kind), "name": a.name, "value": a.value, "options": a.options, "on": a.on_state,
+                    "x": a.x, "y": a.y, "w": a.w, "h": a.h, "multiline": a.multiline, "readOnly": a.read_only, "maxLen": a.max_len })
+            })
+            .collect();
         let v = json!({ "w": pt.width, "h": pt.height, "outlined": pt.outlined_shapes, "recognised": !self.rust().outlined.is_empty(), "items": items,
-            "paragraphs": paras, "images": images, "tables": tables, "cells": cells });
+            "paragraphs": paras, "images": images, "tables": tables, "cells": cells, "annots": annots });
         self.as_mut().set_page_text_json(QString::from(&v.to_string()));
     }
 
@@ -1475,9 +1555,10 @@ impl qobject::Converter {
                 let index = obj.rust().queue.iter().position(|q| q.input == input);
                 let current = obj.selected_source();
                 match (result, preview) {
-                    (Ok(_), Some(key)) => {
+                    (Ok((_, notes)), Some(key)) => {
                         // Still the same page of the same version?
                         if current.as_deref() == Some(source.as_path()) && *obj.preview_page() == page && *obj.edit_mode() {
+                            obj.as_mut().rust_mut().preview_notes = notes;
                             if let Some((_, old, _)) = obj.as_mut().rust_mut().preview_edit.replace((key, out, source)) {
                                 let _ = std::fs::remove_file(old);
                             }
@@ -1592,8 +1673,9 @@ impl qobject::Converter {
             if let Some(path) = ready {
                 self.as_mut().rust_mut().preview_edit = None;
                 let input = PathBuf::from(self.input_path().to_string());
+                let notes = std::mem::take(&mut self.as_mut().rust_mut().preview_notes);
                 if let Some(index) = self.rust().queue.iter().position(|q| q.input == input) {
-                    self.commit_version(index, path, what, &[]);
+                    self.commit_version(index, path, what, &notes);
                 }
                 return;
             }
@@ -1603,7 +1685,9 @@ impl qobject::Converter {
             what.to_string(),
             Box::new(move |src, pw, out| {
                 let r = pdf2word_core::edit::apply_edits(src, pw, &edits, out, None)?;
-                Ok((1, r.notes))
+                let mut notes = r.notes;
+                notes.extend(quality_notes(src, out, pw, &edits));
+                Ok((1, notes))
             }),
             preview.then_some(key),
         );
@@ -1764,6 +1848,109 @@ impl qobject::Converter {
         self.apply("Moving text", vec![edit], false);
     }
 
+    pub fn set_annotation(self: Pin<&mut Self>, index: i32, text: &QString) {
+        let Some(a) = usize::try_from(index).ok().and_then(|i| self.rust().annots.get(i).cloned()) else { return };
+        let text = text.to_string();
+        if text == a.value {
+            return;
+        }
+        let edit = pdf2word_core::edit::TextEdit::AnnotationText { page: a.page, annot: a.annot, text };
+        let what = if a.name.is_empty() { "Changing the note".to_string() } else { format!("Filling in {}", a.name) };
+        self.apply(&what, vec![edit], false);
+    }
+
+    pub fn join_items(self: Pin<&mut Self>, indices: &QString, paragraphs: bool) {
+        let mut idx: Vec<usize> = serde_json::from_str(&indices.to_string()).unwrap_or_default();
+        idx.sort_unstable();
+        idx.dedup();
+        let Some(pt) = self.rust().page_text.as_ref() else { return };
+        let mut objects = Vec::new();
+        let mut texts = Vec::new();
+        if paragraphs {
+            for p in idx.iter().filter_map(|i| pt.paragraphs.get(*i)) {
+                objects.extend(p.items.iter().filter_map(|i| pt.items.get(*i)).flat_map(|i| i.objects.clone()));
+                texts.push(p.text.clone());
+            }
+        } else {
+            // Lines in reading order: top to bottom, left to right.
+            let mut items: Vec<&pdf2word_core::edit::TextItem> = idx.iter().filter_map(|i| pt.items.get(*i)).collect();
+            items.sort_by(|a, b| (a.y + a.h / 2.0).total_cmp(&(b.y + b.h / 2.0)).then(a.x.total_cmp(&b.x)));
+            for it in items {
+                objects.extend(it.objects.clone());
+                texts.push(it.text.trim().to_string());
+            }
+        }
+        if objects.is_empty() || (paragraphs && texts.len() < 2) {
+            return;
+        }
+        let text = texts.iter().map(|t| t.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+        let edit = pdf2word_core::edit::TextEdit::Paragraph { page: self.page_index(), objects, text, fit: false, push_down: true, flow: false, spans: Vec::new(), format: Default::default() };
+        let what = if paragraphs { "Joining paragraphs" } else { "Making a paragraph of the lines" };
+        self.apply(what, vec![edit], false);
+    }
+
+    pub fn check_spelling(mut self: Pin<&mut Self>) {
+        let Some(source) = self.selected_source() else { return };
+        if *self.find_busy() {
+            return;
+        }
+        let password = opt_string(self.password());
+        self.as_mut().set_find_busy(true);
+        self.as_mut().set_status(QString::from("Checking the spelling…"));
+        let qt_thread = self.qt_thread();
+        std::thread::spawn(move || {
+            let result = pdf2word_core::edit::spell_check(&source, password.as_deref(), None, &[], None);
+            let _ = qt_thread.queue(move |mut obj| {
+                obj.as_mut().set_find_busy(false);
+                match result {
+                    Ok(check) => {
+                        let v: Vec<Value> = check
+                            .misspellings
+                            .iter()
+                            .enumerate()
+                            .map(|(i, m)| json!({ "i": i, "page": m.found.page + 1, "before": m.found.before, "found": m.found.found, "after": m.found.after, "suggestions": m.suggestions }))
+                            .collect();
+                        let mut msg = format!("{} unknown word{}", v.len(), if v.len() == 1 { "" } else { "s" });
+                        if !check.missing_dictionaries.is_empty() {
+                            msg.push_str(&format!(" — no dictionary for {} (not checked)", check.missing_dictionaries.join(", ")));
+                        }
+                        obj.as_mut().set_status(QString::from(&msg));
+                        obj.as_mut().rust_mut().matches = check.misspellings.into_iter().map(|m| m.found).collect();
+                        obj.as_mut().rust_mut().matches_source = source;
+                        obj.as_mut().set_find_json(QString::from(&Value::Array(v).to_string()));
+                    }
+                    Err(e) => obj.as_mut().set_status(QString::from(&format!("Spell check failed: {e:#}"))),
+                }
+            });
+        });
+    }
+
+    pub fn check_glyphs(mut self: Pin<&mut Self>, index: i32, text: &QString) {
+        let Some(item) = usize::try_from(index).ok().and_then(|i| self.runs().get(i).cloned()) else { return };
+        let text = text.to_string();
+        let Some(source) = self.selected_source() else { return };
+        if item.outlined || text == item.text {
+            self.as_mut().set_glyph_hint(QString::default());
+            return;
+        }
+        let password = opt_string(self.password());
+        let page = self.page_index();
+        let qt_thread = self.qt_thread();
+        std::thread::spawn(move || {
+            let hint = match pdf2word_core::edit::check_glyphs(&source, password.as_deref(), page, &item.objects, &text, None) {
+                Ok(g) if !g.missing.is_empty() => {
+                    let chars: String = g.missing.iter().take(12).collect();
+                    match g.substitute {
+                        Some(sub) => format!("{} lacks “{chars}”: set in {sub}", g.font),
+                        None => format!("{} lacks “{chars}” and no installed font has them", g.font),
+                    }
+                }
+                _ => String::new(),
+            };
+            let _ = qt_thread.queue(move |mut obj| obj.as_mut().set_glyph_hint(QString::from(&hint)));
+        });
+    }
+
     /// Moves several runs at once (one undo step).
     pub fn move_items(self: Pin<&mut Self>, indices: &QString, dx: f64, dy: f64) {
         let idx: Vec<usize> = serde_json::from_str(&indices.to_string()).unwrap_or_default();
@@ -1804,18 +1991,19 @@ impl qobject::Converter {
         self.apply("Adding text", vec![edit], false);
     }
 
-    pub fn find_text(mut self: Pin<&mut Self>, query: &QString, match_case: bool, whole_word: bool) {
+    pub fn find_text(mut self: Pin<&mut Self>, query: &QString, match_case: bool, whole_word: bool, options: &QString) {
         let query = query.to_string();
         let Some(source) = self.selected_source() else { return };
-        if query.is_empty() || *self.find_busy() {
+        let (regex, filter) = parse_find(&serde_json::from_str(&options.to_string()).unwrap_or(Value::Null));
+        if (query.is_empty() && filter.is_empty()) || *self.find_busy() {
             return;
         }
         let password = opt_string(self.password());
         self.as_mut().set_find_busy(true);
         let qt_thread = self.qt_thread();
         std::thread::spawn(move || {
-            let opts = pdf2word_core::edit::FindOptions { match_case, whole_word, ..Default::default() };
-            let result = pdf2word_core::edit::find_text(&source, password.as_deref(), &query, opts, None);
+            let opts = pdf2word_core::edit::FindOptions { match_case, whole_word, regex };
+            let result = pdf2word_core::edit::find_text_with(&source, password.as_deref(), &query, opts, &filter, None);
             let _ = qt_thread.queue(move |mut obj| {
                 obj.as_mut().set_find_busy(false);
                 match result {
@@ -1836,9 +2024,10 @@ impl qobject::Converter {
         });
     }
 
-    pub fn replace_found(mut self: Pin<&mut Self>, indices: &QString, replacement: &QString) {
+    pub fn replace_found(mut self: Pin<&mut Self>, indices: &QString, replacement: &QString, style: &QString) {
         let idx: Vec<usize> = serde_json::from_str(&indices.to_string()).unwrap_or_default();
         let replacement = replacement.to_string();
+        let change = parse_change(&serde_json::from_str(&style.to_string()).unwrap_or(Value::Null));
         if self.selected_source().as_ref() != Some(&self.rust().matches_source) {
             self.as_mut().set_status(QString::from("The document changed: search again"));
             return;
@@ -1854,7 +2043,7 @@ impl qobject::Converter {
         self.run_edit(
             format!("Replacing {n} match{}", if n == 1 { "" } else { "es" }),
             Box::new(move |src, pw, out| {
-                let r = pdf2word_core::edit::replace_matches(src, pw, &chosen, &replacement, out, None)?;
+                let r = pdf2word_core::edit::replace_matches_styled(src, pw, &chosen, &replacement, &change, out, None)?;
                 Ok((n, r.notes))
             }),
             None,

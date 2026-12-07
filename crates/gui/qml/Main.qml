@@ -481,17 +481,39 @@ ApplicationWindow {
         title: "Find and replace in the PDF"
         modal: false
         anchors.centerIn: parent
-        width: Math.min(window.width - 80, 680)
-        height: Math.min(window.height - 80, 540)
+        width: Math.min(window.width - 80, 760)
+        height: Math.min(window.height - 80, 600)
         standardButtons: Dialog.Close
         readonly property var results: JSON.parse(conv.findJson)
+        // Results of a spell check (with suggestions) rather than of a search.
+        readonly property bool spelling: results.length > 0 && results[0].suggestions !== undefined
         property var unticked: ({})
         onOpened: findField.forceActiveFocus()
         onResultsChanged: unticked = ({})
-        function search() {
-            if (findField.text.length > 0)
-                conv.findText(findField.text, matchCase.checked, wholeWord.checked)
+        function options() {
+            var o = { regex: regexBox.checked }
+            if (styleBox.currentIndex === 1) o.bold = true
+            if (styleBox.currentIndex === 2) o.italic = true
+            if (styleBox.currentIndex === 3) o.bold = false
+            if (fontField.text.trim().length > 0) o.font = fontField.text
+            if (minSizeBox.value > 0) o.minSize = minSizeBox.value
+            return JSON.stringify(o)
         }
+        function hasFilter() { return styleBox.currentIndex > 0 || fontField.text.trim().length > 0 || minSizeBox.value > 0 }
+        function search() {
+            if (findField.text.length > 0 || hasFilter())
+                conv.findText(findField.text, matchCase.checked, wholeWord.checked, options())
+        }
+        // The look given to the replacement text.
+        function replaceStyle() {
+            var st = {}
+            if (repBold.checked) st.bold = true
+            if (repItalic.checked) st.italic = true
+            if (repUnderline.checked) st.underline = true
+            if (repColor.length > 0) st.color = repColor
+            return JSON.stringify(st)
+        }
+        property string repColor: ""
         function ticked() {
             var v = []
             for (var k = 0; k < results.length; k++)
@@ -504,11 +526,38 @@ ApplicationWindow {
             spacing: 8
             RowLayout {
                 TextField { id: findField; Layout.fillWidth: true; placeholderText: "Find"; onAccepted: findDialog.search() }
-                Button { text: "Find"; enabled: !conv.findBusy && findField.text.length > 0; onClicked: findDialog.search() }
+                Button { text: "Find"; enabled: !conv.findBusy && (findField.text.length > 0 || findDialog.hasFilter()); onClicked: findDialog.search() }
+                Button {
+                    text: "Check spelling"
+                    enabled: !conv.findBusy
+                    onClicked: conv.checkSpelling()
+                    ToolTip.text: "List the words the installed dictionaries do not know, with suggestions"
+                    ToolTip.visible: hovered
+                }
             }
             RowLayout {
                 CheckBox { id: matchCase; text: "Match case" }
                 CheckBox { id: wholeWord; text: "Whole words" }
+                CheckBox {
+                    id: regexBox
+                    text: "Regular expression"
+                    ToolTip.text: "Find a pattern, e.g. \\d{4}; the replacement can use its groups as $1, $2"
+                    ToolTip.visible: hovered
+                }
+            }
+            RowLayout {
+                Label { text: "In text that is"; color: window.subtle }
+                ComboBox { id: styleBox; model: ["any style", "bold", "italic", "not bold"]; implicitWidth: 120 }
+                TextField { id: fontField; placeholderText: "font (part of its name)"; Layout.preferredWidth: 170 }
+                SpinBox {
+                    id: minSizeBox
+                    from: 0
+                    to: 200
+                    editable: true
+                    implicitWidth: 130
+                    textFromValue: (v) => v === 0 ? "any size" : "≥ " + v + " pt"
+                    valueFromText: (t) => { var m = String(t).match(/\d+/); return m ? Number(m[0]) : 0 }
+                }
                 Item { Layout.fillWidth: true }
                 BusyIndicator { running: conv.findBusy; visible: running; implicitHeight: 24; implicitWidth: 24 }
                 Label {
@@ -523,6 +572,7 @@ ApplicationWindow {
                 model: findDialog.results
                 ScrollBar.vertical: ScrollBar {}
                 delegate: CheckDelegate {
+                    id: resultRow
                     required property var modelData
                     width: ListView.view.width
                     checked: !findDialog.unticked[modelData.i]
@@ -531,17 +581,50 @@ ApplicationWindow {
                         u[modelData.i] = !checked
                         findDialog.unticked = u
                     }
-                    contentItem: Label {
-                        rightPadding: 28
-                        textFormat: Text.StyledText
-                        elide: Text.ElideRight
-                        text: "<font color='" + window.subtle + "'>p. " + modelData.page + "</font>  …" + window.esc(modelData.before)
-                              + "<b>" + window.esc(modelData.found) + "</b>" + window.esc(modelData.after) + "…"
+                    contentItem: RowLayout {
+                        Label {
+                            Layout.fillWidth: true
+                            textFormat: Text.StyledText
+                            elide: Text.ElideRight
+                            text: "<font color='" + window.subtle + "'>p. " + modelData.page + "</font>  …" + window.esc(modelData.before)
+                                  + "<b>" + window.esc(modelData.found) + "</b>" + window.esc(modelData.after) + "…"
+                        }
+                        // Spell check: a click on a suggestion corrects this word.
+                        Repeater {
+                            model: (modelData.suggestions || []).slice(0, 3)
+                            delegate: Button {
+                                required property string modelData
+                                text: modelData
+                                flat: true
+                                enabled: !conv.editBusy && !conv.busy
+                                onClicked: conv.replaceFound(JSON.stringify([resultRow.modelData.i]), modelData, "{}")
+                            }
+                        }
+                        // Room for the tick box.
+                        Item { implicitWidth: 28 }
                     }
                 }
             }
             RowLayout {
-                TextField { id: replaceField; Layout.fillWidth: true; placeholderText: "Replace with" }
+                TextField { id: replaceField; Layout.fillWidth: true; placeholderText: regexBox.checked ? "Replace with ($1 for the first group)" : "Replace with" }
+                ToolButton { id: repBold; text: "B"; font.bold: true; checkable: true; ToolTip.text: "Make the replacement bold"; ToolTip.visible: hovered }
+                ToolButton { id: repItalic; text: "I"; font.italic: true; checkable: true; ToolTip.text: "Make the replacement italic"; ToolTip.visible: hovered }
+                ToolButton { id: repUnderline; text: "U"; font.underline: true; checkable: true; ToolTip.text: "Underline the replacement"; ToolTip.visible: hovered }
+                Repeater {
+                    model: ["", "#c00000", "#1f4e79", "#2e7d32"]
+                    delegate: Rectangle {
+                        required property string modelData
+                        width: 16
+                        height: 16
+                        radius: 8
+                        color: modelData === "" ? "transparent" : modelData
+                        border.width: findDialog.repColor === modelData ? 3 : 1
+                        border.color: findDialog.repColor === modelData ? window.accent : "#999999"
+                        Label { anchors.centerIn: parent; text: parent.modelData === "" ? "∅" : ""; font.pointSize: 7 }
+                        MouseArea { anchors.fill: parent; onClicked: findDialog.repColor = parent.modelData }
+                        ToolTip.text: modelData === "" ? "Keep the colour" : "Colour of the replacement"
+                    }
+                }
                 Button {
                     text: "Redact ticked"
                     enabled: findDialog.results.length > 0 && !conv.editBusy && !conv.busy
@@ -552,7 +635,7 @@ ApplicationWindow {
                 Button {
                     text: "Replace ticked"
                     enabled: findDialog.results.length > 0 && !conv.editBusy && !conv.busy
-                    onClicked: conv.replaceFound(JSON.stringify(findDialog.ticked()), replaceField.text)
+                    onClicked: conv.replaceFound(JSON.stringify(findDialog.ticked()), replaceField.text, findDialog.replaceStyle())
                 }
             }
         }
@@ -721,7 +804,7 @@ ApplicationWindow {
                                 required property var modelData
                                 required property int index
                                 readonly property bool outlined: !window.paragraphMode && modelData.outlined === true
-                                readonly property bool selected: !window.paragraphMode && window.selection.indexOf(index) >= 0
+                                readonly property bool selected: window.selection.indexOf(index) >= 0
                                 readonly property bool current: window.editIndex === index
                                 property real dragX: 0
                                 property real dragY: 0
@@ -780,7 +863,7 @@ ApplicationWindow {
                                     onClicked: (mouse) => {
                                         if (box.dragX !== 0 || box.dragY !== 0)
                                             return
-                                        if (!window.paragraphMode && (mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.MetaModifier))) {
+                                        if (mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.MetaModifier)) {
                                             window.toggleSelected(box.index)
                                             return
                                         }
@@ -790,9 +873,110 @@ ApplicationWindow {
                                 }
                                 ToolTip.visible: textHover.containsMouse && window.editIndex < 0
                                 ToolTip.text: window.paragraphMode
-                                              ? "Paragraph, " + modelData.lines + (modelData.lines === 1 ? " line" : " lines") + " — click to edit"
+                                              ? (modelData.role ? modelData.role + " · " : "") + "Paragraph, " + modelData.lines + (modelData.lines === 1 ? " line" : " lines") + " — click to edit, Ctrl-click to select (to join)"
                                               : modelData.font + " · " + modelData.size + " pt — click to edit, drag to move, Ctrl-click to select"
                                 ToolTip.delay: 500
+                            }
+                        }
+                    }
+
+                    // Form fields and free-text notes: click to fill in or change.
+                    Repeater {
+                        model: conv.editMode && !window.redactMode && preview.status === Image.Ready ? (window.pageText.annots || []) : []
+                        delegate: Rectangle {
+                            id: fieldBox
+                            required property var modelData
+                            readonly property bool toggle: modelData.kind === "CheckBox" || modelData.kind === "RadioButton"
+                            readonly property bool on: toggle && modelData.value !== "Off" && modelData.value !== "" && (modelData.kind === "CheckBox" || modelData.value === modelData.on)
+                            x: editOverlay.x + modelData.x * editOverlay.width
+                            y: editOverlay.y + modelData.y * editOverlay.height
+                            width: Math.max(8, modelData.w * editOverlay.width)
+                            height: Math.max(8, modelData.h * editOverlay.height)
+                            z: 4
+                            radius: 2
+                            color: Qt.rgba(0.56, 0.27, 0.68, fieldArea.containsMouse ? 0.2 : 0.07)
+                            border.color: "#8e44ad"
+                            border.width: fieldArea.containsMouse ? 2 : 1
+                            MouseArea {
+                                id: fieldArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                enabled: !conv.editBusy
+                                cursorShape: fieldBox.modelData.readOnly ? Qt.ForbiddenCursor : Qt.PointingHandCursor
+                                onClicked: {
+                                    var m = fieldBox.modelData
+                                    if (m.readOnly) return
+                                    window.closeEditor(true)
+                                    if (m.kind === "CheckBox") conv.setAnnotation(m.i, fieldBox.on ? "off" : "on")
+                                    else if (m.kind === "RadioButton") { if (!fieldBox.on) conv.setAnnotation(m.i, m.on) }
+                                    else fieldEditor.edit(m, fieldBox)
+                                }
+                            }
+                            ToolTip.visible: fieldArea.containsMouse
+                            ToolTip.delay: 400
+                            ToolTip.text: (modelData.kind === "FreeText" ? "Note" : (modelData.name || "Field")) + (modelData.readOnly ? " (read-only)" : "")
+                                          + (toggle ? (on ? " — on, click to clear" : " — click to select") : " — click to change")
+                        }
+                    }
+                    Popup {
+                        id: fieldEditor
+                        property var field: ({})
+                        z: 30
+                        padding: 10
+                        modal: false
+                        focus: true
+                        function edit(m, box) {
+                            field = m
+                            fieldText.text = m.value
+                            fieldArea2.text = m.value
+                            fieldChoice.currentIndex = Math.max(0, (m.options || []).indexOf(m.value))
+                            x = Math.max(4, Math.min(box.x, stage.width - width - 4))
+                            y = box.y + box.height + 6 + height > stage.height ? Math.max(4, box.y - height - 6) : box.y + box.height + 6
+                            open()
+                            if (multi) fieldArea2.forceActiveFocus(); else if (!choice) { fieldText.forceActiveFocus(); fieldText.selectAll() }
+                        }
+                        readonly property bool choice: field.kind === "ComboBox" || field.kind === "ListBox"
+                        readonly property bool multi: field.kind === "FreeText" || field.multiline === true
+                        function value() { return choice ? fieldChoice.currentText : multi ? fieldArea2.text : fieldText.text }
+                        function commit() { conv.setAnnotation(field.i, value()); close() }
+                        background: Rectangle { color: window.palette.window; border.color: "#8e44ad"; border.width: 1.5; radius: 6 }
+                        ColumnLayout {
+                            spacing: 6
+                            Label {
+                                text: fieldEditor.field.kind === "FreeText" ? "Note on the page" : (fieldEditor.field.name || "Form field")
+                                      + (fieldEditor.field.maxLen ? " · at most " + fieldEditor.field.maxLen + " characters" : "")
+                                color: window.subtle
+                                font.pointSize: 9
+                            }
+                            TextField {
+                                id: fieldText
+                                visible: !fieldEditor.choice && !fieldEditor.multi
+                                Layout.preferredWidth: 320
+                                maximumLength: fieldEditor.field.maxLen || 32767
+                                onAccepted: fieldEditor.commit()
+                                Keys.onEscapePressed: fieldEditor.close()
+                            }
+                            ScrollView {
+                                visible: fieldEditor.multi
+                                Layout.preferredWidth: 360
+                                Layout.preferredHeight: 110
+                                TextArea {
+                                    id: fieldArea2
+                                    wrapMode: TextEdit.Wrap
+                                    Keys.onEscapePressed: fieldEditor.close()
+                                    Keys.onReturnPressed: (event) => { if (event.modifiers & Qt.ControlModifier) fieldEditor.commit(); else event.accepted = false }
+                                }
+                            }
+                            ComboBox {
+                                id: fieldChoice
+                                visible: fieldEditor.choice
+                                Layout.preferredWidth: 320
+                                model: fieldEditor.field.options || []
+                            }
+                            RowLayout {
+                                Item { Layout.fillWidth: true }
+                                Button { text: "Cancel"; onClicked: fieldEditor.close() }
+                                Button { text: "Apply"; highlighted: true; enabled: !conv.editBusy; onClicked: fieldEditor.commit() }
                             }
                         }
                     }
@@ -1029,6 +1213,7 @@ ApplicationWindow {
                             boxRight = -1
                             boxTop = -1
                             lineField.text = t.text
+                            if (!para) conv.checkGlyphs(window.editIndex, t.text)
                             boldBtn.checked = t.bold === true
                             italicBtn.checked = t.italic === true
                             underlineBtn.checked = false
@@ -1200,6 +1385,7 @@ ApplicationWindow {
                             return text() !== item.text || styleJson() !== "{}"
                         }
                         function schedulePreview() {
+                            if (visible && !para) glyphTimer.restart()
                             if (visible && changed()) previewTimer.restart()
                         }
                         function apply(next) {
@@ -1214,6 +1400,11 @@ ApplicationWindow {
                             else
                                 conv.editRun(window.editIndex, lineField.text, fitBox.checked, styleJson())
                             if (next < 0) window.editIndex = -1
+                        }
+                        Timer {
+                            id: glyphTimer
+                            interval: 400
+                            onTriggered: if (editor.visible && !editor.para) conv.checkGlyphs(window.editIndex, lineField.text)
                         }
                         Timer {
                             id: previewTimer
@@ -1238,7 +1429,7 @@ ApplicationWindow {
                                     color: window.subtle
                                     font.pointSize: 9
                                     text: editor.para
-                                          ? "Paragraph · " + (editor.item.lines || 1) + " lines · " + (editor.item.align || "")
+                                          ? (editor.item.role ? editor.item.role + " · " : "") + "Paragraph · " + (editor.item.lines || 1) + " lines · " + (editor.item.align || "")
                                           : (editor.item.font || "") + " · " + (editor.item.size || 0) + " pt" + (editor.item.outlined ? " · recognised from outlines" : "")
                                 }
                                 Label {
@@ -1272,6 +1463,14 @@ ApplicationWindow {
                                     var b = event.key === Qt.Key_B ? boldBtn : event.key === Qt.Key_I ? italicBtn : event.key === Qt.Key_U ? underlineBtn : null
                                     if (b) { b.checked = !b.checked; editor.schedulePreview(); event.accepted = true }
                                 }
+                            }
+                            Label {
+                                visible: !editor.para && conv.glyphHint.length > 0
+                                Layout.fillWidth: true
+                                wrapMode: Text.WordWrap
+                                font.pointSize: 8
+                                color: "#d35400"
+                                text: "⚠ " + conv.glyphHint
                             }
                             ScrollView {
                                 id: paraScroll
@@ -1576,14 +1775,14 @@ ApplicationWindow {
                         checkable: true
                         checked: !window.paragraphMode
                         ButtonGroup.group: unitGroup
-                        onClicked: { window.closeEditor(true); window.paragraphMode = false }
+                        onClicked: { window.closeEditor(true); window.selection = []; window.paragraphMode = false }
                     }
                     Button {
                         text: "Paragraphs"
                         checkable: true
                         checked: window.paragraphMode
                         ButtonGroup.group: unitGroup
-                        onClicked: { window.closeEditor(true); window.paragraphMode = true }
+                        onClicked: { window.closeEditor(true); window.selection = []; window.paragraphMode = true }
                     }
                     Label {
                         Layout.fillWidth: true
@@ -1615,8 +1814,24 @@ ApplicationWindow {
                         onClicked: pictureDialog.open()
                     }
                     Button {
+                        text: "Join paragraphs"
+                        visible: window.paragraphMode && window.selection.length > 1
+                        enabled: !conv.editBusy
+                        onClicked: { conv.joinItems(JSON.stringify(window.selection), true); window.selection = [] }
+                        ToolTip.text: "Make one paragraph of the selected ones, rewrapped together"
+                        ToolTip.visible: hovered
+                    }
+                    Button {
+                        text: "Make a paragraph"
+                        visible: !window.paragraphMode && window.selection.length > 1
+                        enabled: !conv.editBusy
+                        onClicked: { conv.joinItems(JSON.stringify(window.selection), false); window.selection = [] }
+                        ToolTip.text: "Rewrap the selected lines as a paragraph of their own: splits them off the paragraph they are in, or joins lines the app took for separate paragraphs"
+                        ToolTip.visible: hovered
+                    }
+                    Button {
                         text: "Delete selected"
-                        visible: window.selection.length > 0
+                        visible: window.selection.length > 0 && !window.paragraphMode
                         enabled: !conv.editBusy
                         onClicked: { conv.deleteItems(JSON.stringify(window.selection)); window.selection = [] }
                     }
@@ -1724,8 +1939,26 @@ ApplicationWindow {
                 }
                 Shortcut {
                     sequences: [StandardKey.Delete]
-                    enabled: conv.editMode && window.editIndex < 0 && window.selection.length > 0
+                    enabled: conv.editMode && window.editIndex < 0 && window.selection.length > 0 && !window.paragraphMode
                     onActivated: { conv.deleteItems(JSON.stringify(window.selection)); window.selection = [] }
+                }
+
+                // What editing keeps or breaks in this document.
+                Label {
+                    readonly property var st: JSON.parse(conv.docStatus)
+                    readonly property bool signed: (st.signatures || []).length > 0
+                    Layout.fillWidth: true
+                    visible: conv.editMode && conv.pageCount > 0 && (signed || !!st.pdfa || st.tagged === true)
+                    wrapMode: Text.WordWrap
+                    font.pointSize: 9
+                    color: signed ? "#c0392b" : window.subtle
+                    text: {
+                        var parts = []
+                        if (signed) parts.push("⚠ Signed (" + st.signatures.join(", ") + "): the signatures will not cover your edits")
+                        if (st.pdfa) parts.push(st.pdfa + ": edits keep the file conformant")
+                        if (st.tagged) parts.push("Tagged PDF: edited text keeps its place in the structure")
+                        return parts.join(" · ")
+                    }
                 }
 
                 // Legend of the overlay.
@@ -2283,6 +2516,58 @@ ApplicationWindow {
     // "box:text" adds a text box; "narrow:" narrows the longest paragraph by its handle.
     readonly property bool boxDemo: conv.editDemo.startsWith("box:")
     readonly property bool narrowDemo: conv.editDemo.startsWith("narrow:")
+    // "form:value" fills in the first text field and ticks the first check box.
+    readonly property bool formDemo: conv.editDemo.startsWith("form:")
+    Timer {
+        running: window.formDemo
+        interval: 4000
+        onTriggered: {
+            var a = window.pageText.annots || []
+            for (var i = 0; i < a.length; i++)
+                if (a[i].kind === "TextField") { conv.setAnnotation(a[i].i, conv.editDemo.substring(5)); break }
+        }
+    }
+    Timer {
+        running: window.formDemo
+        interval: 7000
+        onTriggered: {
+            var a = window.pageText.annots || []
+            for (var i = 0; i < a.length; i++)
+                if (a[i].kind === "ComboBox") { fieldEditor.edit(a[i], { x: 300, y: 300, height: 20 }); break }
+        }
+    }
+    // "join:" joins the first two paragraphs.
+    readonly property bool joinDemo: conv.editDemo.startsWith("join:")
+    Timer {
+        running: window.joinDemo
+        interval: 4000
+        onTriggered: { window.paragraphMode = true; window.selection = [4, 5] }
+    }
+    Timer {
+        running: window.joinDemo
+        interval: 5000
+        onTriggered: conv.joinItems(JSON.stringify(window.selection), true)
+    }
+    // "spell:" opens find and checks the spelling; "regex:pattern" finds bold text matching it.
+    readonly property bool spellDemo: conv.editDemo.startsWith("spell:")
+    readonly property bool regexDemo: conv.editDemo.startsWith("regex:")
+    Timer {
+        running: window.spellDemo || window.regexDemo
+        interval: 4000
+        onTriggered: {
+            findDialog.open()
+            if (window.spellDemo) conv.checkSpelling()
+            else {
+                findField.text = conv.editDemo.substring(6)
+                regexBox.checked = true
+                styleBox.currentIndex = 1
+                replaceField.text = "<$0>"
+                repItalic.checked = true
+                findDialog.repColor = "#c00000"
+                findDialog.search()
+            }
+        }
+    }
     // "clip:" copies two lines, pastes them lower down and nudges them right.
     readonly property bool clipDemo: conv.editDemo.startsWith("clip:")
     Timer {
@@ -2379,7 +2664,7 @@ ApplicationWindow {
         onTriggered: window.openEditor(window.textItems.length - 1)
     }
     Timer {
-        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo && !window.boxDemo && !window.narrowDemo && !window.richDemo && !window.clipDemo
+        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo && !window.boxDemo && !window.narrowDemo && !window.richDemo && !window.clipDemo && !window.formDemo && !window.joinDemo && !window.spellDemo && !window.regexDemo
         interval: 4000
         onTriggered: conv.editRun(0, conv.editDemo, true, "{}")
     }
@@ -2397,7 +2682,7 @@ ApplicationWindow {
         }
     }
     Timer {
-        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo && !window.boxDemo && !window.narrowDemo && !window.richDemo && !window.clipDemo
+        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo && !window.boxDemo && !window.narrowDemo && !window.richDemo && !window.clipDemo && !window.formDemo && !window.joinDemo && !window.spellDemo && !window.regexDemo
         interval: 7500
         onTriggered: {
             if (window.textItems.length > 1) {
