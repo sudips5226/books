@@ -15,7 +15,7 @@ pub(crate) fn is_tagged(doc: &lopdf::Document) -> bool {
     root.has(b"StructTreeRoot")
 }
 
-fn struct_root_id(doc: &lopdf::Document) -> Option<ObjectId> {
+pub(super) fn struct_root_id(doc: &lopdf::Document) -> Option<ObjectId> {
     doc.catalog().ok()?.get(b"StructTreeRoot").ok()?.as_reference().ok()
 }
 
@@ -261,12 +261,12 @@ pub(crate) fn page_max_mcid(doc: &mut lopdf::Document, page_id: ObjectId) -> i64
 
 /// Roles that sit inside a block (a paragraph, heading or list item):
 /// text marked with them belongs to the enclosing block.
-const INLINE: &[&str] = &[
+pub(super) const INLINE: &[&str] = &[
     "Span", "Quote", "Note", "Reference", "BibEntry", "Code", "Link", "Annot", "Ruby", "RB", "RT", "RP", "Warichu", "WT", "WP", "Em", "Strong", "Sub", "Lbl", "LBody",
 ];
 
 /// The standard role of a structure element (custom roles followed through the RoleMap).
-fn role_of(doc: &lopdf::Document, role_map: Option<&Dictionary>, elem: &Dictionary) -> Option<String> {
+pub(super) fn role_of(doc: &lopdf::Document, role_map: Option<&Dictionary>, elem: &Dictionary) -> Option<String> {
     let mut s = elem.get(b"S").ok()?.as_name().ok()?.to_vec();
     for _ in 0..8 {
         match role_map.and_then(|m| m.get(&s).ok()).map(|o| deref(doc, o)).and_then(|o| o.as_name().ok()) {

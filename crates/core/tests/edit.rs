@@ -2201,3 +2201,67 @@ fn comparing_finds_changed_words_pictures_and_pages() {
     let back = compare_pdfs(&new, None, &old, None, None).unwrap();
     assert!(back.pages.iter().any(|p| p.new_page.is_none() && p.changes[0].kind == ChangeKind::PageRemoved), "{}", back.report());
 }
+
+#[test]
+fn untagged_pdfs_are_tagged_and_tags_edited() {
+    use pdf2word_core::edit::{accessibility, apply_access, auto_tag, AccessChange, Severity};
+    if !pdfium_available() {
+        return;
+    }
+    let input = fixture("report.pdf");
+    let before = accessibility(&input, None, None).unwrap();
+    assert!(!before.tagged && before.elements.is_empty());
+    assert!(before.issues.iter().any(|i| i.severity == Severity::Error && i.message.contains("not tagged")));
+
+    let tagged = tmp("access-tagged.pdf");
+    let r = auto_tag(&input, None, Some("en-GB"), &tagged, None).unwrap();
+    assert!(r.paragraphs > 5 && r.headings >= 2 && r.tables == 1 && r.figures == 2 && r.lists >= 1, "{r:?}");
+    let info = accessibility(&tagged, None, None).unwrap();
+    assert!(info.tagged);
+    assert_eq!(info.lang, "en-GB");
+    // All the text is in the tags, in reading order, and nothing moved.
+    assert!(!info.issues.iter().any(|i| i.message.contains("not in the tags")), "{}", info.report());
+    let blocks: Vec<_> = info.elements.iter().filter(|e| e.block).collect();
+    let title = blocks.iter().position(|e| e.text.contains("Quarterly Business Report")).unwrap();
+    let summary = blocks.iter().position(|e| e.text.contains("Executive Summary")).unwrap();
+    assert!(title < summary);
+    assert!(blocks[title].role.starts_with('H') && blocks[summary].role.starts_with('H'), "{:?} {:?}", blocks[title].role, blocks[summary].role);
+    assert!(info.elements.iter().any(|e| e.role == "TH" && !e.text.is_empty()), "header cells");
+    assert!(info.elements.iter().any(|e| e.role == "LBody" && e.text.contains("Revenue grew")));
+    assert!(info.elements.iter().any(|e| e.role == "Caption" && e.text.starts_with("Figure 1")));
+    // The logo, and the chart on page 2 (its labels with it).
+    let chart = info.elements.iter().find(|e| e.role == "Figure" && e.page() == Some(1)).unwrap();
+    assert!(chart.text.contains("Q1") && chart.text.contains("40"), "{}", chart.text);
+    assert!(!info.elements.iter().any(|e| e.role == "P" && e.text == "Q1"));
+    let figure = info.elements.iter().find(|e| e.role == "Figure").unwrap();
+    assert!(!figure.boxes.is_empty());
+    assert!(info.issues.iter().any(|i| i.elem == Some(figure.id) && i.message.contains("alternative text")));
+    // Footer text and page numbers are artifacts, not tags.
+    assert!(!info.elements.iter().any(|e| e.text.contains("Confidential")), "{}", info.report());
+    let page = page_text(&tagged, None, 0, None).unwrap();
+    let orig = page_text(&input, None, 0, None).unwrap();
+    assert_eq!(texts(&page.items), texts(&orig.items));
+
+    // Alt text, a role, the reading order, title and language.
+    let p = info.elements.iter().find(|e| e.block && e.role == "P" && e.page() == Some(0)).unwrap();
+    let next = blocks.iter().skip_while(|e| e.id != p.id).nth(1).unwrap();
+    let edited = tmp("access-edited.pdf");
+    let changes = vec![
+        AccessChange::Alt { elem: figure.id, text: "Company logo".into() },
+        AccessChange::Role { elem: p.id, role: "BlockQuote".into() },
+        AccessChange::Move { elem: p.id, target: next.id, after: true },
+        AccessChange::Title("Quarterly report, third quarter".into()),
+        AccessChange::Language("de-DE".into()),
+    ];
+    apply_access(&tagged, None, &changes, &edited).unwrap();
+    let after = accessibility(&edited, None, None).unwrap();
+    assert_eq!(after.title, "Quarterly report, third quarter");
+    assert_eq!(after.lang, "de-DE");
+    assert!(after.display_title);
+    assert!(after.elements.iter().any(|e| e.role == "Figure" && e.alt.as_deref() == Some("Company logo")));
+    assert_eq!(after.issues.iter().filter(|i| i.message.contains("alternative text")).count(), 1, "only the chart: {}", after.report());
+    let b: Vec<_> = after.elements.iter().filter(|e| e.block).collect();
+    let moved = b.iter().position(|e| e.role == "BlockQuote" && e.text == p.text).expect("the paragraph keeps its text");
+    assert_eq!(b[moved - 1].text, next.text, "moved after the next block");
+    assert!(auto_tag(&tagged, None, None, &tmp("again.pdf"), None).is_err(), "already tagged");
+}

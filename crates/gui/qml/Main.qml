@@ -33,6 +33,31 @@ ApplicationWindow {
     // Click the page to put a sticky note there.
     property bool noteMode: false
     readonly property var comments: pageText.comments || []
+    // What screen readers get from the file (read when the panel opens).
+    readonly property var access: JSON.parse(conv.accessJson)
+    property int accessSel: -1
+    readonly property var accessRoleColors: ({ "H": "#7b3fbf", "P": "#4a78b0", "Figure": "#d9822b", "Formula": "#d9822b", "Caption": "#8a8a3a", "TH": "#2e8b57", "TD": "#3fa36b", "LI": "#1f9e9e", "LBody": "#1f9e9e", "Lbl": "#1f9e9e" })
+    function accessColor(role) {
+        if (/^H[1-6]?$/.test(role)) return accessRoleColors["H"]
+        return accessRoleColors[role] || "#777777"
+    }
+    // The tags read as blocks on this page, in reading order, with their box here.
+    readonly property var accessBlocks: {
+        var out = []
+        var els = access.elements || []
+        for (var i = 0; i < els.length; i++) {
+            var e = els[i]
+            if (!e.block) continue
+            for (var k = 0; k < e.boxes.length; k++)
+                if (e.boxes[k][0] === conv.previewPage) {
+                    out.push({ id: e.id, role: e.role, tag: e.tag, text: e.text, alt: e.alt, box: e.boxes[k].slice(1), n: out.length + 1 })
+                    break
+                }
+        }
+        return out
+    }
+    function accessChange(list) { conv.changeAccess(JSON.stringify(list)) }
+
     // The last comparison with another PDF (or the file as opened).
     readonly property var comparison: JSON.parse(conv.compareJson)
     readonly property bool comparing: comparison.count !== undefined
@@ -776,6 +801,191 @@ ApplicationWindow {
                 Button { text: "Close"; onClicked: commentPopup.close() }
             }
         }
+    }
+
+    // Accessibility: title, language, tags, problems, reading order.
+    Popup {
+        id: accessPanel
+        parent: stage
+        x: stage.width - width - 12
+        y: 12
+        width: Math.min(stage.width - 24, 380)
+        height: stage.height - 24
+        modal: false
+        closePolicy: Popup.CloseOnEscape
+        padding: 10
+        onOpened: conv.refreshAccess()
+        onClosed: window.accessSel = -1
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 6
+            RowLayout {
+                Layout.fillWidth: true
+                Label { text: "Accessibility"; font.bold: true; Layout.fillWidth: true }
+                BusyIndicator { running: conv.accessBusy || conv.editBusy; visible: running; Layout.preferredWidth: 22; Layout.preferredHeight: 22 }
+                Button { text: "Close"; onClicked: accessPanel.close() }
+            }
+            GridLayout {
+                Layout.fillWidth: true
+                columns: 2
+                columnSpacing: 6
+                rowSpacing: 4
+                Label { text: "Title" }
+                TextField {
+                    id: accessTitle
+                    Layout.fillWidth: true
+                    placeholderText: "What the document is"
+                    text: window.access.title || ""
+                }
+                Label { text: "Language" }
+                RowLayout {
+                    Layout.fillWidth: true
+                    ComboBox {
+                        id: accessLang
+                        Layout.fillWidth: true
+                        editable: true
+                        model: ["en-US", "en-GB", "de-DE", "fr-FR", "es-ES", "it-IT", "nl-NL", "pt-BR", "pl-PL", "sv-SE", "ru-RU", "ar", "he", "hi-IN", "ja-JP", "zh-CN", "ko-KR"]
+                        Component.onCompleted: editText = ""
+                        Connections {
+                            target: conv
+                            function onAccessJsonChanged() { accessLang.editText = window.access.lang || "" }
+                        }
+                    }
+                    Button {
+                        text: "Apply"
+                        enabled: !conv.editBusy && window.access.tagged !== undefined && (accessTitle.text.trim() !== (window.access.title || "") || accessLang.editText.trim() !== (window.access.lang || ""))
+                        onClicked: {
+                            var list = []
+                            if (accessTitle.text.trim() !== (window.access.title || "")) list.push({ title: accessTitle.text.trim() })
+                            if (accessLang.editText.trim() !== (window.access.lang || "")) list.push({ lang: accessLang.editText.trim() })
+                            window.accessChange(list)
+                        }
+                    }
+                }
+            }
+            Pane {
+                Layout.fillWidth: true
+                visible: window.access.tagged === false
+                padding: 8
+                background: Rectangle { color: window.dark ? "#3a2f20" : "#fff4e0"; radius: 4 }
+                RowLayout {
+                    anchors.fill: parent
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        text: "Not tagged: screen readers cannot tell headings, lists, tables and pictures apart. Tags can be added from the page layout."
+                    }
+                    Button { text: "Add tags"; enabled: !conv.editBusy; onClicked: conv.autoTag(accessLang.editText.trim()) }
+                }
+            }
+            Label {
+                text: window.access.issues === undefined ? "Reading…" : window.access.issues.length === 0 ? "✓ No problems found" : "Problems (" + window.access.issues.length + ")"
+                font.bold: true
+                color: window.access.issues !== undefined && window.access.issues.length === 0 ? "#2e8b57" : window.palette.windowText
+            }
+            ListView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(contentHeight, 120)
+                visible: (window.access.issues || []).length > 0
+                clip: true
+                model: window.access.issues || []
+                ScrollBar.vertical: ScrollBar {}
+                delegate: ItemDelegate {
+                    required property var modelData
+                    width: ListView.view.width
+                    padding: 3
+                    onClicked: {
+                        if (modelData.page > 0 && modelData.page !== conv.previewPage) conv.showPage(modelData.page)
+                        if (modelData.elem !== null && modelData.elem !== undefined) window.accessSel = modelData.elem
+                    }
+                    contentItem: Label {
+                        text: (modelData.error ? "✗ " : "! ") + (modelData.page > 0 ? "p. " + modelData.page + ": " : "") + modelData.message
+                        color: modelData.error ? "#c0392b" : window.dark ? "#e0b050" : "#9a6a00"
+                        wrapMode: Text.Wrap
+                    }
+                }
+            }
+            Label {
+                text: "Reading order on page " + conv.previewPage + " (" + window.accessBlocks.length + ")"
+                font.bold: true
+                visible: window.access.tagged === true
+            }
+            ListView {
+                id: accessList
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                visible: window.access.tagged === true
+                clip: true
+                spacing: 2
+                model: window.accessBlocks
+                ScrollBar.vertical: ScrollBar {}
+                delegate: Rectangle {
+                    required property var modelData
+                    required property int index
+                    width: ListView.view.width
+                    height: row.implicitHeight + 6
+                    radius: 3
+                    color: window.accessSel === modelData.id ? Qt.rgba(0.3, 0.5, 0.9, 0.18) : "transparent"
+                    MouseArea { anchors.fill: parent; onClicked: window.accessSel = modelData.id }
+                    RowLayout {
+                        id: row
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 4
+                        Rectangle {
+                            Layout.preferredWidth: 20; Layout.preferredHeight: 20; radius: 10
+                            color: window.accessColor(modelData.role)
+                            Label { anchors.centerIn: parent; text: modelData.n; color: "white"; font.pixelSize: 10; font.bold: true }
+                        }
+                        ComboBox {
+                            Layout.preferredWidth: 92
+                            model: window.access.roles || []
+                            currentIndex: (window.access.roles || []).indexOf(modelData.tag) >= 0 ? (window.access.roles || []).indexOf(modelData.tag) : (window.access.roles || []).indexOf(modelData.role)
+                            enabled: !conv.editBusy
+                            onActivated: if (currentText !== modelData.role) window.accessChange([{ elem: modelData.id, role: currentText }])
+                            ToolTip.text: "What this is: paragraph, heading level, list item, table cell, picture …"
+                            ToolTip.visible: hovered
+                        }
+                        Label {
+                            visible: modelData.role !== "Figure" && modelData.role !== "Formula"
+                            Layout.fillWidth: true
+                            text: modelData.text
+                            elide: Text.ElideRight
+                        }
+                        TextField {
+                            visible: modelData.role === "Figure" || modelData.role === "Formula"
+                            Layout.fillWidth: true
+                            placeholderText: "Alternative text (what it shows)"
+                            text: modelData.alt || ""
+                            enabled: !conv.editBusy
+                            onEditingFinished: if (text.trim() !== (modelData.alt || "")) window.accessChange([{ elem: modelData.id, alt: text.trim() }])
+                        }
+                        ToolButton {
+                            text: "▲"
+                            enabled: index > 0 && !conv.editBusy
+                            onClicked: window.accessChange([{ elem: modelData.id, target: window.accessBlocks[index - 1].id, after: false }])
+                            ToolTip.text: "Read earlier"
+                            ToolTip.visible: hovered
+                        }
+                        ToolButton {
+                            text: "▼"
+                            enabled: index < window.accessBlocks.length - 1 && !conv.editBusy
+                            onClicked: window.accessChange([{ elem: modelData.id, target: window.accessBlocks[index + 1].id, after: true }])
+                            ToolTip.text: "Read later"
+                            ToolTip.visible: hovered
+                        }
+                    }
+                }
+            }
+            Item { Layout.fillHeight: true; visible: window.access.tagged !== true }
+        }
+    }
+    Connections {
+        target: conv
+        function onEditCountChanged() { if (accessPanel.visible) conv.refreshAccess() }
+        function onRedoCountChanged() { if (accessPanel.visible) conv.refreshAccess() }
+        function onInputPathChanged() { if (accessPanel.visible) conv.refreshAccess() }
     }
 
     // What changed between two PDFs, page by page.
@@ -1582,6 +1792,50 @@ ApplicationWindow {
                                 }
                                 ToolTip.visible: hover.containsMouse
                                 ToolTip.text: modelData.label
+                                ToolTip.delay: 300
+                            }
+                        }
+                    }
+
+                    // The tags on this page, numbered in reading order.
+                    Item {
+                        id: accessOverlay
+                        visible: accessPanel.visible && preview.status === Image.Ready
+                        x: preview.x + (preview.width - preview.paintedWidth) / 2
+                        y: preview.y + (preview.height - preview.paintedHeight) / 2
+                        width: preview.paintedWidth
+                        height: preview.paintedHeight
+                        z: 31
+                        Repeater {
+                            model: window.accessBlocks
+                            delegate: Rectangle {
+                                required property var modelData
+                                readonly property color tint: window.accessColor(modelData.role)
+                                readonly property bool chosen: window.accessSel === modelData.id
+                                x: modelData.box[0] * accessOverlay.width - 2
+                                y: modelData.box[1] * accessOverlay.height - 2
+                                width: Math.max(4, modelData.box[2] * accessOverlay.width + 4)
+                                height: Math.max(4, modelData.box[3] * accessOverlay.height + 4)
+                                color: Qt.rgba(tint.r, tint.g, tint.b, chosen ? 0.25 : 0.08)
+                                border.color: tint
+                                border.width: chosen ? 2.5 : 1
+                                Rectangle {
+                                    x: -9; y: -9
+                                    width: 18; height: 18; radius: 9
+                                    color: parent.tint
+                                    Label { anchors.centerIn: parent; text: modelData.n; color: "white"; font.pixelSize: 9; font.bold: true }
+                                }
+                                MouseArea {
+                                    id: tagHover
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    onClicked: {
+                                        window.accessSel = modelData.id
+                                        accessList.positionViewAtIndex(modelData.n - 1, ListView.Contain)
+                                    }
+                                }
+                                ToolTip.visible: tagHover.containsMouse
+                                ToolTip.text: modelData.role + (modelData.alt ? " — " + modelData.alt : modelData.text ? " — " + modelData.text.substring(0, 80) : "")
                                 ToolTip.delay: 300
                             }
                         }
@@ -3682,6 +3936,13 @@ ApplicationWindow {
                             }
                         }
                         Button {
+                            text: "Accessibility…"
+                            enabled: !conv.busy
+                            onClicked: accessPanel.visible ? accessPanel.close() : accessPanel.open()
+                            ToolTip.text: "Title, language, tags and reading order for screen readers; add tags to an untagged file"
+                            ToolTip.visible: hovered
+                        }
+                        Button {
                             id: compareButton
                             text: conv.compareBusy ? "Comparing…" : "Compare ▾"
                             enabled: !conv.compareBusy && !conv.busy
@@ -4645,13 +4906,33 @@ ApplicationWindow {
         interval: 10200
         onTriggered: historyPopup.open()
     }
+    // "access": tags the file, then gives its first picture alternative text.
+    Timer {
+        running: conv.editDemo === "access"
+        interval: 2500
+        onTriggered: accessPanel.open()
+    }
+    Timer {
+        running: conv.editDemo === "access"
+        interval: 4500
+        onTriggered: conv.autoTag("en-US")
+    }
+    Timer {
+        running: conv.editDemo === "access"
+        interval: 8500
+        onTriggered: {
+            var els = window.access.elements || []
+            for (var i = 0; i < els.length; i++)
+                if (els[i].role === "Figure") { window.accessChange([{ elem: els[i].id, alt: "Company logo" }]); window.accessSel = els[i].id; break }
+        }
+    }
     // "compare:OLD": compares the file with OLD.
     Timer {
         running: conv.editDemo.startsWith("compare:")
         interval: 3000
         onTriggered: conv.compareWith(Qt.url("file://" + conv.editDemo.substring(8)))
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare):/.test(conv.editDemo)
+    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare):/.test(conv.editDemo)
     Timer {
         running: window.richDemo
         interval: 4000
@@ -4761,7 +5042,7 @@ ApplicationWindow {
     }
     Timer {
         running: conv.screenshotPath.length > 0
-        interval: conv.editDemo.startsWith("comment:") ? 15000 : conv.editDemo === "history" ? 11500 : conv.editDemo.length > 0 ? 10500 : 6000
+        interval: conv.editDemo.startsWith("comment:") ? 15000 : conv.editDemo === "history" ? 11500 : conv.editDemo === "access" ? 13000 : conv.editDemo.length > 0 ? 10500 : 6000
         onTriggered: conv.autoConvert ? conv.convert() : window.screenshot()
     }
     Connections {

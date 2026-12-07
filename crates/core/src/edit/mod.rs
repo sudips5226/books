@@ -16,6 +16,7 @@
 //! Edits are saved as incremental updates (fast for big files); [`compact`]
 //! rewrites a file without its earlier revisions.
 
+mod access;
 mod annots;
 mod comments;
 mod compare;
@@ -46,6 +47,7 @@ use content::{apply, apply_vec, fmt, fmt_mat, invert, mul, neutralize, quote_pre
 use fonts::{deref, encode_in_font, fallback_pieces, fallback_text, installed_variant, is_rtl, needs_shaping, pieces_advance, resource_fonts, split_codes, Ctx, FontMeta, Piece};
 use objects::{group_lines, group_lines_of, group_paragraphs, group_runs, page_objects, run_geom, run_text, Line, PObj, PageObjects, Para, RunGeom, Src};
 
+pub use access::{accessibility, apply_access, auto_tag, AccessChange, AccessInfo, AccessIssue, AutoTagReport, Severity, StructElem, ROLES};
 pub use objects::{Align, ObjPath};
 pub use annots::{annotation_texts, AnnotItem, AnnotKind};
 pub use comments::{comment_summary, page_comments, CommentChange, CommentItem, CommentKind, MarkupKind, ReviewState};

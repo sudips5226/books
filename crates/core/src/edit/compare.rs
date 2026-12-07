@@ -313,7 +313,8 @@ fn text_changes(old: &[Line], new: &[Line], size: (f32, f32)) -> Vec<Change> {
             };
             let text = |ws: &[&Word]| ws.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
             // Only the spacing differs (words run together on a tight line).
-            let joined = |ws: &[&Word]| ws.iter().map(|w| w.text.as_str()).collect::<String>();
+            // (or hyphenation at a line end: "Na- tional" and "National").
+            let joined = |ws: &[&Word]| ws.iter().map(|w| w.text.strip_suffix('-').filter(|t| t.chars().last().is_some_and(char::is_alphabetic)).unwrap_or(&w.text)).collect::<String>();
             if kind == ChangeKind::Replaced && joined(&gone) == joined(&came) {
                 (i, j) = (a + 1, b + 1);
                 continue;
@@ -529,6 +530,8 @@ mod tests {
         assert_eq!(ch[0].new_boxes, vec![[0.2, 0.0, 0.08, 0.04]]);
         // Words run together are not a change.
         let new = vec![line("The quickbrown fox", 0), line("jumps over the dog", 1), line("Nothing else", 2)];
+        assert!(text_changes(&old, &new, SIZE).is_empty());
+        let new = vec![line("The qui- ck brown fox", 0), line("jumps over the dog", 1), line("Nothing else", 2)];
         assert!(text_changes(&old, &new, SIZE).is_empty());
     }
 

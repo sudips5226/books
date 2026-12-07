@@ -93,6 +93,13 @@ pub mod qobject {
         /// (pages from 1, 0 when the page is only in one file); "{}" for none.
         #[qproperty(QString, compare_json, cxx_name = "compareJson")]
         #[qproperty(bool, compare_busy, cxx_name = "compareBusy")]
+        /// What screen readers get from the file: JSON `{"tagged", "title",
+        /// "displayTitle", "lang", "pages", "issues": [{"error", "message",
+        /// "page", "elem"}], "elements": [{"id", "parent", "depth", "tag",
+        /// "role", "alt", "text", "block", "boxes": [[page, x, y, w, h]]}],
+        /// "roles"}` (pages from 1); "{}" until read.
+        #[qproperty(QString, access_json, cxx_name = "accessJson")]
+        #[qproperty(bool, access_busy, cxx_name = "accessBusy")]
         type Converter = super::ConverterRust;
     }
 
@@ -414,6 +421,23 @@ pub mod qobject {
         #[cxx_name = "exportComments"]
         fn export_comments(self: Pin<&mut Converter>, url: &QUrl);
 
+        /// Reads the accessibility of the selected file into [`accessJson`].
+        #[qinvokable]
+        #[cxx_name = "refreshAccess"]
+        fn refresh_access(self: Pin<&mut Converter>);
+
+        /// Changes the file's accessibility: a JSON array of `{"title"}`,
+        /// `{"lang"}`, `{"elem", "role"}`, `{"elem", "alt"}` or `{"elem",
+        /// "target", "after"}` (moves a tag in the reading order).
+        #[qinvokable]
+        #[cxx_name = "changeAccess"]
+        fn change_access(self: Pin<&mut Converter>, changes: &QString);
+
+        /// Tags an untagged file (language: e.g. "en-US", or empty).
+        #[qinvokable]
+        #[cxx_name = "autoTag"]
+        fn auto_tag(self: Pin<&mut Converter>, language: &QString);
+
         /// Compares another PDF (the older one) with the selected file as it
         /// is now: [`compareJson`] lists what changed.
         #[qinvokable]
@@ -649,6 +673,8 @@ pub struct ConverterRust {
     comparison: Option<(pdf2word_core::edit::Comparison, PathBuf, String)>,
     compare_json: QString,
     compare_busy: bool,
+    access_json: QString,
+    access_busy: bool,
     /// Notes of the edit shown as a preview (kept when it is applied).
     preview_notes: Vec<String>,
     /// Spell checker for text being typed, loaded on first use.
@@ -906,6 +932,8 @@ impl Default for ConverterRust {
             comparison: None,
             compare_json: QString::from("{}"),
             compare_busy: false,
+            access_json: QString::from("{}"),
+            access_busy: false,
             preview_notes: Vec::new(),
             speller: None,
             page_lang: None,
@@ -996,6 +1024,31 @@ fn opt_string(s: &QString) -> Option<String> {
     let s = s.to_string();
     let t = s.trim();
     (!t.is_empty()).then(|| t.to_string())
+}
+
+/// Accessibility for QML.
+fn access_json(info: &pdf2word_core::edit::AccessInfo) -> Value {
+    use pdf2word_core::edit::Severity;
+    let elements: Vec<Value> = info
+        .elements
+        .iter()
+        .map(|e| {
+            let boxes: Vec<Value> = e.boxes.iter().map(|(p, r)| serde_json::json!([p + 1, r[0], r[1], r[2], r[3]])).collect();
+            serde_json::json!({
+                "id": e.id, "parent": e.parent, "depth": e.depth, "tag": e.tag, "role": e.role, "alt": e.alt,
+                "text": e.text.chars().take(200).collect::<String>(), "block": e.block, "boxes": boxes,
+            })
+        })
+        .collect();
+    let issues: Vec<Value> = info
+        .issues
+        .iter()
+        .map(|i| serde_json::json!({ "error": i.severity == Severity::Error, "message": i.message, "page": i.page.map_or(0, |p| p + 1), "elem": i.elem }))
+        .collect();
+    serde_json::json!({
+        "tagged": info.tagged, "title": info.title, "displayTitle": info.display_title, "lang": info.lang, "pages": info.pages,
+        "errors": info.errors(), "issues": issues, "elements": elements, "roles": pdf2word_core::edit::ROLES,
+    })
 }
 
 /// The comparison for QML.
@@ -1407,6 +1460,7 @@ impl qobject::Converter {
         }
         self.as_mut().set_input_path(qs(&item.input));
         self.as_mut().clear_comparison();
+        self.as_mut().set_access_json(QString::from("{}"));
         self.as_mut().set_page_count(0);
         self.as_mut().set_structure_json(QString::from("[]"));
         self.as_mut().clear_page_text();
@@ -3065,6 +3119,94 @@ impl qobject::Converter {
             Err(e) => format!("The comments could not be written: {e}"),
         };
         self.as_mut().set_status(QString::from(&msg));
+    }
+
+    pub fn refresh_access(mut self: Pin<&mut Self>) {
+        let Some(source) = self.selected_source() else { return };
+        if *self.access_busy() {
+            return;
+        }
+        let input = self.input_path().to_string();
+        let password = opt_string(self.password());
+        self.as_mut().set_access_busy(true);
+        let qt_thread = self.qt_thread();
+        std::thread::spawn(move || {
+            let result = pdf2word_core::edit::accessibility(&source, password.as_deref(), None);
+            let _ = qt_thread.queue(move |mut obj| {
+                obj.as_mut().set_access_busy(false);
+                if obj.input_path().to_string() != input {
+                    return;
+                }
+                match result {
+                    Ok(info) => obj.as_mut().set_access_json(QString::from(&access_json(&info).to_string())),
+                    Err(e) => obj.as_mut().set_status(QString::from(&format!("Cannot read the accessibility: {e:#}"))),
+                }
+                // Changed meanwhile: again.
+                if obj.selected_source().as_deref() != Some(source.as_path()) {
+                    obj.as_mut().refresh_access();
+                }
+            });
+        });
+    }
+
+    pub fn change_access(self: Pin<&mut Self>, changes: &QString) {
+        use pdf2word_core::edit::AccessChange;
+        let v: Value = serde_json::from_str(&changes.to_string()).unwrap_or(Value::Null);
+        let num = |c: &Value, k: &str| c.get(k).and_then(Value::as_u64).map(|n| n as usize);
+        let list: Vec<AccessChange> = v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                let text = |k: &str| c.get(k).and_then(Value::as_str).map(str::to_string);
+                if let Some(t) = text("title") {
+                    return Some(AccessChange::Title(t));
+                }
+                if let Some(l) = text("lang") {
+                    return Some(AccessChange::Language(l));
+                }
+                let elem = num(c, "elem")?;
+                if let Some(role) = text("role") {
+                    return Some(AccessChange::Role { elem, role });
+                }
+                if let Some(t) = text("alt") {
+                    return Some(AccessChange::Alt { elem, text: t });
+                }
+                let target = num(c, "target")?;
+                Some(AccessChange::Move { elem, target, after: c.get("after").and_then(Value::as_bool).unwrap_or(false) })
+            })
+            .collect();
+        if list.is_empty() {
+            return;
+        }
+        let what = match &list[..] {
+            [AccessChange::Title(_)] => "Setting the title",
+            [AccessChange::Language(_)] => "Setting the language",
+            [AccessChange::Role { .. }] => "Changing the tag",
+            [AccessChange::Alt { .. }] => "Setting the alternative text",
+            [AccessChange::Move { .. }] => "Changing the reading order",
+            _ => "Changing the accessibility",
+        };
+        self.run_edit(
+            what.to_string(),
+            Box::new(move |src, pw, out| {
+                pdf2word_core::edit::apply_access(src, pw, &list, out)?;
+                Ok((1, Vec::new()))
+            }),
+            None,
+        );
+    }
+
+    pub fn auto_tag(self: Pin<&mut Self>, language: &QString) {
+        let lang = opt_string(language);
+        self.run_edit(
+            "Adding tags".to_string(),
+            Box::new(move |src, pw, out| {
+                pdf2word_core::edit::auto_tag(src, pw, lang.as_deref(), out, None)?;
+                Ok((1, Vec::new()))
+            }),
+            None,
+        );
     }
 
     pub fn compare_with(self: Pin<&mut Self>, url: &QUrl) {

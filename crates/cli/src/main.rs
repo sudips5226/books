@@ -164,6 +164,26 @@ struct Args {
     #[arg(long, value_name = "OLD")]
     compare: Option<PathBuf>,
 
+    /// Check what screen readers get from each input: title, language, tags,
+    /// pictures without alternative text, skipped headings, untagged text
+    /// (nothing is converted).
+    #[arg(long)]
+    accessibility: bool,
+
+    /// Tag an untagged PDF for accessibility (paragraphs, headings, lists,
+    /// tables, pictures, links; headers, footers and drawings as artifacts)
+    /// and write it to --output (default `<input>-tagged.pdf`).
+    #[arg(long)]
+    auto_tag: bool,
+
+    /// With --auto-tag (or alone, writing a PDF): the document's title.
+    #[arg(long, value_name = "TEXT")]
+    title: Option<String>,
+
+    /// With --auto-tag (or alone, writing a PDF): the document's language, e.g. en-US.
+    #[arg(long, value_name = "LANG")]
+    doc_lang: Option<String>,
+
     /// With --replace/--fill: render each edited page before and after and
     /// report anything that changed outside the edited text (and text that
     /// moved), with a score; fails when the score is under 99.
@@ -358,6 +378,50 @@ fn check(before: &Path, after: &Path, pw: Option<&str>, edits: &[pdf2word_core::
     Ok(())
 }
 
+fn tag_pdf(args: &Args) -> anyhow::Result<()> {
+    use pdf2word_core::edit::{apply_access, auto_tag, AccessChange};
+    let [input] = args.inputs.as_slice() else { bail!("this works on one PDF at a time") };
+    let pw = args.password.as_deref();
+    let output = args.output.clone().unwrap_or_else(|| input.with_file_name(format!("{}-tagged.pdf", input.file_stem().unwrap_or_default().to_string_lossy())));
+    if output.extension().is_none_or(|e| !e.eq_ignore_ascii_case("pdf")) {
+        bail!("the output is a PDF file: {}", output.display());
+    }
+    let mut changes = Vec::new();
+    if let Some(t) = &args.title {
+        changes.push(AccessChange::Title(t.clone()));
+    }
+    if let Some(l) = &args.doc_lang {
+        changes.push(AccessChange::Language(l.clone()));
+    }
+    let mut source = input.clone();
+    if args.auto_tag {
+        let r = auto_tag(input, pw, args.doc_lang.as_deref(), &output, args.pdfium.as_deref())?;
+        if !args.quiet {
+            log::info!(
+                "Tagged {} paragraph(s), {} heading(s), {} list(s), {} table(s), {} picture(s), {} link(s); {} artifact(s){}",
+                r.paragraphs,
+                r.headings,
+                r.lists,
+                r.tables,
+                r.figures,
+                r.links,
+                r.artifacts,
+                if r.skipped > 0 { format!("; {} text run(s) left untagged", r.skipped) } else { String::new() }
+            );
+        }
+        source = output.clone();
+    }
+    if !changes.is_empty() {
+        let tmp = output.with_extension("access.pdf");
+        apply_access(&source, pw, &changes, &tmp)?;
+        std::fs::rename(&tmp, &output)?;
+    }
+    if !args.quiet {
+        log::info!("Written to {}", output.display());
+    }
+    Ok(())
+}
+
 fn compare(args: &Args, old: &Path) -> anyhow::Result<()> {
     let [new] = args.inputs.as_slice() else { bail!("--compare takes one input (the newer PDF)") };
     let pw = args.password.as_deref();
@@ -446,6 +510,19 @@ fn run(args: Args) -> anyhow::Result<()> {
     }
     if let Some(old) = &args.compare {
         return compare(&args, old);
+    }
+    if args.accessibility {
+        for input in &args.inputs {
+            let info = pdf2word_core::edit::accessibility(input, args.password.as_deref(), args.pdfium.as_deref())?;
+            if args.inputs.len() > 1 {
+                println!("== {}", input.display());
+            }
+            print!("{}", info.report());
+        }
+        return Ok(());
+    }
+    if args.auto_tag || args.title.is_some() || args.doc_lang.is_some() {
+        return tag_pdf(&args);
     }
     if !args.replace.is_empty() || !args.fill.is_empty() || page_tools {
         return pdf_tools(&args);

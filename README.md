@@ -296,6 +296,18 @@ outlined on the page in colour (removed text as a red bar where it was);
 click a change to go to its page. The list can be saved as text, or a copy
 of the file saved with every change marked as a comment (changed text
 highlighted with what it was, the rest as notes).
+**Accessibility…** checks the file for screen readers. It lists the
+problems (not tagged, no title or language, pictures without alternative
+text, skipped heading levels, tables without headers, text left out of the
+tags, links not in the tags) and the tags of the current page in reading
+order. The tags are also drawn on the page as numbered, coloured boxes.
+Each tag's role can be changed (heading, paragraph, list item, figure,
+artifact…), pictures can be given alternative text, and tags can be moved
+up or down the reading order. The title and language are set at the top.
+An untagged file can be tagged with **Add tags**: headings by size,
+paragraphs, lists, tables with header rows, pictures and charts as
+figures, captions, links, and page numbers, running headers and decoration
+as artifacts. The page itself does not change.
 
 ### Editing the text of a PDF
 
@@ -410,6 +422,13 @@ start and end of the line are kept as they were too.
   pages to find pictures and drawings that changed away from the text.
   `Comparison::report()` writes it out; `mark_changes()` writes a copy of
   the newer PDF with each change as a comment (underlines on PDF/A-1).
+* **Accessibility.** `accessibility()` reads the tag tree (with the text
+  and boxes of each tag, including marked content inside form XObjects) and
+  lists what a screen reader would trip over. `apply_access()` sets the
+  title (Info, XMP and DisplayDocTitle) and language, changes roles and
+  alternative text and moves tags. `auto_tag()` tags an untagged PDF by
+  marking its content and building the structure tree, parent tree, MCRs
+  and link OBJRs; the page renders exactly as before.
 * **Headers, footers and watermarks.** `page_mark_edits()` turns a
   `PageMarks` (three header and three footer texts with `{page}`, `{pages}`,
   `{bates}`, `{date}` and `{file}`, the pages, the first number, `Bates`
@@ -500,6 +519,8 @@ pdf2word in.pdf --replace "Acme=Acme Ltd" --check   # …and verify nothing else
 pdf2word in.pdf --spell-check               # list unknown words with suggestions
 pdf2word --compare old.pdf new.pdf          # what changed, page by page
 pdf2word --compare old.pdf new.pdf -o marked.pdf   # …and a copy with the changes as comments
+pdf2word in.pdf --accessibility             # problems a screen reader would meet
+pdf2word in.pdf --auto-tag --title "Report" --doc-lang en-US   # tag it (in-tagged.pdf)
 ```
 
 Run `pdf2word --help` for all options. Content: `--no-images`, `--no-figures`,
@@ -514,7 +535,9 @@ text is corrected and a PDF is written instead (default `<input>-edited.pdf`);
 `--match-case` and `--whole-word` narrow the matches, `--regex` makes OLD a
 regular expression (NEW can use its groups as `$1`), `--check` compares the
 pages before and after each edit, and `--keep-history`
-writes an incremental update instead of a compacted file.
+writes an incremental update instead of a compacted file. `--auto-tag`
+tags an untagged PDF (default `<input>-tagged.pdf`); `--title` and
+`--doc-lang` set its title and language, with or without `--auto-tag`.
 
 ### Library
 
