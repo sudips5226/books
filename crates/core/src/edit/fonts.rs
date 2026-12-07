@@ -583,12 +583,7 @@ pub(crate) fn fallback_font(family: &str, base: &str, bold: bool, italic: bool, 
     let aliases: &[&str] = match lower.as_str() {
         _ if tex && b.contains("ss") => &["Latin Modern Sans", "CMU Sans Serif"],
         _ if tex => &["Latin Modern Roman", "LM Roman 10", "CMU Serif"],
-        "times new roman" | "times" => &["Liberation Serif", "Tinos", "Nimbus Roman", "TeX Gyre Termes", "FreeSerif"],
-        "arial" | "helvetica" => &["Liberation Sans", "Arimo", "Nimbus Sans", "TeX Gyre Heros", "FreeSans"],
-        "courier new" | "courier" => &["Liberation Mono", "Cousine", "Nimbus Mono PS", "FreeMono"],
-        "calibri" => &["Carlito"],
-        "cambria" => &["Caladea"],
-        _ => &[],
+        _ => metric_clones(&lower),
     };
     let generics: &[&str] = match generic {
         "mono" => &["Courier New", "Liberation Mono", "Cousine", "DejaVu Sans Mono", "Noto Sans Mono", "Consolas", "Menlo", "FreeMono"],
@@ -622,6 +617,30 @@ pub(crate) fn fallback_font(family: &str, base: &str, bold: bool, italic: bool, 
         }
     }
     None
+}
+
+/// Installed fonts with the same letter widths as a common font family
+/// (lower case).
+fn metric_clones(lower: &str) -> &'static [&'static str] {
+    match lower {
+        "times new roman" | "times" => &["Liberation Serif", "Tinos", "Nimbus Roman", "TeX Gyre Termes", "FreeSerif"],
+        "arial" | "helvetica" => &["Liberation Sans", "Arimo", "Nimbus Sans", "TeX Gyre Heros", "FreeSans"],
+        "courier new" | "courier" => &["Liberation Mono", "Cousine", "Nimbus Mono PS", "FreeMono"],
+        "calibri" => &["Carlito"],
+        "cambria" => &["Caladea"],
+        _ => &[],
+    }
+}
+
+/// The family to use for one asked for by name: itself when installed,
+/// else an installed font with the same letter widths (Liberation Sans
+/// for Arial …).
+pub(crate) fn installed_family_name(family: &str) -> Option<String> {
+    let lower = family.to_ascii_lowercase();
+    std::iter::once(family)
+        .chain(metric_clones(&lower).iter().copied())
+        .find(|n| [(false, false), (true, false), (false, true), (true, true)].iter().any(|(b, i)| crate::metrics::installed_font(n, *b, *i).is_some()))
+        .map(str::to_string)
 }
 
 fn script_family_hint(text: &str) -> Vec<&'static str> {

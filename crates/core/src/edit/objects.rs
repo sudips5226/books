@@ -438,10 +438,13 @@ pub(crate) fn group_lines_of(runs: &[usize], texts: &[String], geoms: &[RunGeom]
             let same_container = containers[*l.runs.last().unwrap()] == containers[i];
             // Side by side in either direction (right-to-left lines come right to left).
             let gap = (g.left - l.right).max(l.left - g.right);
+            // A smaller run raised or lowered against the line (a superscript,
+            // a subscript) is part of it, and so is the text after it.
+            let script = g.size < 0.85 * l.size && (g.baseline - l.baseline).abs() <= 0.6 * l.size && gap <= 0.3 * size;
             if same_container
                 && g.horizontal
                 && last.horizontal
-                && (g.baseline - l.baseline).abs() <= 0.3 * size
+                && ((g.baseline - l.baseline).abs() <= 0.3 * size || script)
                 && gap >= -0.5 * size
                 && gap <= 1.5 * size
             {
@@ -468,6 +471,8 @@ pub(crate) fn first_strong_rtl(text: &str) -> bool {
 
 /// Joins lines into paragraphs.
 pub(crate) fn group_paragraphs(lines: &[Line], geoms: &[RunGeom], containers: &[Vec<usize>], texts: &[String]) -> Vec<Para> {
+    // The size of most of a line's letters (not of a bullet or a superscript).
+    let text_size = |l: &Line| l.runs.iter().max_by_key(|r| texts[**r].chars().filter(|c| c.is_alphanumeric()).count()).map(|r| geoms[*r].size).unwrap_or(l.size);
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (i, l) in lines.iter().enumerate() {
         let horizontal = l.runs.iter().all(|r| geoms[*r].horizontal);
@@ -499,6 +504,8 @@ pub(crate) fn group_paragraphs(lines: &[Line], geoms: &[RunGeom], containers: &[
             if horizontal
                 && containers[l.runs[0]] == containers[first.runs[0]]
                 && (l.size - first.size).abs() <= 0.2 * size
+                && (text_size(l) - text_size(first)).abs() <= 0.12 * text_size(first).max(1.0)
+                && !starts_list_item(&l.text)
                 && pitch >= 0.8 * size
                 && pitch <= 2.0 * size
                 && (pitch - pitch0).abs() <= 0.25 * pitch0.max(1.0)
@@ -513,6 +520,28 @@ pub(crate) fn group_paragraphs(lines: &[Line], geoms: &[RunGeom], containers: &[
         groups.push(vec![i]);
     }
     groups.into_iter().map(|g| make_para(lines, g, geoms, texts)).filter(|p| !p.text.trim().is_empty()).collect()
+}
+
+/// Whether a line starts with a list marker: a bullet, or a number or
+/// letter followed by "." or ")" and a space ("1.", "b)", "(iv)").
+pub(crate) fn starts_list_item(text: &str) -> bool {
+    let t = text.trim_start();
+    let mut chars = t.chars();
+    let Some(c) = chars.next() else { return false };
+    if matches!(c, '•' | '◦' | '▪' | '▫' | '‣' | '⁃' | '●' | '○' | '■' | '□' | '➢' | '►' | '✓' | '–' | '·') {
+        return chars.next().is_none_or(char::is_whitespace);
+    }
+    // A hyphen or star is a marker before a capital ("- First"), not a
+    // dash in a sentence that wrapped ("- which was").
+    if matches!(c, '-' | '*') {
+        return chars.next().is_some_and(char::is_whitespace) && chars.find(|c| !c.is_whitespace()).is_some_and(|c| c.is_uppercase() || c.is_ascii_digit());
+    }
+    let t = t.strip_prefix('(').unwrap_or(t);
+    let label: String = t.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    let roman = !label.is_empty() && label.chars().all(|c| "ivxlc".contains(c));
+    let ok = !label.is_empty() && (label.chars().all(|c| c.is_ascii_digit()) && label.len() <= 3 || label.len() == 1 || roman);
+    let rest = &t[label.len()..];
+    ok && (rest.starts_with(". ") || rest.starts_with(") "))
 }
 
 /// Paragraphs of a tagged page: lines of the same block of the logical

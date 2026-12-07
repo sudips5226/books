@@ -97,7 +97,12 @@ impl Session<'_, '_> {
         let cur_italic = base.font_italic || base.skew;
         let want_bold = change.bold.unwrap_or(cur_bold);
         let want_italic = change.italic.unwrap_or(cur_italic);
-        let family = change.family.clone().filter(|f| !f.trim().is_empty()).unwrap_or_else(|| base.family.clone());
+        let family = change
+            .family
+            .clone()
+            .filter(|f| !f.trim().is_empty())
+            .map(|f| if f.eq_ignore_ascii_case(&base.family) { f } else { super::fonts::installed_family_name(&f).unwrap_or(f) })
+            .unwrap_or_else(|| base.family.clone());
         let other_family = !family.eq_ignore_ascii_case(&base.family);
         if other_family || want_bold != cur_bold || want_italic != cur_italic {
             s.stroke = false;

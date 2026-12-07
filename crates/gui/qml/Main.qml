@@ -112,6 +112,87 @@ ApplicationWindow {
         editIndex = i
         editor.load(t)
     }
+    // The look copied with "Copy look": pasted on selected text, or painted
+    // on each line or paragraph clicked while `painting`.
+    property var copiedLook: null
+    property bool painting: false
+    property var savedStyles: { try { return JSON.parse(conv.textStyles) } catch (e) { return [] } }
+    function installedFamily(font) {
+        var f = familyOf(font)
+        return f === "" ? "Arial" : f === "serif" ? "Times New Roman" : f === "mono" ? "Courier New" : f
+    }
+    function firstItemOf(i) {
+        var t = paragraphMode ? paragraphs[i] : textItems[i]
+        return !t ? null : paragraphMode ? textItems[t.items[0]] : t
+    }
+    // The look of line (or paragraph) i: font, size, weight, slant, colour,
+    // and a paragraph's alignment and the spacing set in its editor.
+    function lookOf(i) {
+        var first = firstItemOf(i)
+        if (!first) return null
+        var look = {
+            style: { family: installedFamily(first.font), size: first.size, bold: first.bold, italic: first.italic, color: first.color },
+            font: first.font,
+            label: (familyOf(first.font) || "Sans") + " " + first.size + " pt" + (first.bold ? " bold" : "") + (first.italic ? " italic" : "")
+        }
+        if (paragraphMode) {
+            var fmt = { align: paragraphs[i].align }
+            if (editIndex === i)
+                for (var k in editor.fmt)
+                    if (["align", "lineSpacing", "firstIndent", "spaceBefore", "spaceAfter", "list"].indexOf(k) >= 0) fmt[k] = editor.fmt[k]
+            look.format = fmt
+        }
+        return look
+    }
+    function copyLook() {
+        var i = editIndex >= 0 ? editIndex : selection.length > 0 ? selection[0] : -1
+        copiedLook = i >= 0 ? lookOf(i) : null
+        if (copiedLook) conv.status = "Copied the look: " + copiedLook.label + " — click text to give it this look, Esc to stop"
+        painting = !!copiedLook
+    }
+    function applyLook(look, indices) {
+        if (!look || indices.length === 0) return
+        var out = []
+        for (var k = 0; k < indices.length; k++) {
+            var first = firstItemOf(indices[k])
+            if (!first) continue
+            var st = Object.assign({}, look.style)
+            // The same font: the text keeps the PDF's own font.
+            if (look.font === first.font || st.family === installedFamily(first.font)) delete st.family
+            var e = { i: indices[k], style: st }
+            if (paragraphMode && look.format) e.format = look.format
+            out.push(e)
+        }
+        closeEditor(true)
+        conv.applyLooks(JSON.stringify(out), paragraphMode)
+    }
+    // Lines (or paragraphs) that look like line i: same font, size, weight,
+    // slant and colour.
+    function selectSimilar() {
+        var i = editIndex >= 0 ? editIndex : selection.length > 0 ? selection[0] : -1
+        var a = firstItemOf(i)
+        if (!a) return
+        var n = paragraphMode ? paragraphs.length : textItems.length, sel = []
+        for (var k = 0; k < n; k++) {
+            var b = firstItemOf(k)
+            if (b && b.font === a.font && Math.abs(b.size - a.size) < 0.3 && b.bold === a.bold && b.italic === a.italic && b.color === a.color)
+                sel.push(k)
+        }
+        closeEditor(true)
+        selection = sel
+        conv.status = sel.length + (paragraphMode ? " paragraphs" : " lines") + " look like it"
+    }
+    function saveStyle(name) {
+        if (!copiedLook || !name) return
+        var list = savedStyles.filter(st => st.name !== name)
+        list.push({ name: name, style: copiedLook.style, format: copiedLook.format || null, font: copiedLook.font, label: copiedLook.label })
+        conv.textStyles = JSON.stringify(list)
+        conv.saveSettings()
+    }
+    function deleteStyle(name) {
+        conv.textStyles = JSON.stringify(savedStyles.filter(st => st.name !== name))
+        conv.saveSettings()
+    }
     function closeEditor(cancelPreview) {
         editIndex = -1
         if (cancelPreview)
@@ -876,6 +957,10 @@ ApplicationWindow {
                                             return
                                         if (mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.MetaModifier)) {
                                             window.toggleSelected(box.index)
+                                            return
+                                        }
+                                        if (window.painting && window.copiedLook) {
+                                            window.applyLook(window.copiedLook, [box.index])
                                             return
                                         }
                                         window.selection = []
@@ -2010,6 +2095,61 @@ ApplicationWindow {
                         onClicked: pictureDialog.open()
                     }
                     Button {
+                        id: stylesButton
+                        text: window.painting ? "Painting look… (Esc)" : "Look ▾"
+                        highlighted: window.painting
+                        enabled: conv.editMode && !conv.editBusy
+                        onClicked: window.painting ? (window.painting = false) : stylesMenu.popup(stylesButton, 0, stylesButton.height)
+                        ToolTip.text: "Copy the look of text to other text, select text that looks alike, and keep looks as named styles"
+                        ToolTip.visible: hovered
+                        Menu {
+                            id: stylesMenu
+                            readonly property int target: window.editIndex >= 0 ? window.editIndex : window.selection.length > 0 ? window.selection[0] : -1
+                            MenuItem {
+                                text: "Copy look and paint (Ctrl+Shift+C)"
+                                enabled: stylesMenu.target >= 0
+                                onTriggered: window.copyLook()
+                            }
+                            MenuItem {
+                                text: "Paste look on the selection (Ctrl+Shift+V)"
+                                enabled: !!window.copiedLook && window.selection.length > 0
+                                onTriggered: window.applyLook(window.copiedLook, window.selection)
+                            }
+                            MenuItem {
+                                text: "Select text that looks like this"
+                                enabled: stylesMenu.target >= 0
+                                onTriggered: window.selectSimilar()
+                            }
+                            MenuSeparator {}
+                            MenuItem {
+                                text: window.copiedLook ? "Save “" + window.copiedLook.label + "” as a style…" : "Save the copied look as a style…"
+                                enabled: !!window.copiedLook
+                                onTriggered: { styleNameField.text = ""; styleNameDialog.open() }
+                            }
+                            Instantiator {
+                                model: window.savedStyles
+                                delegate: MenuItem {
+                                    text: "Apply " + modelData.name + "  (" + modelData.label + ")"
+                                    enabled: window.selection.length > 0 || window.editIndex >= 0
+                                    onTriggered: window.applyLook(modelData, window.selection.length > 0 ? window.selection : [window.editIndex])
+                                }
+                                onObjectAdded: (index, object) => stylesMenu.insertItem(5 + index, object)
+                                onObjectRemoved: (index, object) => stylesMenu.removeItem(object)
+                            }
+                            Menu {
+                                id: deleteStyleMenu
+                                title: "Delete a style"
+                                enabled: window.savedStyles.length > 0
+                                Instantiator {
+                                    model: window.savedStyles
+                                    delegate: MenuItem { text: modelData.name; onTriggered: window.deleteStyle(modelData.name) }
+                                    onObjectAdded: (index, object) => deleteStyleMenu.insertItem(index, object)
+                                    onObjectRemoved: (index, object) => deleteStyleMenu.removeItem(object)
+                                }
+                            }
+                        }
+                    }
+                    Button {
                         text: "Join paragraphs"
                         visible: window.paragraphMode && window.selection.length > 1
                         enabled: !conv.editBusy
@@ -2089,8 +2229,8 @@ ApplicationWindow {
                 }
                 Shortcut {
                     sequence: "Esc"
-                    enabled: conv.editMode && window.editIndex < 0 && window.selection.length > 0
-                    onActivated: window.selection = []
+                    enabled: conv.editMode && window.editIndex < 0 && (window.selection.length > 0 || window.painting)
+                    onActivated: { window.selection = []; window.painting = false }
                 }
                 // Arrow keys move the selected lines by a point (Shift: ten).
                 Shortcut {
@@ -2691,6 +2831,25 @@ ApplicationWindow {
 
     // Test hooks: PDF2WORD_SCREENSHOT=file.png saves the window and quits;
     // with PDF2WORD_AUTOCONVERT=1 the queue is converted first.
+    Dialog {
+        id: styleNameDialog
+        title: "Save as a style"
+        anchors.centerIn: parent
+        modal: true
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onAccepted: window.saveStyle(styleNameField.text.trim())
+        ColumnLayout {
+            Label { text: window.copiedLook ? window.copiedLook.label + (window.copiedLook.format ? ", " + window.copiedLook.format.align : "") : "" }
+            TextField { id: styleNameField; placeholderText: "Name, e.g. Heading"; Layout.preferredWidth: 280; onAccepted: styleNameDialog.accept() }
+        }
+    }
+    Shortcut { sequence: "Ctrl+Shift+C"; enabled: conv.editMode; onActivated: window.copyLook() }
+    Shortcut {
+        sequence: "Ctrl+Shift+V"
+        enabled: conv.editMode && !!window.copiedLook && window.selection.length > 0
+        onActivated: window.applyLook(window.copiedLook, window.selection)
+    }
+
     // Suggestions for a word underlined by SpellMarks.
     Popup {
         id: spellMenu
@@ -2879,6 +3038,41 @@ ApplicationWindow {
             }
         }
     }
+    // "look:" copies the look of the title line, saves it as a style and
+    // paints it on the first two lines that look like the first bullet.
+    readonly property bool lookDemo: conv.editDemo.startsWith("look:")
+    Timer {
+        running: window.lookDemo
+        interval: 4000
+        onTriggered: {
+            if (conv.editDemo === "look:p") {
+                // Paragraphs: the look of "1. Executive Summary" on "1.1 Key Points".
+                window.paragraphMode = true
+                var from = -1, to = -1
+                for (var j = 0; j < window.paragraphs.length; j++) {
+                    if (window.paragraphs[j].text.indexOf("1. Executive") === 0) from = j
+                    if (window.paragraphs[j].text.indexOf("1.1 Key") === 0) to = j
+                }
+                window.selection = [from]
+                window.copyLook()
+                window.applyLook(window.copiedLook, [to])
+                return
+            }
+            var k = 0
+            for (var i = 0; i < window.textItems.length; i++) if (window.textItems[i].size > window.textItems[k].size) k = i
+            window.selection = [k]
+            window.copyLook()
+            window.saveStyle("Title")
+            for (i = 0; i < window.textItems.length; i++) if (window.textItems[i].text.indexOf("Revenue grew") === 0) { window.selection = [i]; break }
+            window.selectSimilar()
+            window.applyLook(window.copiedLook, window.selection.slice(0, 2))
+        }
+    }
+    Timer {
+        running: window.lookDemo
+        interval: 8000
+        onTriggered: stylesMenu.popup(stylesButton, 0, stylesButton.height)
+    }
     // "clip:" copies two lines, pastes them lower down and nudges them right.
     readonly property bool clipDemo: conv.editDemo.startsWith("clip:")
     Timer {
@@ -2899,7 +3093,7 @@ ApplicationWindow {
     // "rich:" formats part of the longest paragraph and centres it.
     readonly property bool richDemo: conv.editDemo.startsWith("rich:")
     // The demos above; any other text is the plain replace-and-edit demo.
-    readonly property bool namedDemo: conv.editDemo === "ocr" || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo):/.test(conv.editDemo)
+    readonly property bool namedDemo: conv.editDemo === "ocr" || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look):/.test(conv.editDemo)
     Timer {
         running: window.richDemo
         interval: 4000

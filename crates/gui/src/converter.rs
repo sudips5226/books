@@ -67,6 +67,8 @@ pub mod qobject {
         #[qproperty(bool, embed_fonts, cxx_name = "embedFonts")]
         #[qproperty(bool, keep_widths, cxx_name = "keepWidths")]
         #[qproperty(QString, ocr_engine, cxx_name = "ocrEngine")]
+        /// Named text styles (JSON array of `{name, style, format}`), kept in the settings.
+        #[qproperty(QString, text_styles, cxx_name = "textStyles")]
         #[qproperty(QString, screenshot_path, cxx_name = "screenshotPath")]
         #[qproperty(bool, auto_convert, cxx_name = "autoConvert")]
         #[qproperty(bool, edit_mode, cxx_name = "editMode")]
@@ -186,6 +188,13 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "previewParagraph"]
         fn preview_paragraph(self: Pin<&mut Converter>, index: i32, text: &QString, fit: bool, push_down: bool, flow: bool, extra: &QString);
+
+        /// Gives lines (or with `paragraphs`, paragraphs) a look in one step:
+        /// JSON array of `{i, style, format}`, `style` as for `editRun`,
+        /// `format` as for a paragraph's.
+        #[qinvokable]
+        #[cxx_name = "applyLooks"]
+        fn apply_looks(self: Pin<&mut Converter>, looks: &QString, paragraphs: bool);
 
         /// Rewrites table cell `index` (cells of all tables in `pageTextJson`, in order).
         #[qinvokable]
@@ -468,6 +477,7 @@ pub struct ConverterRust {
     embed_fonts: bool,
     keep_widths: bool,
     ocr_engine: QString,
+    text_styles: QString,
     screenshot_path: QString,
     auto_convert: bool,
     edit_mode: bool,
@@ -639,6 +649,7 @@ impl Default for ConverterRust {
             embed_fonts: true,
             keep_widths: true,
             ocr_engine: QString::from(&format!("Tesseract {}", pdf2word_core::ocr_version())),
+            text_styles: QString::from("[]"),
             screenshot_path: QString::from(&std::env::var("PDF2WORD_SCREENSHOT").unwrap_or_default()),
             auto_convert: std::env::var_os("PDF2WORD_AUTOCONVERT").is_some(),
             edit_mode: false,
@@ -699,6 +710,7 @@ impl ConverterRust {
             "keepWidths": self.keep_widths,
             "outputFolder": self.output_folder.to_string(),
             "showStructure": self.show_structure,
+            "textStyles": serde_json::from_str::<Value>(&self.text_styles.to_string()).unwrap_or(json!([])),
         })
     }
 
@@ -706,6 +718,9 @@ impl ConverterRust {
         let b = |k: &str, d: bool| v.get(k).and_then(Value::as_bool).unwrap_or(d);
         let i = |k: &str, d: i32| v.get(k).and_then(Value::as_i64).map(|x| x as i32).unwrap_or(d);
         let st = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+        if let Some(styles) = v.get("textStyles").filter(|s| s.is_array()) {
+            self.text_styles = QString::from(&styles.to_string());
+        }
         self.layout_mode = i("layoutMode", self.layout_mode).clamp(0, 2);
         self.ocr_mode = i("ocrMode", self.ocr_mode).clamp(0, 2);
         if let Some(l) = st("ocrLanguage").filter(|l| !l.trim().is_empty()) {
@@ -1855,6 +1870,33 @@ impl qobject::Converter {
     pub fn preview_paragraph(self: Pin<&mut Self>, index: i32, text: &QString, fit: bool, push_down: bool, flow: bool, extra: &QString) {
         let edits = self.paragraph_edits(index, text, fit, push_down, flow, extra);
         self.apply("Preview", edits, true);
+    }
+
+    pub fn apply_looks(mut self: Pin<&mut Self>, looks: &QString, paragraphs: bool) {
+        let looks: Value = serde_json::from_str(&looks.to_string()).unwrap_or(Value::Null);
+        let mut edits = Vec::new();
+        for l in looks.as_array().into_iter().flatten() {
+            let Some(i) = l.get("i").and_then(Value::as_i64).and_then(|i| i32::try_from(i).ok()) else { continue };
+            let style = l.get("style").cloned().unwrap_or_else(|| json!({}));
+            if paragraphs {
+                let Some(text) = self.rust().page_text.as_ref().and_then(|pt| pt.paragraphs.get(i as usize)).map(|p| p.text.clone()) else { continue };
+                let mut span = style.clone();
+                if let Some(o) = span.as_object_mut() {
+                    o.insert("start".into(), json!(0));
+                    o.insert("end".into(), json!(text.chars().count()));
+                }
+                let extra = json!({ "format": l.get("format").cloned().unwrap_or_else(|| json!({})), "spans": [span] });
+                edits.extend(self.paragraph_edits(i, &QString::from(&text), false, true, false, &QString::from(&extra.to_string())));
+            } else {
+                let Some(text) = self.runs().get(i as usize).map(|t| t.text.clone()) else { continue };
+                edits.extend(self.run_edits(i, &QString::from(&text), false, &QString::from(&style.to_string())));
+            }
+        }
+        if edits.is_empty() {
+            self.as_mut().set_status(QString::from("The text already looks like that."));
+            return;
+        }
+        self.apply("Applying the look", edits, false);
     }
 
     fn cell_edits(&self, index: i32, text: &QString, fit: bool) -> Vec<pdf2word_core::edit::TextEdit> {

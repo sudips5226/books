@@ -201,7 +201,15 @@ several lines (or Ctrl+A for all) and press Delete to remove them, the arrow
 keys to move them by a point (with Shift by ten), or Ctrl+C / Ctrl+X to copy
 or cut them with their font, size, weight and colour: Ctrl+V pastes them
 where the pointer is, keeping their places relative to each other (text
-copied elsewhere is pasted as new text). Ctrl+F opens Find and replace. In **Paragraphs** mode click a
+copied elsewhere is pasted as new text). Ctrl+F opens Find and replace. **Look ▾** copies the look of a line or
+paragraph (font, size, weight, slant, colour; for paragraphs also the
+alignment and spacing) and paints it on each line or paragraph clicked
+next (Ctrl+Shift+C; Esc stops), pastes it on the selection (Ctrl+Shift+V),
+selects all text on the page that looks like the chosen text (to restyle
+every heading at once), and keeps looks as named styles that are applied
+from the same menu and remembered between sessions. A font that is not
+installed is replaced by one with the same letter widths (Liberation Sans
+for Arial). In **Paragraphs** mode click a
 paragraph to rewrite it on the page, in a rich-text editor laid over it at
 its own size and width: select words and make them
 bold, italic or underlined (Ctrl+B/I/U), struck through, raised or lowered,
@@ -269,6 +277,11 @@ start and end of the line are kept as they were too.
 * **Restyling** uses the installed bold/italic face of the family when there
   is one, else a synthetic bold (stroked outline) or slant. **Moving** text
   keeps its exact glyphs and spacing.
+* **Paragraphs** are found by layout: a heading in a different size, each
+  list item (after a bullet, "1.", "a)" …) and the lines of a paragraph are
+  told apart, and a superscript or subscript stays in its line. A heading
+  that gets longer wraps at the width of its text column, and text pushed
+  down moves line by line, bullets with their text.
 * **Paragraphs** are rebuilt line by line with their alignment (left, right,
   centred, justified), first-line indent and line spacing; unchanged words
   keep their fonts and colours, new words take the style of the word before.

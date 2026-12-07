@@ -2291,6 +2291,23 @@ impl<'a, 'b> Session<'a, 'b> {
                 bail!("vertical text is edited by column (replace the text of each column)");
             }
         }
+        // A one-line paragraph (a heading) that gets longer wraps at the
+        // width of the text column it is in, not at its own width.
+        let mut opt = opt;
+        if para.lines.len() == 1 && opt.frame.is_none() && opt.format.right.is_none() && !objects::first_strong_rtl(&para.text) && opt.format.align.unwrap_or(para.align) == Align::Left {
+            let size = a.lines[para.lines[0]].size.max(1.0);
+            let dw = a.tf.width() as f64;
+            let column = a
+                .paras
+                .iter()
+                .filter(|p| p.lines.len() >= 2 && (p.left - para.left).abs() <= 3.0 * size)
+                .map(|p| p.right)
+                .reduce(f64::max)
+                .unwrap_or(dw - para.left);
+            if column > para.right {
+                opt.format.right = Some((column / dw) as f32);
+            }
+        }
         let mut w = self.layout_paragraph(plan, a, &a.lines, para, text, &opt)?;
         for r in &w.runs {
             for p in a.run_paths(*r) {
@@ -2334,6 +2351,16 @@ impl<'a, 'b> Session<'a, 'b> {
         let mut cands: Vec<usize> = (0..a.runs.len())
             .filter(|r| !own.contains(r) && a.geoms[*r].top >= para.bottom - 1.0 && overlaps(a.geoms[*r].left, a.geoms[*r].right))
             .collect();
+        // Whole lines move: a bullet under a narrow heading takes its text along.
+        for l in &a.lines {
+            if l.runs.iter().any(|r| cands.contains(r)) {
+                for r in &l.runs {
+                    if !own.contains(r) && !cands.contains(r) {
+                        cands.push(*r);
+                    }
+                }
+            }
+        }
         cands.sort_by(|x, y| a.geoms[*x].top.total_cmp(&a.geoms[*y].top));
         let obstacles: Vec<(f64, f64, f64, f64)> = a
             .po

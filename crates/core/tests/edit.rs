@@ -1618,3 +1618,73 @@ fn speller_flags_typed_words_and_learns_new_ones() {
     assert_eq!(again.unknown_words(text, "en").len(), 2);
     assert_eq!(std::fs::read_to_string(&words).unwrap().trim(), "Zorblat");
 }
+
+#[test]
+fn restyling_to_a_missing_family_uses_its_metric_clone() {
+    if !pdfium_available() || !std::path::Path::new("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf").exists() {
+        return;
+    }
+    let input = make_pdf("clone-family.pdf", LINES, 0);
+    let items = text_items(&input, None, 0, None).unwrap();
+    let hello = item(&items, "Hello world");
+    let out = tmp("clone-family-out.pdf");
+    let change = StyleChange { family: Some("Times New Roman".into()), ..Default::default() };
+    let report = apply_edits(&input, None, &[TextEdit::Restyle { page: 0, objects: hello.objects.clone(), text: None, change, fit: false }], &out, None).unwrap();
+    let after = text_items(&out, None, 0, None).unwrap();
+    let h = after.iter().find(|i| i.text.contains("Hello")).unwrap();
+    assert!(h.font.contains("Times") || h.font.contains("Serif") || h.font.contains("Tinos"), "{h:?} {:?}", report.notes);
+    assert!(!report.notes.iter().any(|n| n.contains("not installed")), "{:?}", report.notes);
+}
+
+#[test]
+fn superscripts_stay_in_their_line_and_list_items_are_paragraphs() {
+    if !pdfium_available() {
+        return;
+    }
+    let content = "BT /F1 16 Tf 72 720 Td (Key Points) Tj ET \
+                   BT /F1 12 Tf 72 700 Td (- First point of the list) Tj ET \
+                   BT /F1 12 Tf 72 684 Td (- Second point of the list) Tj ET \
+                   BT /F1 12 Tf 72 650 Td (Energy is E = mc) Tj ET BT /F1 8 Tf 163.5 655 Td (2) Tj ET \
+                   BT /F1 12 Tf 170 650 Td ( for more) Tj ET";
+    let input = make_pdf("script-line.pdf", content, 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let texts: Vec<&str> = pt.paragraphs.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(texts[0], "Key Points", "{texts:?}");
+    assert!(texts.iter().any(|t| t.starts_with("- First")) && texts.iter().any(|t| t.starts_with("- Second")), "{texts:?}");
+    let line = texts.iter().find(|t| t.starts_with("Energy")).unwrap();
+    assert!(line.contains("mc2") && line.ends_with("for more"), "one line with its superscript: {texts:?}");
+    // Editing the line keeps the superscript small and raised.
+    let out = tmp("script-line-out.pdf");
+    let (n, _) = find_replace(&input, None, "more", "less", FindOptions::default(), &out, None).unwrap();
+    assert_eq!(n, 1);
+    let after = text_items(&out, None, 0, None).unwrap();
+    let two = after.iter().find(|i| i.text == "2").expect("the superscript is still its own run");
+    let energy = after.iter().find(|i| i.text.starts_with("Energy")).unwrap();
+    assert!(two.size < 10.0 && two.baseline < energy.baseline, "{two:?} {energy:?}");
+    assert!(after.iter().any(|i| i.text.contains("for less")), "{after:?}");
+}
+
+#[test]
+fn a_heading_made_bigger_widens_to_its_column_and_pushes_whole_lines_down() {
+    if !pdfium_available() {
+        return;
+    }
+    let content = "BT /F1 12 Tf 72 720 Td (Key Points) Tj ET \
+                   BT /F1 12 Tf 72 700 Td (- ) Tj ET BT /F1 12 Tf 90 700 Td (Revenue grew by twelve percent this quarter.) Tj ET \
+                   BT /F1 12 Tf 72 670 Td (A body paragraph that is long enough to wrap over the) Tj ET \
+                   BT /F1 12 Tf 72 656 Td (width of the column, so that the column is known.) Tj ET";
+    let input = make_pdf("heading-grow.pdf", content, 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let head = pt.paragraphs.iter().find(|p| p.text == "Key Points").unwrap();
+    let objects: Vec<_> = head.items.iter().flat_map(|i| pt.items[*i].objects.clone()).collect();
+    let spans = vec![StyledSpan { start: 0, end: 10, change: StyleChange { size: Some(24.0), ..Default::default() } }];
+    let out = tmp("heading-grow-out.pdf");
+    apply_edits(&input, None, &[TextEdit::Paragraph { page: 0, objects, text: "Key Points".into(), fit: false, push_down: true, flow: false, spans, format: ParagraphFormat::default() }], &out, None).unwrap();
+    let after = text_items(&out, None, 0, None).unwrap();
+    let h = after.iter().find(|i| i.text.contains("Key")).unwrap();
+    assert!(h.text.contains("Key Points"), "one line: {after:?}");
+    let marker = after.iter().find(|i| i.text.trim() == "-").unwrap();
+    let rev = after.iter().find(|i| i.text.starts_with("Revenue")).unwrap();
+    assert!((marker.baseline - rev.baseline).abs() < 0.005, "the line moved together: {marker:?} {rev:?}");
+    assert!(rev.y > h.y + h.h, "below the bigger heading: {h:?} {rev:?}");
+}
