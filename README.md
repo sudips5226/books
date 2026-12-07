@@ -250,6 +250,12 @@ underline: right-click one for suggestions (a swapped pair of letters, as in
 "teh", comes first), to ignore it for the session or to add it to your
 dictionary (kept in `words.txt` in the app's settings folder; **Mark while
 typing** in Find and replace turns the underlines off).
+Click a picture to replace, **crop** (drag over the part to keep), turn,
+mirror, fade or delete it; drag it to move it, its corner to resize it.
+**Shapes** shows the page's lines, boxes and drawings: click one to change
+its fill, outline colour or width or to delete it, drag it to move it.
+**Draw ▾** draws a rectangle, ellipse, line or arrow (choose its fill,
+outline and width in the same menu) where you drag.
 While a line is edited, characters its font lacks are named with the font
 that will show them. After each edit the page is compared with how it was, in the background so
 the next edit is not held up: if anything outside the edited text changed,
@@ -342,6 +348,15 @@ start and end of the line are kept as they were too.
   share of its size. Variable fonts are used at their default instance.
 * Text inside **form XObjects** is edited in a copy of the form used only at
   that place, so other pages using the same form keep it.
+* **Pictures and shapes.** `ImageChange` crops (`Crop`: a clip inside the
+  picture's own space), turns by quarter turns and mirrors about the
+  middle (`Rotate`, `Flip`, on the display, so rotated pages behave), and
+  fades (`Opacity`, an ExtGState; refused in PDF/A-1). `page_text()` lists
+  drawn shapes (`ShapeItem`: box, fill, outline, width), found again in the
+  content by their box; `TextEdit::Shape` deletes one (its path stays and
+  ends with `n`, so a clip it sets keeps working), moves it or changes its
+  colours, width and fill/outline (the painting operator is rewritten);
+  `TextEdit::InsertShape` draws rectangles, ellipses, lines and arrows.
 * **Outlined text** (letters converted to vector shapes, common in print and
   design exports) is recognised with Tesseract; editing removes the shapes of
   those letters and writes real text in an installed font of the recognised

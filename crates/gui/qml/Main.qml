@@ -26,6 +26,16 @@ ApplicationWindow {
     readonly property var images: pageText.images || []
     // Dragging on the page draws a box that is redacted.
     property bool redactMode: false
+    // Drawn shapes: shown and editable in shape mode; `drawShape` is the kind
+    // the next drag draws ("" for none), with these colours and width.
+    property bool shapeMode: false
+    property string drawShape: ""
+    property string shapeFill: ""
+    property string shapeStroke: "#1f4e79"
+    property real shapeWidth: 1.5
+    readonly property var shapes: pageText.shapes || []
+    // A picture being cropped (its index), or -1.
+    property int cropIndex: -1
     // Edit whole paragraphs instead of single lines.
     property bool paragraphMode: false
     // Words the dictionary does not know are underlined in the editors.
@@ -1583,13 +1593,198 @@ ApplicationWindow {
                                     onReleased: pic.commit()
                                 }
                             }
+                            // Cropping: drag over the part to keep.
+                            MouseArea {
+                                id: cropArea
+                                visible: window.cropIndex === pic.index
+                                anchors.fill: parent
+                                z: 5
+                                cursorShape: Qt.CrossCursor
+                                property point start
+                                property rect keep: Qt.rect(0, 0, 0, 0)
+                                onPressed: (m) => { start = Qt.point(m.x, m.y); keep = Qt.rect(m.x, m.y, 0, 0) }
+                                onPositionChanged: (m) => {
+                                    if (!pressed) return
+                                    var x = Math.max(0, Math.min(width, m.x)), y = Math.max(0, Math.min(height, m.y))
+                                    keep = Qt.rect(Math.min(start.x, x), Math.min(start.y, y), Math.abs(x - start.x), Math.abs(y - start.y))
+                                }
+                                onReleased: {
+                                    var k = keep
+                                    keep = Qt.rect(0, 0, 0, 0)
+                                    window.cropIndex = -1
+                                    if (k.width < 4 || k.height < 4) { conv.status = "Not cropped"; return }
+                                    conv.changeImage(pic.index, JSON.stringify({ crop: [k.x / width, k.y / height, 1 - (k.x + k.width) / width, 1 - (k.y + k.height) / height] }))
+                                }
+                                Rectangle { anchors.fill: parent; color: Qt.rgba(0, 0, 0, 0.35) }
+                                Rectangle {
+                                    x: cropArea.keep.x; y: cropArea.keep.y
+                                    width: cropArea.keep.width; height: cropArea.keep.height
+                                    color: Qt.rgba(1, 1, 1, 0.35)
+                                    border.color: "#27ae60"; border.width: 2
+                                }
+                            }
                         }
                     }
                     Menu {
                         id: imageMenu
                         property int index: -1
                         MenuItem { text: "Replace picture…"; onTriggered: replacePictureDialog.open() }
+                        MenuItem { text: "Crop…"; onTriggered: { window.cropIndex = imageMenu.index; conv.status = "Drag over the part of the picture to keep — Esc cancels" } }
+                        MenuItem { text: "Turn right"; onTriggered: conv.changeImage(imageMenu.index, JSON.stringify({ rotate: 1 })) }
+                        MenuItem { text: "Turn left"; onTriggered: conv.changeImage(imageMenu.index, JSON.stringify({ rotate: -1 })) }
+                        MenuItem { text: "Mirror left to right"; onTriggered: conv.changeImage(imageMenu.index, JSON.stringify({ flip: "h" })) }
+                        MenuItem { text: "Mirror top to bottom"; onTriggered: conv.changeImage(imageMenu.index, JSON.stringify({ flip: "v" })) }
+                        Menu {
+                            title: "See-through"
+                            Repeater {
+                                model: [75, 50, 25]
+                                delegate: MenuItem {
+                                    required property int modelData
+                                    text: modelData + " % opaque"
+                                    onTriggered: conv.changeImage(imageMenu.index, JSON.stringify({ opacity: modelData / 100 }))
+                                }
+                            }
+                        }
+                        MenuSeparator {}
                         MenuItem { text: "Delete picture"; onTriggered: conv.deleteImage(imageMenu.index) }
+                    }
+
+                    // Shapes: in shape mode, click one to change it, drag to move it.
+                    Repeater {
+                        model: conv.editMode && window.shapeMode && preview.status === Image.Ready ? window.shapes : []
+                        delegate: Rectangle {
+                            id: shp
+                            required property var modelData
+                            required property int index
+                            property real dx: 0
+                            property real dy: 0
+                            x: editOverlay.x + modelData.x * editOverlay.width - 2 + dx
+                            y: editOverlay.y + modelData.y * editOverlay.height - 2 + dy
+                            width: Math.max(6, modelData.w * editOverlay.width + 4)
+                            height: Math.max(6, modelData.h * editOverlay.height + 4)
+                            z: 14
+                            color: shpArea.containsMouse || shapePopup.index === index && shapePopup.visible ? Qt.rgba(0.48, 0.19, 0.63, 0.12) : "transparent"
+                            border.color: "#7b1fa2"
+                            border.width: shpArea.containsMouse ? 2 : 0.5
+                            MouseArea {
+                                id: shpArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.SizeAllCursor
+                                enabled: !conv.editBusy && window.drawShape === ""
+                                property point start
+                                property bool moved: false
+                                onPressed: (m) => { start = Qt.point(m.x, m.y); moved = false }
+                                onPositionChanged: (m) => {
+                                    if (!pressed) return
+                                    var ddx = m.x - start.x, ddy = m.y - start.y
+                                    if (!moved && Math.abs(ddx) + Math.abs(ddy) > 5) moved = true
+                                    if (moved) { shp.dx += ddx; shp.dy += ddy }
+                                }
+                                onReleased: {
+                                    if (moved) conv.changeShape(shp.index, JSON.stringify({ dx: shp.dx / editOverlay.width, dy: shp.dy / editOverlay.height }))
+                                }
+                                onClicked: (m) => {
+                                    if (moved) return
+                                    shapePopup.index = shp.index
+                                    shapePopup.shape = shp.modelData
+                                    var p = shp.mapToItem(Overlay.overlay, m.x, m.y)
+                                    shapePopup.x = p.x; shapePopup.y = p.y + 8
+                                    shapePopup.open()
+                                }
+                            }
+                        }
+                    }
+                    Popup {
+                        id: shapePopup
+                        parent: Overlay.overlay
+                        property int index: -1
+                        property var shape: ({})
+                        padding: 10
+                        function set(change) { conv.changeShape(index, JSON.stringify(change)); close() }
+                        component SwatchRow: Row {
+                            id: row
+                            property string current: ""
+                            signal picked(string c)
+                            spacing: 4
+                            Rectangle {
+                                width: 18; height: 18; radius: 9
+                                color: "white"; border.color: "#999999"; border.width: row.current === "" ? 3 : 1
+                                Text { anchors.centerIn: parent; text: "∅"; color: "#c00000"; font.pixelSize: 11 }
+                                MouseArea { anchors.fill: parent; onClicked: row.picked("none") }
+                            }
+                            Repeater {
+                                model: window.swatches.concat(["#ffffff", "#ffd966"])
+                                delegate: Rectangle {
+                                    required property string modelData
+                                    width: 18; height: 18; radius: 9
+                                    color: modelData
+                                    border.color: row.current === modelData ? window.accent : "#999999"
+                                    border.width: row.current === modelData ? 3 : 1
+                                    MouseArea { anchors.fill: parent; onClicked: row.picked(parent.modelData) }
+                                }
+                            }
+                        }
+                        ColumnLayout {
+                            spacing: 6
+                            Label { text: "Fill" }
+                            SwatchRow { current: shapePopup.shape.fill || ""; onPicked: (c) => shapePopup.set({ fill: c }) }
+                            Label { text: "Outline" }
+                            SwatchRow { current: shapePopup.shape.stroke || ""; onPicked: (c) => shapePopup.set({ stroke: c }) }
+                            RowLayout {
+                                Label { text: "Width" }
+                                SpinBox {
+                                    id: shapeWidthBox
+                                    from: 0; to: 40; editable: true
+                                    value: Math.round(shapePopup.shape.width || 1)
+                                    onValueModified: shapePopup.set({ width: value })
+                                }
+                                Label { text: "pt" }
+                            }
+                            Button { text: "Delete shape"; onClicked: shapePopup.set({ delete: true }) }
+                        }
+                    }
+
+                    // Drawing a new shape: drag where it goes (a line from where the drag starts).
+                    MouseArea {
+                        id: drawArea
+                        visible: conv.editMode && window.drawShape !== "" && preview.status === Image.Ready
+                        x: editOverlay.x
+                        y: editOverlay.y
+                        width: editOverlay.width
+                        height: editOverlay.height
+                        z: 16
+                        cursorShape: Qt.CrossCursor
+                        enabled: !conv.editBusy
+                        property point start
+                        property point end
+                        onPressed: (m) => { start = Qt.point(m.x, m.y); end = start }
+                        onPositionChanged: (m) => { if (pressed) end = Qt.point(m.x, m.y) }
+                        onReleased: {
+                            var lines = window.drawShape === "line" || window.drawShape === "arrow"
+                            var w = end.x - start.x, h = end.y - start.y
+                            if (Math.abs(w) + Math.abs(h) > 6) {
+                                var st = { stroke: window.shapeStroke, width: window.shapeWidth }
+                                if (window.shapeFill && !lines) st.fill = window.shapeFill
+                                if (lines)
+                                    conv.insertShape(window.drawShape, start.x / width, start.y / height, w / width, h / height, JSON.stringify(st))
+                                else
+                                    conv.insertShape(window.drawShape, Math.min(start.x, end.x) / width, Math.min(start.y, end.y) / height, Math.abs(w) / width, Math.abs(h) / height, JSON.stringify(st))
+                            }
+                            start = end = Qt.point(0, 0)
+                            window.drawShape = ""
+                        }
+                        Rectangle {
+                            visible: drawArea.pressed
+                            x: Math.min(drawArea.start.x, drawArea.end.x)
+                            y: Math.min(drawArea.start.y, drawArea.end.y)
+                            width: Math.abs(drawArea.end.x - drawArea.start.x)
+                            height: Math.abs(drawArea.end.y - drawArea.start.y)
+                            radius: window.drawShape === "ellipse" ? Math.min(width, height) / 2 : 0
+                            color: window.shapeFill ? Qt.alpha(window.shapeFill, 0.4) : "transparent"
+                            border.color: window.shapeStroke
+                            border.width: 1.5
+                        }
                     }
 
                     // Redaction: drag a box over what must go.
@@ -2235,8 +2430,8 @@ ApplicationWindow {
                     }
                 }
 
-                // Editing tools.
-                RowLayout {
+                // Editing tools (wrapping onto more rows when narrow).
+                Flow {
                     Layout.fillWidth: true
                     visible: conv.editMode && conv.pageCount > 0
                     spacing: 6
@@ -2256,7 +2451,9 @@ ApplicationWindow {
                         onClicked: { window.closeEditor(true); window.selection = []; window.paragraphMode = true }
                     }
                     Label {
-                        Layout.fillWidth: true
+                        width: Math.min(implicitWidth, 320)
+                        height: 32
+                        verticalAlignment: Text.AlignVCenter
                         elide: Text.ElideRight
                         color: window.subtle
                         text: window.selection.length > 0 ? window.selection.length + " selected"
@@ -2278,6 +2475,52 @@ ApplicationWindow {
                         onToggled: { window.closeEditor(true); window.redactMode = checked }
                         ToolTip.text: "Drag a box over text or pictures to remove them permanently (shown in black)"
                         ToolTip.visible: hovered
+                    }
+                    Button {
+                        text: "Shapes"
+                        checkable: true
+                        checked: window.shapeMode
+                        onToggled: { window.closeEditor(true); window.shapeMode = checked }
+                        ToolTip.text: "Show the lines, boxes and drawings of the page: click one to change its colours or width or delete it, drag it to move it"
+                        ToolTip.visible: hovered
+                    }
+                    Button {
+                        text: "Draw ▾"
+                        enabled: !conv.editBusy && !conv.busy
+                        onClicked: drawMenu.popup()
+                        Menu {
+                            id: drawMenu
+                            Repeater {
+                                model: [["rectangle", "Rectangle"], ["ellipse", "Ellipse"], ["line", "Line"], ["arrow", "Arrow"]]
+                                delegate: MenuItem {
+                                    required property var modelData
+                                    text: modelData[1]
+                                    onTriggered: { window.closeEditor(true); window.drawShape = modelData[0]; conv.status = "Drag on the page to draw the " + modelData[1].toLowerCase() + " — Esc cancels" }
+                                }
+                            }
+                            MenuSeparator {}
+                            Menu {
+                                title: "Fill"
+                                Repeater {
+                                    model: [["", "None"], ["#ffd966", "Yellow"], ["#dbe9f6", "Light blue"], ["#1f4e79", "Blue"], ["#c00000", "Red"], ["#2e7d32", "Green"], ["#000000", "Black"]]
+                                    delegate: MenuItem { required property var modelData; text: (window.shapeFill === modelData[0] ? "✓ " : "    ") + modelData[1]; onTriggered: window.shapeFill = modelData[0] }
+                                }
+                            }
+                            Menu {
+                                title: "Outline"
+                                Repeater {
+                                    model: [["#1f4e79", "Blue"], ["#000000", "Black"], ["#c00000", "Red"], ["#2e7d32", "Green"], ["#808080", "Grey"]]
+                                    delegate: MenuItem { required property var modelData; text: (window.shapeStroke === modelData[0] ? "✓ " : "    ") + modelData[1]; onTriggered: window.shapeStroke = modelData[0] }
+                                }
+                            }
+                            Menu {
+                                title: "Width"
+                                Repeater {
+                                    model: [0.75, 1.5, 3, 6]
+                                    delegate: MenuItem { required property real modelData; text: (window.shapeWidth === modelData ? "✓ " : "    ") + modelData + " pt"; onTriggered: window.shapeWidth = modelData }
+                                }
+                            }
+                        }
                     }
                     Button {
                         text: "Add picture…"
@@ -2432,9 +2675,10 @@ ApplicationWindow {
                 }
                 Shortcut {
                     sequence: "Esc"
-                    enabled: conv.editMode && window.editIndex < 0 && (window.selection.length > 0 || window.painting || window.linking)
+                    enabled: conv.editMode && window.editIndex < 0 && (window.selection.length > 0 || window.painting || window.linking || window.drawShape !== "" || window.cropIndex >= 0)
                     onActivated: {
                         window.selection = []; window.painting = false
+                        window.drawShape = ""; window.cropIndex = -1
                         if (window.linking) { window.linking = false; window.linkPara = -1; conv.status = "No box linked" }
                     }
                 }
@@ -3368,7 +3612,42 @@ ApplicationWindow {
         interval: 6000
         onTriggered: insertDialog.accept()
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp):/.test(conv.editDemo)
+    // "shape:" turns the picture, draws an arrow and an ellipse, shows the
+    // page's shapes and opens the popup of the widest.
+    readonly property bool shapeDemo: conv.editDemo === "shape:"
+    Timer {
+        running: window.shapeDemo
+        interval: 3500
+        onTriggered: {
+            conv.changeImage(0, JSON.stringify({ rotate: 1 }))
+        }
+    }
+    Timer {
+        running: window.shapeDemo
+        interval: 6000
+        onTriggered: conv.insertShape("arrow", 0.62, 0.86, -0.18, -0.06, JSON.stringify({ stroke: "#c00000", width: 2 }))
+    }
+    Timer {
+        running: window.shapeDemo
+        interval: 8000
+        onTriggered: conv.insertShape("ellipse", 0.66, 0.82, 0.22, 0.07, JSON.stringify({ stroke: "#1f4e79", fill: "#ffd966", width: 1.5 }))
+    }
+    Timer {
+        running: window.shapeDemo
+        interval: 10500
+        onTriggered: {
+            window.shapeMode = true
+            var k = -1
+            for (var i = 0; i < window.shapes.length; i++)
+                if (window.shapes[i].fill && (k < 0 || window.shapes[i].w > window.shapes[k].w)) k = i
+            if (k < 0) return
+            shapePopup.index = k
+            shapePopup.shape = window.shapes[k]
+            shapePopup.x = 300; shapePopup.y = 120
+            shapePopup.open()
+        }
+    }
+    readonly property bool namedDemo: conv.editDemo === "ocr" || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape):/.test(conv.editDemo)
     Timer {
         running: window.richDemo
         interval: 4000

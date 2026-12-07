@@ -1837,3 +1837,105 @@ fn stories_flow_through_linked_boxes_across_pages() {
     let report = apply_edits(&input, None, &[story(small)], &out, None).unwrap();
     assert!(report.notes.iter().any(|n| n.contains("did not fit")), "{:?}", report.notes);
 }
+
+/// The page's pixel at (fx, fy), fractions of the displayed page.
+fn page_pixel(path: &Path, fx: f32, fy: f32) -> [u8; 3] {
+    use pdfium_render::prelude::PdfRenderConfig;
+    let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+    let doc = pdfium.load_pdf_from_file(path, None).unwrap();
+    let page = doc.pages().get(0).unwrap();
+    let img = page.render_with_config(&PdfRenderConfig::new().set_target_width(612)).unwrap().as_image().unwrap().to_rgb8();
+    let x = ((img.width() as f32 * fx) as u32).min(img.width() - 1);
+    let y = ((img.height() as f32 * fy) as u32).min(img.height() - 1);
+    img.get_pixel(x, y).0
+}
+
+#[test]
+fn pictures_are_cropped_turned_mirrored_and_faded() {
+    if !pdfium_available() {
+        return;
+    }
+    // A red picture on a blank page, 0.2 by 0.1 of the page at (0.4, 0.4).
+    let png = tmp("red2.png");
+    image::RgbImage::from_pixel(8, 8, image::Rgb([255, 0, 0])).save(&png).unwrap();
+    let input = tmp("pics2.pdf");
+    apply_edits(&make_pdf("pics2-blank.pdf", "", 0), None, &[TextEdit::InsertImage { page: 0, x: 0.4, y: 0.4, w: 0.2, h: 0.1, file: png }], &input, None).unwrap();
+    let im = page_text(&input, None, 0, None).unwrap().images[0].clone();
+    let edit = |change: ImageChange, name: &str| {
+        let out = tmp(name);
+        apply_edits(&input, None, &[TextEdit::Image { page: 0, path: im.path.clone(), change }], &out, None).unwrap();
+        out
+    };
+    assert_eq!(page_pixel(&input, 0.42, 0.45), [255, 0, 0]);
+
+    // Crop: the left half is gone, the right half stays.
+    let out = edit(ImageChange::Crop { left: 0.5, top: 0.0, right: 0.0, bottom: 0.0 }, "pics2-crop.pdf");
+    assert_eq!(page_pixel(&out, 0.42, 0.45), [255, 255, 255]);
+    assert_eq!(page_pixel(&out, 0.55, 0.45), [255, 0, 0]);
+
+    // A quarter turn about the middle: 0.2 wide becomes 0.2·612 tall.
+    let out = edit(ImageChange::Rotate { quarters: 1 }, "pics2-rot.pdf");
+    let r = &page_text(&out, None, 0, None).unwrap().images[0];
+    assert!((r.w * 612.0 - im.h * 792.0).abs() < 1.0 && (r.h * 792.0 - im.w * 612.0).abs() < 1.0, "{r:?} from {im:?}");
+    assert!(((r.x + r.w / 2.0) - (im.x + im.w / 2.0)).abs() < 0.002 && ((r.y + r.h / 2.0) - (im.y + im.h / 2.0)).abs() < 0.002);
+
+    // Mirrored: same box.
+    let out = edit(ImageChange::Flip { vertical: false }, "pics2-flip.pdf");
+    let r = &page_text(&out, None, 0, None).unwrap().images[0];
+    assert!((r.x - im.x).abs() < 0.002 && (r.w - im.w).abs() < 0.002, "{r:?}");
+    assert!(page_content(&out).contains("cm"), "drawn through a new matrix");
+
+    // Half see-through: red over white is pink.
+    let out = edit(ImageChange::Opacity { value: 0.5 }, "pics2-fade.pdf");
+    let p = page_pixel(&out, 0.5, 0.45);
+    assert!(p[0] > 240 && (110..150).contains(&p[1]), "{p:?}");
+}
+
+#[test]
+fn shapes_are_listed_restyled_moved_deleted_and_drawn() {
+    use pdf2word_core::edit::{ShapeChange, ShapeKind};
+    if !pdfium_available() {
+        return;
+    }
+    // A red line and a blue box.
+    let input = make_pdf("shapes.pdf", "1 0 0 RG 2 w 100 600 m 300 600 l S 0 0 1 rg 100 300 200 100 re f", 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    assert_eq!(pt.shapes.len(), 2, "{:?}", pt.shapes);
+    let line = pt.shapes.iter().find(|s| s.stroke == Some([255, 0, 0])).unwrap().clone();
+    let bx = pt.shapes.iter().find(|s| s.fill == Some([0, 0, 255])).unwrap().clone();
+    assert!((line.line_width - 2.0).abs() < 0.1, "{line:?}");
+    let inside = (bx.x + bx.w / 2.0, bx.y + bx.h / 2.0);
+    assert_eq!(page_pixel(&input, inside.0, inside.1), [0, 0, 255]);
+
+    // Box: green with a black outline, then moved.
+    let out = tmp("shapes-style.pdf");
+    let style = ShapeChange::Style { fill: Some(Some([0, 160, 0])), stroke: Some(Some([0, 0, 0])), line_width: Some(3.0) };
+    apply_edits(&input, None, &[TextEdit::Shape { page: 0, path: bx.path.clone(), change: style }], &out, None).unwrap();
+    assert_eq!(page_pixel(&out, inside.0, inside.1), [0, 160, 0]);
+    let after = page_text(&out, None, 0, None).unwrap();
+    let s = after.shapes.iter().find(|s| s.fill == Some([0, 160, 0])).unwrap();
+    assert_eq!(s.stroke, Some([0, 0, 0]));
+    // The line kept its look.
+    assert!(after.shapes.iter().any(|s| s.stroke == Some([255, 0, 0])));
+
+    let out = tmp("shapes-move.pdf");
+    let edits = [
+        TextEdit::Shape { page: 0, path: bx.path.clone(), change: ShapeChange::Move { dx: 0.3, dy: 0.0 } },
+        TextEdit::Shape { page: 0, path: line.path.clone(), change: ShapeChange::Delete },
+    ];
+    apply_edits(&input, None, &edits, &out, None).unwrap();
+    let after = page_text(&out, None, 0, None).unwrap();
+    assert_eq!(after.shapes.len(), 1);
+    assert!((after.shapes[0].x - bx.x - 0.3).abs() < 0.003, "{:?}", after.shapes[0]);
+    assert_eq!(page_pixel(&out, inside.0, inside.1), [255, 255, 255]);
+
+    // New shapes.
+    let out = tmp("shapes-new.pdf");
+    let shape = |kind, y: f32| TextEdit::InsertShape { page: 0, kind, x: 0.1, y, w: 0.2, h: 0.1, fill: Some([200, 0, 0]), stroke: None, line_width: 2.0 };
+    apply_edits(&input, None, &[shape(ShapeKind::Rectangle, 0.05), shape(ShapeKind::Ellipse, 0.2), shape(ShapeKind::Arrow, 0.6)], &out, None).unwrap();
+    let after = page_text(&out, None, 0, None).unwrap();
+    assert!(after.shapes.len() >= 5, "{:?}", after.shapes);
+    assert_eq!(page_pixel(&out, 0.2, 0.1), [200, 0, 0]);
+    assert_eq!(page_pixel(&out, 0.2, 0.25), [200, 0, 0]);
+    assert_eq!(page_pixel(&out, 0.11, 0.21), [255, 255, 255], "outside the ellipse");
+}

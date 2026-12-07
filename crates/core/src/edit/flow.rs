@@ -472,7 +472,7 @@ impl Session<'_, '_> {
             let media: Vec<f64> = self.doc.get_dictionary(id)?.get(b"MediaBox")?.as_array()?.iter().map(|o| fonts::obj_num(&self.doc, o).unwrap_or(0.0)).collect();
             let (x0, y0, x1, y1) = (media[0], media[1], media[2], media[3]);
             let tf = PageTransform::plain(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32);
-            let po = PageObjects { objs: Vec::new(), containers: vec![objects::ContainerInfo { path: Vec::new(), to_page: IDENTITY, forms: Vec::new(), images: Vec::new() }], obstacles: Vec::new(), glyph_paths: Vec::new(), images: Vec::new() };
+            let po = PageObjects { objs: Vec::new(), containers: vec![objects::ContainerInfo { path: Vec::new(), to_page: IDENTITY, forms: Vec::new(), images: Vec::new() }], obstacles: Vec::new(), glyph_paths: Vec::new(), images: Vec::new(), shapes: Vec::new() };
             let a = Analysis { po, runs: Vec::new(), texts: Vec::new(), geoms: Vec::new(), lines: Vec::new(), paras: Vec::new(), tf };
             let mut plan = PagePlan { page, page_id: id, containers: Vec::new() };
             let mut touched = HashSet::new();

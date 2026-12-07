@@ -116,6 +116,8 @@ pub struct PageText {
     /// text): [`outlined_text`] can recognise them.
     pub outlined_shapes: usize,
     pub images: Vec<ImageItem>,
+    /// Lines, boxes and other drawn shapes ([`TextEdit::Shape`] changes one).
+    pub shapes: Vec<ShapeItem>,
     /// Data tables, with their cells ([`TextEdit::Cell`] edits a cell).
     pub tables: Vec<TableInfo>,
 }
@@ -131,6 +133,43 @@ pub struct ImageItem {
     pub h: f32,
 }
 
+/// A drawn shape on a page (a painted path).
+#[derive(Clone, Debug)]
+pub struct ShapeItem {
+    pub path: ObjPath,
+    /// Box as fractions of the displayed page (0..1, origin top-left).
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Fill and outline colours (`None`: not filled, no outline).
+    pub fill: Option<[u8; 3]>,
+    pub stroke: Option<[u8; 3]>,
+    /// Outline width in points.
+    pub line_width: f32,
+}
+
+/// A change to a shape. Colours: `Some(None)` removes the fill or outline.
+#[derive(Clone, Debug)]
+pub enum ShapeChange {
+    Delete,
+    /// Moves it by (`dx`, `dy`), fractions of the displayed page.
+    Move { dx: f32, dy: f32 },
+    Style { fill: Option<Option<[u8; 3]>>, stroke: Option<Option<[u8; 3]>>, line_width: Option<f32> },
+}
+
+/// A shape to draw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShapeKind {
+    #[default]
+    Rectangle,
+    Ellipse,
+    /// From the box's top-left corner to its bottom-right one.
+    Line,
+    /// A line with a head at the bottom-right end.
+    Arrow,
+}
+
 /// A change to a picture.
 #[derive(Clone, Debug)]
 pub enum ImageChange {
@@ -139,6 +178,16 @@ pub enum ImageChange {
     Place { x: f32, y: f32, w: f32, h: f32 },
     /// Shows another picture (PNG, JPEG …) in the same place.
     Replace { file: std::path::PathBuf },
+    /// Hides parts of the picture: shares of its shown width and height
+    /// cut off at the left, top, right and bottom.
+    Crop { left: f32, top: f32, right: f32, bottom: f32 },
+    /// Turns the picture a quarter turn clockwise (`quarters` times; negative
+    /// for anticlockwise) about its middle.
+    Rotate { quarters: i32 },
+    /// Mirrors the picture left to right (or top to bottom) in its place.
+    Flip { vertical: bool },
+    /// Makes the picture see-through (1 opaque, 0 invisible).
+    Opacity { value: f32 },
 }
 
 /// Style of newly added text.
@@ -363,6 +412,12 @@ pub enum TextEdit {
     /// what does not fit goes on in the next (on any page), like threaded
     /// text frames. Text left over after the last box is reported.
     Story { frames: Vec<Frame>, text: String, size: f32, color: [u8; 3], style: NewTextStyle },
+    /// Changes a drawn shape ([`PageText::shapes`]).
+    Shape { page: usize, path: ObjPath, change: ShapeChange },
+    /// Draws a shape in a box (fractions of the displayed page; a line goes
+    /// from its top-left to its bottom-right corner, so `w` or `h` can be
+    /// negative). `line_width` in points.
+    InsertShape { page: usize, kind: ShapeKind, x: f32, y: f32, w: f32, h: f32, fill: Option<[u8; 3]>, stroke: Option<[u8; 3]>, line_width: f32 },
 }
 
 /// A box on a page (fractions of the displayed page) that text flows through.
@@ -390,7 +445,9 @@ impl TextEdit {
             | TextEdit::AnnotationText { page, .. }
             | TextEdit::StyledRun { page, .. }
             | TextEdit::Paragraph { page, .. }
-            | TextEdit::Cell { page, .. } => *page,
+            | TextEdit::Cell { page, .. }
+            | TextEdit::Shape { page, .. }
+            | TextEdit::InsertShape { page, .. } => *page,
             TextEdit::Story { frames, .. } => frames.first().map(|f| f.page).unwrap_or(0),
         }
     }
@@ -1283,7 +1340,16 @@ impl Analysis {
                 ImageItem { path: im.path.clone(), x: (r.0 / pw) as f32, y: (r.1 / ph) as f32, w: ((r.2 - r.0) / pw) as f32, h: ((r.3 - r.1) / ph) as f32 }
             })
             .collect();
-        PageText { width: pw as f32, height: ph as f32, items, paragraphs, outlined_shapes: self.outline_shapes().len(), images, tables: Vec::new() }
+        let shapes = self
+            .po
+            .shapes
+            .iter()
+            .map(|sh| {
+                let r = disp_rect(&self.tf, sh.rect);
+                ShapeItem { path: sh.path.clone(), x: (r.0 / pw) as f32, y: (r.1 / ph) as f32, w: ((r.2 - r.0) / pw) as f32, h: ((r.3 - r.1) / ph) as f32, fill: sh.fill, stroke: sh.stroke, line_width: sh.width }
+            })
+            .collect();
+        PageText { width: pw as f32, height: ph as f32, items, paragraphs, outlined_shapes: self.outline_shapes().len(), images, shapes, tables: Vec::new() }
     }
 
     /// Letter-like outline shapes away from real text (display points: left, top, right, bottom).
@@ -1671,7 +1737,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 | TextEdit::Paragraph { objects, .. }
                 | TextEdit::StyledRun { objects, .. }
                 | TextEdit::Cell { objects, .. } => objects,
-                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } | TextEdit::Story { .. } => &[],
+                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } | TextEdit::Story { .. } | TextEdit::Shape { .. } | TextEdit::InsertShape { .. } => &[],
             };
             for o in objects {
                 if !touched.insert(o.clone()) {
@@ -1711,6 +1777,8 @@ impl<'a, 'b> Session<'a, 'b> {
                 TextEdit::InsertImage { x, y, w, h, file, .. } => self.insert_image(&mut plan, &a, [*x, *y, *w, *h], file)?,
                 // Made into text in each box before the pages are edited.
                 TextEdit::Story { .. } => {}
+                TextEdit::Shape { path, change, .. } => self.shape(&mut plan, &a, path, change)?,
+                TextEdit::InsertShape { kind, x, y, w, h, fill, stroke, line_width, .. } => self.insert_shape(&mut plan, &a, *kind, [*x, *y, *w, *h], *fill, *stroke, *line_width)?,
                 TextEdit::AnnotationText { annot, text, .. } => {
                     let page_id = self.page_ids[page];
                     annots::set_text(&mut self.doc, &mut self.ctx, page, page_id, *annot, text, &mut self.pending_aps)?
@@ -2478,6 +2546,64 @@ impl<'a, 'b> Session<'a, 'b> {
                 let target = display_box_to_page(&a.tf, [*x, *y, *w, *h]);
                 placed(&rect_map(&m_page, img.rect, target), &original)?
             }
+            ImageChange::Crop { left, top, right, bottom } => {
+                let (l, t, r, b) = (left.clamp(0.0, 0.95) as f64, top.clamp(0.0, 0.95) as f64, right.clamp(0.0, 0.95) as f64, bottom.clamp(0.0, 0.95) as f64);
+                if l + r >= 0.98 || t + b >= 0.98 {
+                    bail!("that would crop the whole picture");
+                }
+                // The kept part, from the display back to the picture's own square.
+                let (x0, y0, x1, y1) = disp_rect(&a.tf, img.rect);
+                let (w, h) = (x1 - x0, y1 - y0);
+                let keep = [x0 + l * w, y0 + t * h, x1 - r * w, y1 - b * h];
+                let inv = invert(&m_page).ok_or_else(|| anyhow!("degenerate picture"))?;
+                let corners: Vec<(f64, f64)> = [(keep[0], keep[1]), (keep[2], keep[1]), (keep[0], keep[3]), (keep[2], keep[3])]
+                    .iter()
+                    .map(|(x, y)| {
+                        let u = a.tf.to_user(*x as f32, *y as f32);
+                        apply(&inv, u.0 as f64, u.1 as f64)
+                    })
+                    .collect();
+                let (u0, v0) = corners.iter().fold((f64::MAX, f64::MAX), |m, p| (m.0.min(p.0), m.1.min(p.1)));
+                let (u1, v1) = corners.iter().fold((f64::MIN, f64::MIN), |m, p| (m.0.max(p.0), m.1.max(p.1)));
+                format!("q {} {} {} {} re W n {original} Q", content::fmt(u0), content::fmt(v0), content::fmt(u1 - u0), content::fmt(v1 - v0))
+            }
+            ImageChange::Rotate { .. } | ImageChange::Flip { .. } => {
+                // Three corners of the picture on the display, turned or
+                // mirrored about its middle, then back to the page.
+                let pts = [apply(&m_page, 0.0, 0.0), apply(&m_page, 1.0, 0.0), apply(&m_page, 0.0, 1.0)];
+                let d: Vec<(f64, f64)> = pts.iter().map(|p| a.tf.point(p.0 as f32, p.1 as f32)).map(|(x, y)| (x as f64, y as f64)).collect();
+                let (x0, y0, x1, y1) = disp_rect(&a.tf, img.rect);
+                let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+                let moved: Vec<(f64, f64)> = d
+                    .iter()
+                    .map(|(x, y)| {
+                        let (dx, dy) = (x - cx, y - cy);
+                        match change {
+                            // Clockwise on the display (y down).
+                            ImageChange::Rotate { quarters } => match quarters.rem_euclid(4) {
+                                1 => (cx - dy, cy + dx),
+                                2 => (cx - dx, cy - dy),
+                                3 => (cx + dy, cy - dx),
+                                _ => (*x, *y),
+                            },
+                            ImageChange::Flip { vertical: true } => (*x, cy - dy),
+                            _ => (cx - dx, *y),
+                        }
+                    })
+                    .collect();
+                let q: Vec<(f64, f64)> = moved.iter().map(|(x, y)| a.tf.to_user(*x as f32, *y as f32)).map(|(x, y)| (x as f64, y as f64)).collect();
+                let target = [q[1].0 - q[0].0, q[1].1 - q[0].1, q[2].0 - q[0].0, q[2].1 - q[0].1, q[0].0, q[0].1];
+                placed(&target, &original)?
+            }
+            ImageChange::Opacity { value } => {
+                if self.pdfa1 {
+                    bail!("PDF/A-1 files cannot have see-through pictures");
+                }
+                let v = value.clamp(0.0, 1.0) as f64;
+                let gs = self.doc.add_object(lopdf::dictionary! { "Type" => "ExtGState", "ca" => v as f32, "CA" => v as f32 });
+                let name = plan.containers[c].resource_name(&self.doc, b"ExtGState", gs);
+                format!("q {} gs {original} Q", write_name(&name))
+            }
             ImageChange::Replace { file } => {
                 let (id, (iw, ih)) = add_image_file(&mut self.doc, file, self.pdfa1)?;
                 let name = plan.containers[c].resource_name(&self.doc, b"XObject", id);
@@ -2491,6 +2617,148 @@ impl<'a, 'b> Session<'a, 'b> {
             }
         };
         plan.containers[c].splices.push((op.start, op.end, Out::Parts(vec![Part::Raw(text)])));
+        Ok(())
+    }
+
+    /// Changes a drawn shape: its painting operator, colours and width, or
+    /// where it is.
+    fn shape(&mut self, plan: &mut PagePlan, a: &Analysis, path: &[usize], change: &ShapeChange) -> anyhow::Result<()> {
+        let sh = a.po.shapes.iter().find(|s| s.path == path).ok_or_else(|| anyhow!("shape not found"))?;
+        let container_path = path[..path.len() - 1].to_vec();
+        let to_page = a.po.container(&container_path).map(|i| i.to_page).unwrap_or(IDENTITY);
+        let c = self.container(plan, &a.po, &container_path)?;
+        let cp = &plan.containers[c];
+        // The painted path whose box is the shape's (PDFium's box takes the
+        // line width in).
+        let tol = 1.0 + sh.width as f64;
+        let paint = content::scan_paths(&cp.scan.ops, cp.matrix)
+            .into_iter()
+            .filter(|p| p.op != b"n")
+            .map(|p| {
+                let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+                for sp in &p.subpaths {
+                    let r = objects::transform_rect(&to_page, sp.2);
+                    b = [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])];
+                }
+                let d = (0..4).map(|i| (b[i] - sh.rect[i]).abs()).fold(0.0, f64::max);
+                (d, p)
+            })
+            .filter(|(d, _)| *d <= tol)
+            .min_by(|x, y| x.0.total_cmp(&y.0))
+            .map(|(_, p)| p)
+            .ok_or_else(|| anyhow!("the shape was not found in the page content"))?;
+        let start = paint.subpaths.first().map(|s| s.0).unwrap_or(paint.paint.0);
+        let body = String::from_utf8_lossy(&cp.content[start..paint.paint.0]).into_owned();
+        let op = String::from_utf8_lossy(&paint.op).into_owned();
+        let (filled, stroked) = (matches!(op.as_str(), "f" | "F" | "f*" | "B" | "B*" | "b" | "b*"), matches!(op.as_str(), "S" | "s" | "B" | "B*" | "b" | "b*"));
+        let even_odd = op.ends_with('*');
+        let closed = matches!(op.as_str(), "s" | "b" | "b*");
+        // Page space → the space the path is drawn in.
+        let to_local = invert(&mul(&paint.ctm, &to_page)).ok_or_else(|| anyhow!("degenerate shape"))?;
+        let text = match change {
+            ShapeChange::Delete => format!("{body}n"),
+            ShapeChange::Move { dx, dy } => {
+                if paint.clip {
+                    bail!("this shape also clips other drawing and cannot be moved");
+                }
+                let (px, py) = display_to_page_vec(&a.tf, *dx as f64 * a.tf.width() as f64, *dy as f64 * a.tf.height() as f64);
+                let (lx, ly) = (to_local[0] * px + to_local[2] * py, to_local[1] * px + to_local[3] * py);
+                format!("q 1 0 0 1 {} {} cm {body}{op} Q", content::fmt(lx), content::fmt(ly))
+            }
+            ShapeChange::Style { fill, stroke, line_width } => {
+                if paint.clip {
+                    bail!("this shape also clips other drawing and cannot be restyled");
+                }
+                let fill_on = fill.map(|f| f.is_some()).unwrap_or(filled);
+                let stroke_on = stroke.map(|s| s.is_some()).unwrap_or(stroked);
+                let new_op = match (fill_on, stroke_on) {
+                    (true, true) => match (closed, even_odd) {
+                        (true, true) => "b*",
+                        (true, false) => "b",
+                        (false, true) => "B*",
+                        (false, false) => "B",
+                    },
+                    (true, false) => if even_odd { "f*" } else { "f" },
+                    (false, true) => if closed { "s" } else { "S" },
+                    (false, false) => "n",
+                };
+                let mut set = String::new();
+                if let Some(Some(c)) = fill {
+                    set.push_str(&format!("{} {} {} rg ", content::fmt(c[0] as f64 / 255.0), content::fmt(c[1] as f64 / 255.0), content::fmt(c[2] as f64 / 255.0)));
+                }
+                if let Some(Some(c)) = stroke {
+                    set.push_str(&format!("{} {} {} RG ", content::fmt(c[0] as f64 / 255.0), content::fmt(c[1] as f64 / 255.0), content::fmt(c[2] as f64 / 255.0)));
+                }
+                if let Some(w) = line_width {
+                    // Points on the page → the path's own units.
+                    let k = (to_local[0] * to_local[3] - to_local[1] * to_local[2]).abs().sqrt();
+                    set.push_str(&format!("{} w ", content::fmt(*w as f64 * k)));
+                }
+                format!("q {set}{body}{new_op} Q")
+            }
+        };
+        plan.containers[c].splices.push((start, paint.paint.1, Out::Parts(vec![Part::Raw(text)])));
+        Ok(())
+    }
+
+    /// Draws a new shape in a box of the displayed page.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_shape(&mut self, plan: &mut PagePlan, a: &Analysis, kind: ShapeKind, bx: [f32; 4], fill: Option<[u8; 3]>, stroke: Option<[u8; 3]>, line_width: f32) -> anyhow::Result<()> {
+        let (dw, dh) = (a.tf.width() as f64, a.tf.height() as f64);
+        let (x0, y0) = (bx[0] as f64 * dw, bx[1] as f64 * dh);
+        let (x1, y1) = (x0 + bx[2] as f64 * dw, y0 + bx[3] as f64 * dh);
+        let pt = |x: f64, y: f64| {
+            let u = a.tf.to_user(x as f32, y as f32);
+            format!("{} {}", content::fmt(u.0 as f64), content::fmt(u.1 as f64))
+        };
+        let lines = matches!(kind, ShapeKind::Line | ShapeKind::Arrow);
+        let stroke = stroke.or(if lines || fill.is_none() { Some([0, 0, 0]) } else { None });
+        let fill = if lines { None } else { fill };
+        let rgb = |c: [u8; 3], op: &str| format!("{} {} {} {op} ", content::fmt(c[0] as f64 / 255.0), content::fmt(c[1] as f64 / 255.0), content::fmt(c[2] as f64 / 255.0));
+        let mut out = String::from("q ");
+        if let Some(c) = fill {
+            out.push_str(&rgb(c, "rg"));
+        }
+        if let Some(c) = stroke {
+            out.push_str(&rgb(c, "RG"));
+            out.push_str(&format!("{} w 1 J 1 j ", content::fmt(line_width.max(0.1) as f64)));
+        }
+        let paint = match (fill.is_some(), stroke.is_some()) {
+            (true, true) => "B",
+            (true, false) => "f",
+            _ => "S",
+        };
+        match kind {
+            ShapeKind::Rectangle => out.push_str(&format!("{} m {} l {} l {} l h {paint}", pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y1))),
+            ShapeKind::Ellipse => {
+                // Four Bézier quarters.
+                let (cx, cy, rx, ry) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, (x1 - x0).abs() / 2.0, (y1 - y0).abs() / 2.0);
+                let k = 0.552_284_75;
+                out.push_str(&format!("{} m ", pt(cx + rx, cy)));
+                out.push_str(&format!("{} {} {} c ", pt(cx + rx, cy + k * ry), pt(cx + k * rx, cy + ry), pt(cx, cy + ry)));
+                out.push_str(&format!("{} {} {} c ", pt(cx - k * rx, cy + ry), pt(cx - rx, cy + k * ry), pt(cx - rx, cy)));
+                out.push_str(&format!("{} {} {} c ", pt(cx - rx, cy - k * ry), pt(cx - k * rx, cy - ry), pt(cx, cy - ry)));
+                out.push_str(&format!("{} {} {} c h {paint}", pt(cx + k * rx, cy - ry), pt(cx + rx, cy - k * ry), pt(cx + rx, cy)));
+            }
+            ShapeKind::Line | ShapeKind::Arrow => {
+                out.push_str(&format!("{} m {} l S", pt(x0, y0), pt(x1, y1)));
+                if kind == ShapeKind::Arrow {
+                    // A head along the line, sized by its width (filled and
+                    // outlined, so it is not taken for a letter drawn as a shape).
+                    let (dx, dy) = (x1 - x0, y1 - y0);
+                    let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+                    let (ux, uy) = (dx / len, dy / len);
+                    let hl = (4.0 * line_width as f64 + 6.0).min(len * 0.5);
+                    let hw = hl * 0.45;
+                    let (bx_, by_) = (x1 - ux * hl, y1 - uy * hl);
+                    let c = stroke.unwrap_or([0, 0, 0]);
+                    out.push_str(&format!(" {}{} m {} l {} l h B", rgb(c, "rg"), pt(x1, y1), pt(bx_ - uy * hw, by_ + ux * hw), pt(bx_ + uy * hw, by_ - ux * hw)));
+                }
+            }
+        }
+        out.push_str(" Q\n");
+        let c = self.container(plan, &a.po, &[])?;
+        plan.containers[c].appended.push(Out::Parts(vec![Part::Raw(out)]));
         Ok(())
     }
 

@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::anyhow;
 use pdfium_render::prelude::*;
 
-use super::{annotation_texts, page_text, ImageChange, ObjPath, PageText, TextEdit};
+use super::{annotation_texts, page_text, ImageChange, ObjPath, PageText, ShapeChange, TextEdit};
 
 /// How well the edits of one page kept the rest of it.
 #[derive(Clone, Debug, Default)]
@@ -115,6 +115,19 @@ fn expected_areas(input: &Path, password: Option<&str>, page: usize, pt: &PageTe
             TextEdit::Outlined { y, h, .. } => out.push([0.0, y - h * 0.3, 1.0, h * 1.6]),
             TextEdit::Redact { x, y, w, h, .. } | TextEdit::InsertImage { x, y, w, h, .. } => out.push([*x, *y, *w, *h]),
             TextEdit::Story { frames, .. } => out.extend(frames.iter().filter(|f| f.page == page).map(|f| [f.x, f.y, f.w, f.h])),
+            TextEdit::Shape { path, change, .. } => {
+                if let Some(s) = pt.shapes.iter().find(|s| s.path == *path) {
+                    let r = [s.x - 0.01, s.y - 0.01, s.w + 0.02, s.h + 0.02];
+                    out.push(r);
+                    if let ShapeChange::Move { dx, dy } = change {
+                        out.push([r[0] + dx, r[1] + dy, r[2], r[3]]);
+                    }
+                }
+            }
+            TextEdit::InsertShape { x, y, w, h, line_width, .. } => {
+                let m = 0.01 + line_width / pt.width.max(1.0) * 4.0;
+                out.push([x.min(x + w) - m, y.min(y + h) - m, w.abs() + 2.0 * m, h.abs() + 2.0 * m]);
+            }
             TextEdit::Image { path, change, .. } => {
                 if let Some(im) = pt.images.iter().find(|i| &i.path == path) {
                     out.push([im.x, im.y, im.w, im.h]);

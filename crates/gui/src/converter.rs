@@ -354,6 +354,27 @@ pub mod qobject {
         #[cxx_name = "placeImage"]
         fn place_image(self: Pin<&mut Converter>, index: i32, x: f64, y: f64, w: f64, h: f64);
 
+        /// Crops, turns, mirrors or fades picture `index`: JSON `{"crop":
+        /// [left, top, right, bottom]}` (shares of its size), `{"rotate": n}`
+        /// (quarter turns clockwise), `{"flip": "h" | "v"}` or `{"opacity": v}`.
+        #[qinvokable]
+        #[cxx_name = "changeImage"]
+        fn change_image(self: Pin<&mut Converter>, index: i32, change: &QString);
+
+        /// Changes shape `index` of the page: JSON `{"delete": true}`,
+        /// `{"dx", "dy"}` (fractions of the page) or `{"fill", "stroke"}`
+        /// ("#rrggbb", or "none") and `{"width"}` in points.
+        #[qinvokable]
+        #[cxx_name = "changeShape"]
+        fn change_shape(self: Pin<&mut Converter>, index: i32, change: &QString);
+
+        /// Draws a shape ("rectangle", "ellipse", "line", "arrow") in a box
+        /// (fractions of the page; a line goes from (x, y) to (x+w, y+h)).
+        /// `style`: JSON `{"fill", "stroke", "width"}`.
+        #[qinvokable]
+        #[cxx_name = "insertShape"]
+        fn insert_shape(self: Pin<&mut Converter>, kind: &QString, x: f64, y: f64, w: f64, h: f64, style: &QString);
+
         /// Shows another picture file in place of picture `index`.
         #[qinvokable]
         #[cxx_name = "replaceImage"]
@@ -1567,6 +1588,12 @@ impl qobject::Converter {
                 "align": format!("{:?}", p.align).to_lowercase(), "role": p.role }))
             .collect();
         let images: Vec<Value> = pt.images.iter().enumerate().map(|(i, im)| json!({ "i": i, "x": im.x, "y": im.y, "w": im.w, "h": im.h })).collect();
+        let shapes: Vec<Value> = pt
+            .shapes
+            .iter()
+            .enumerate()
+            .map(|(i, s)| json!({ "i": i, "x": s.x, "y": s.y, "w": s.w, "h": s.h, "fill": s.fill.map(hex), "stroke": s.stroke.map(hex), "width": s.line_width }))
+            .collect();
         let mut cells: Vec<Value> = Vec::new();
         let mut tables: Vec<Value> = Vec::new();
         for (ti, t) in pt.tables.iter().enumerate() {
@@ -1587,7 +1614,7 @@ impl qobject::Converter {
             })
             .collect();
         let v = json!({ "w": pt.width, "h": pt.height, "outlined": pt.outlined_shapes, "recognised": !self.rust().outlined.is_empty(), "items": items,
-            "paragraphs": paras, "images": images, "tables": tables, "cells": cells, "annots": annots });
+            "paragraphs": paras, "images": images, "shapes": shapes, "tables": tables, "cells": cells, "annots": annots });
         // The page's language, for checking short pieces being typed.
         let sample: String = self.runs().iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
         self.as_mut().rust_mut().page_lang = (sample.chars().count() >= 40).then(|| pdf2word_core::edit::Speller::language_of(&sample, None));
@@ -2534,6 +2561,68 @@ impl qobject::Converter {
         let change = pdf2word_core::edit::ImageChange::Place { x: x as f32, y: y as f32, w: w as f32, h: h as f32 };
         let edit = pdf2word_core::edit::TextEdit::Image { page: self.page_index(), path, change };
         self.apply("Placing the picture", vec![edit], false);
+    }
+
+    pub fn change_image(self: Pin<&mut Self>, index: i32, change: &QString) {
+        use pdf2word_core::edit::ImageChange;
+        let Some(path) = self.image_path(index) else { return };
+        let v: Value = serde_json::from_str(&change.to_string()).unwrap_or(Value::Null);
+        let (change, what) = if let Some(c) = v.get("crop").and_then(Value::as_array) {
+            let f = |i: usize| c.get(i).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            (ImageChange::Crop { left: f(0), top: f(1), right: f(2), bottom: f(3) }, "Cropping the picture")
+        } else if let Some(n) = v.get("rotate").and_then(Value::as_i64) {
+            (ImageChange::Rotate { quarters: n as i32 }, "Turning the picture")
+        } else if let Some(d) = v.get("flip").and_then(Value::as_str) {
+            (ImageChange::Flip { vertical: d == "v" }, "Mirroring the picture")
+        } else if let Some(o) = v.get("opacity").and_then(Value::as_f64) {
+            (ImageChange::Opacity { value: o as f32 }, "Fading the picture")
+        } else {
+            return;
+        };
+        let edit = pdf2word_core::edit::TextEdit::Image { page: self.page_index(), path, change };
+        self.apply(what, vec![edit], false);
+    }
+
+    pub fn change_shape(self: Pin<&mut Self>, index: i32, change: &QString) {
+        use pdf2word_core::edit::{ShapeChange, TextEdit};
+        let Some(path) = self.rust().page_text.as_ref().and_then(|pt| usize::try_from(index).ok().and_then(|i| pt.shapes.get(i))).map(|s| s.path.clone()) else { return };
+        let v: Value = serde_json::from_str(&change.to_string()).unwrap_or(Value::Null);
+        let colour = |k: &str| v.get(k).and_then(Value::as_str).map(|s| if s == "none" { None } else { parse_color(s) });
+        let (change, what) = if v.get("delete").and_then(Value::as_bool) == Some(true) {
+            (ShapeChange::Delete, "Deleting the shape")
+        } else if v.get("dx").is_some() || v.get("dy").is_some() {
+            let f = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            (ShapeChange::Move { dx: f("dx"), dy: f("dy") }, "Moving the shape")
+        } else {
+            let line_width = v.get("width").and_then(Value::as_f64).map(|w| w.max(0.0) as f32);
+            (ShapeChange::Style { fill: colour("fill"), stroke: colour("stroke"), line_width }, "Changing the shape")
+        };
+        let page = self.page_index();
+        self.apply(what, vec![TextEdit::Shape { page, path, change }], false);
+    }
+
+    pub fn insert_shape(self: Pin<&mut Self>, kind: &QString, x: f64, y: f64, w: f64, h: f64, style: &QString) {
+        use pdf2word_core::edit::{ShapeKind, TextEdit};
+        let kind = match kind.to_string().as_str() {
+            "ellipse" => ShapeKind::Ellipse,
+            "line" => ShapeKind::Line,
+            "arrow" => ShapeKind::Arrow,
+            _ => ShapeKind::Rectangle,
+        };
+        let v: Value = serde_json::from_str(&style.to_string()).unwrap_or(Value::Null);
+        let colour = |k: &str| v.get(k).and_then(Value::as_str).and_then(parse_color);
+        let edit = TextEdit::InsertShape {
+            page: self.page_index(),
+            kind,
+            x: x as f32,
+            y: y as f32,
+            w: w as f32,
+            h: h as f32,
+            fill: colour("fill"),
+            stroke: colour("stroke"),
+            line_width: v.get("width").and_then(Value::as_f64).unwrap_or(1.5) as f32,
+        };
+        self.apply("Drawing a shape", vec![edit], false);
     }
 
     pub fn replace_image(self: Pin<&mut Self>, index: i32, url: &QUrl) {

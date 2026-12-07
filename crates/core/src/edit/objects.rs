@@ -97,6 +97,19 @@ pub(crate) struct PageObjects {
     /// Filled paths that could be letters turned into outlines (page space).
     pub glyph_paths: Vec<[f64; 4]>,
     pub images: Vec<ImgObj>,
+    /// Painted paths that are not letters (lines, boxes, drawings).
+    pub shapes: Vec<ShapeObj>,
+}
+
+/// A painted path on the page.
+pub(crate) struct ShapeObj {
+    pub path: ObjPath,
+    /// Bounds on the page (page space: left, bottom, right, top).
+    pub rect: [f64; 4],
+    pub fill: Option<[u8; 3]>,
+    pub stroke: Option<[u8; 3]>,
+    /// Line width on the page (points).
+    pub width: f32,
 }
 
 impl PageObjects {
@@ -120,7 +133,7 @@ fn pdf_mat(m: &PdfMatrix) -> Mat {
 
 pub(crate) fn page_objects(page: &PdfPage) -> anyhow::Result<PageObjects> {
     let tp = page.text()?;
-    let mut out = PageObjects { objs: Vec::new(), containers: Vec::new(), obstacles: Vec::new(), glyph_paths: Vec::new(), images: Vec::new() };
+    let mut out = PageObjects { objs: Vec::new(), containers: Vec::new(), obstacles: Vec::new(), glyph_paths: Vec::new(), images: Vec::new(), shapes: Vec::new() };
     let mut forms = Vec::new();
     let mut images = Vec::new();
     for (index, object) in page.objects().iter().enumerate() {
@@ -227,6 +240,17 @@ fn visit(tp: &PdfPageText, object: &PdfPageObject, path: ObjPath, to_page: Mat, 
                     out.glyph_paths.push(r);
                 } else {
                     out.obstacles.push(r);
+                }
+                if filled || stroked {
+                    let rgb = |c: Option<PdfColor>| c.map(|c| [c.red(), c.green(), c.blue()]);
+                    let scale = (to_page[0] * to_page[0] + to_page[1] * to_page[1]).sqrt();
+                    out.shapes.push(ShapeObj {
+                        path,
+                        rect: r,
+                        fill: if filled { rgb(object.fill_color().ok()) } else { None },
+                        stroke: if stroked { rgb(object.stroke_color().ok()) } else { None },
+                        width: (object.stroke_width().map(|w| w.value).unwrap_or(1.0) as f64 * scale) as f32,
+                    });
                 }
             }
         }
