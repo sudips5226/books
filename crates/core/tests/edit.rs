@@ -1547,3 +1547,26 @@ fn edits_change_nothing_outside_their_place() {
     // The unexpected area is where the note was and went.
     assert!(p.unexpected.iter().any(|r| r[0] < 400.0 / 612.0 + 0.02 && r[0] + r[2] > 400.0 / 612.0), "{:?}", p.unexpected);
 }
+
+#[test]
+fn text_boxes_wrap_inside_their_width() {
+    if !pdfium_available() {
+        return;
+    }
+    let input = make_pdf("box.pdf", "BT /F1 12 Tf 72 700 Td (Heading) Tj ET", 0);
+    let text = "A text box wraps its words onto as many lines as it needs.\nA new line starts a new paragraph.".to_string();
+    let style = NewTextStyle { width: Some(0.3), align: Some(Align::Center), ..Default::default() };
+    let edit = TextEdit::Insert { page: 0, x: 0.2, y: 0.3, text, size: 11.0, color: [0, 0, 0], style };
+    assert_clean_edit("box", &input, vec![edit]);
+    let pt = page_text(&tmp("quality-box.pdf"), None, 0, None).unwrap();
+    let lines: Vec<&TextItem> = pt.items.iter().filter(|i| i.text != "Heading").collect();
+    assert!(lines.len() == 3 && lines[2].text.starts_with("A new line"), "{:?}", lines.iter().map(|i| &i.text).collect::<Vec<_>>());
+    for l in &lines {
+        assert!(l.x >= 0.2 - 0.005 && l.x + l.w <= 0.5 + 0.005, "{} at {}..{}", l.text, l.x, l.x + l.w);
+    }
+    // Centred: the short last line sits in the middle of the box.
+    let last = lines.iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    assert!((last.x + last.w / 2.0 - 0.35).abs() < 0.01, "{} at {}", last.text, last.x);
+    let joined: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" ");
+    assert!(joined.contains("wraps its words") || joined.contains("wraps"), "{joined}");
+}

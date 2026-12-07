@@ -179,11 +179,11 @@ pub mod qobject {
         /// needs; with `flow` what no longer fits moves to the next column and page.
         #[qinvokable]
         #[cxx_name = "editParagraph"]
-        fn edit_paragraph(self: Pin<&mut Converter>, index: i32, text: &QString, fit: bool, push_down: bool, flow: bool);
+        fn edit_paragraph(self: Pin<&mut Converter>, index: i32, text: &QString, fit: bool, push_down: bool, flow: bool, extra: &QString);
 
         #[qinvokable]
         #[cxx_name = "previewParagraph"]
-        fn preview_paragraph(self: Pin<&mut Converter>, index: i32, text: &QString, fit: bool, push_down: bool, flow: bool);
+        fn preview_paragraph(self: Pin<&mut Converter>, index: i32, text: &QString, fit: bool, push_down: bool, flow: bool, extra: &QString);
 
         /// Rewrites table cell `index` (cells of all tables in `pageTextJson`, in order).
         #[qinvokable]
@@ -209,11 +209,13 @@ pub mod qobject {
         #[cxx_name = "moveText"]
         fn move_text(self: Pin<&mut Converter>, index: i32, dx: f64, dy: f64);
 
-        /// Adds text at (x, y), fractions of the page. `style`: family (0 sans,
-        /// 1 serif, 2 monospace) + 4 for bold + 8 for italic.
+        /// Adds text at (x, y), fractions of the page. `style` is JSON:
+        /// `family` ("" sans, "serif", "mono" or a font family), `bold`,
+        /// `italic`, `underline`, `strike`, `color` "#rrggbb", and for a text
+        /// box `width` (fraction of the page) and `align`.
         #[qinvokable]
         #[cxx_name = "insertText"]
-        fn insert_text(self: Pin<&mut Converter>, x: f64, y: f64, text: &QString, size: f64, style: i32);
+        fn insert_text(self: Pin<&mut Converter>, x: f64, y: f64, text: &QString, size: f64, style: &QString);
 
         /// Searches the document (results in `findJson`).
         #[qinvokable]
@@ -696,6 +698,75 @@ fn parse_color(s: &str) -> Option<[u8; 3]> {
     }
     let v = u32::from_str_radix(h, 16).ok()?;
     Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+}
+
+/// A style change from the editor's JSON (`bold`, `italic`, `underline`,
+/// `strike`, `size`, `color` "#rrggbb", `family`, `script` "super"/"sub"/
+/// "normal", `spacing` em, `scale`).
+fn parse_change(st: &Value) -> pdf2word_core::edit::StyleChange {
+    use pdf2word_core::edit::Script;
+    let f = |k: &str| st.get(k).and_then(Value::as_f64).map(|v| v as f32);
+    pdf2word_core::edit::StyleChange {
+        bold: st.get("bold").and_then(Value::as_bool),
+        italic: st.get("italic").and_then(Value::as_bool),
+        underline: st.get("underline").and_then(Value::as_bool),
+        strike: st.get("strike").and_then(Value::as_bool),
+        size: f("size").filter(|v| *v > 0.0),
+        color: st.get("color").and_then(Value::as_str).and_then(parse_color),
+        family: st.get("family").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
+        script: st.get("script").and_then(Value::as_str).map(|s| match s {
+            "super" => Script::Super,
+            "sub" => Script::Sub,
+            _ => Script::Normal,
+        }),
+        letter_spacing: f("spacing"),
+        scale: f("scale").filter(|v| *v > 0.0),
+    }
+}
+
+fn parse_align(s: &str) -> Option<pdf2word_core::edit::Align> {
+    use pdf2word_core::edit::Align;
+    match s {
+        "left" => Some(Align::Left),
+        "right" => Some(Align::Right),
+        "center" => Some(Align::Center),
+        "justify" => Some(Align::Justify),
+        _ => None,
+    }
+}
+
+/// Paragraph formatting from the editor's JSON (lengths in points, edges
+/// as fractions of the page).
+fn parse_format(v: &Value) -> pdf2word_core::edit::ParagraphFormat {
+    let f = |k: &str| v.get(k).and_then(Value::as_f64).map(|v| v as f32);
+    pdf2word_core::edit::ParagraphFormat {
+        align: v.get("align").and_then(Value::as_str).and_then(parse_align),
+        line_spacing: f("lineSpacing").filter(|v| *v > 0.0),
+        left: f("left"),
+        right: f("right"),
+        top: f("top"),
+        first_indent: f("firstIndent"),
+        space_before: f("spaceBefore"),
+        space_after: f("spaceAfter"),
+        list: v.get("list").and_then(Value::as_str).map(str::to_string),
+        hyphenate: v.get("hyphenate").and_then(Value::as_bool),
+    }
+}
+
+/// Styled ranges of the new text (`[{start, end, …style}]`, character offsets).
+fn parse_spans(v: &Value) -> Vec<pdf2word_core::edit::StyledSpan> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| {
+                    let start = s.get("start")?.as_u64()? as usize;
+                    let end = s.get("end")?.as_u64()? as usize;
+                    let change = parse_change(s);
+                    (end > start && !change.is_empty()).then_some(pdf2word_core::edit::StyledSpan { start, end, change })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn output_for(input: &Path, folder: Option<&Path>) -> PathBuf {
@@ -1562,24 +1633,29 @@ impl qobject::Converter {
         self.apply("Preview", edits, true);
     }
 
-    fn paragraph_edits(&self, index: i32, text: &QString, fit: bool, push_down: bool, flow: bool) -> Vec<pdf2word_core::edit::TextEdit> {
+    /// The edit of paragraph `index`; `extra` is JSON with `format` (see
+    /// [`parse_format`]) and `spans` (see [`parse_spans`]).
+    fn paragraph_edits(&self, index: i32, text: &QString, fit: bool, push_down: bool, flow: bool, extra: &QString) -> Vec<pdf2word_core::edit::TextEdit> {
         let Some(pt) = self.rust().page_text.as_ref() else { return Vec::new() };
         let Some(p) = usize::try_from(index).ok().and_then(|i| pt.paragraphs.get(i)) else { return Vec::new() };
         let text = text.to_string();
-        if text == p.text {
+        let extra: Value = serde_json::from_str(&extra.to_string()).unwrap_or(Value::Null);
+        let format = extra.get("format").map(parse_format).unwrap_or_default();
+        let spans = extra.get("spans").map(parse_spans).unwrap_or_default();
+        if text == p.text && spans.is_empty() && format == Default::default() {
             return Vec::new();
         }
         let objects = p.items.iter().filter_map(|i| pt.items.get(*i)).flat_map(|i| i.objects.clone()).collect();
-        vec![pdf2word_core::edit::TextEdit::Paragraph { page: self.page_index(), objects, text, fit, push_down, flow, spans: Vec::new(), format: Default::default() }]
+        vec![pdf2word_core::edit::TextEdit::Paragraph { page: self.page_index(), objects, text, fit, push_down, flow, spans, format }]
     }
 
-    pub fn edit_paragraph(self: Pin<&mut Self>, index: i32, text: &QString, fit: bool, push_down: bool, flow: bool) {
-        let edits = self.paragraph_edits(index, text, fit, push_down, flow);
+    pub fn edit_paragraph(self: Pin<&mut Self>, index: i32, text: &QString, fit: bool, push_down: bool, flow: bool, extra: &QString) {
+        let edits = self.paragraph_edits(index, text, fit, push_down, flow, extra);
         self.apply("Changing the paragraph", edits, false);
     }
 
-    pub fn preview_paragraph(self: Pin<&mut Self>, index: i32, text: &QString, fit: bool, push_down: bool, flow: bool) {
-        let edits = self.paragraph_edits(index, text, fit, push_down, flow);
+    pub fn preview_paragraph(self: Pin<&mut Self>, index: i32, text: &QString, fit: bool, push_down: bool, flow: bool, extra: &QString) {
+        let edits = self.paragraph_edits(index, text, fit, push_down, flow, extra);
         self.apply("Preview", edits, true);
     }
 
@@ -1654,26 +1730,29 @@ impl qobject::Converter {
         self.apply("Moving text", vec![edit], false);
     }
 
-    pub fn insert_text(self: Pin<&mut Self>, x: f64, y: f64, text: &QString, size: f64, style: i32) {
-        let (family, bold, italic) = (style & 3, style & 4 != 0, style & 8 != 0);
+    pub fn insert_text(self: Pin<&mut Self>, x: f64, y: f64, text: &QString, size: f64, style: &QString) {
         let text = text.to_string();
         if text.trim().is_empty() {
             return;
         }
-        let family = match family {
-            1 => "serif",
-            2 => "mono",
-            _ => "",
-        }
-        .to_string();
+        let st: Value = serde_json::from_str(&style.to_string()).unwrap_or(Value::Null);
+        let flag = |k: &str| st.get(k).and_then(Value::as_bool).unwrap_or(false);
         let edit = pdf2word_core::edit::TextEdit::Insert {
             page: self.page_index(),
             x: x as f32,
             y: y as f32,
             text,
             size: size.clamp(2.0, 400.0) as f32,
-            color: [0, 0, 0],
-            style: pdf2word_core::edit::NewTextStyle { family, bold, italic, ..Default::default() },
+            color: st.get("color").and_then(Value::as_str).and_then(parse_color).unwrap_or([0, 0, 0]),
+            style: pdf2word_core::edit::NewTextStyle {
+                family: st.get("family").and_then(Value::as_str).unwrap_or("").to_string(),
+                bold: flag("bold"),
+                italic: flag("italic"),
+                underline: flag("underline"),
+                strike: flag("strike"),
+                width: st.get("width").and_then(Value::as_f64).filter(|w| *w > 0.0).map(|w| w as f32),
+                align: st.get("align").and_then(Value::as_str).and_then(parse_align),
+            },
         };
         self.apply("Adding text", vec![edit], false);
     }

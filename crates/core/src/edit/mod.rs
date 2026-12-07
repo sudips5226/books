@@ -150,6 +150,12 @@ pub struct NewTextStyle {
     pub italic: bool,
     pub underline: bool,
     pub strike: bool,
+    /// Width of a text box (fraction of the page width): the text wraps
+    /// inside it. `None`: one line per line of the text.
+    pub width: Option<f32>,
+    /// Alignment of the lines in the box (left by default; justified lines
+    /// are set flush left).
+    pub align: Option<Align>,
 }
 
 /// Raised or lowered text.
@@ -1723,7 +1729,47 @@ impl<'a, 'b> Session<'a, 'b> {
     fn insert(&mut self, plan: &mut PagePlan, a: &Analysis, x: f32, y: f32, text: &str, size: f32, color: [u8; 3], style: &NewTextStyle) -> anyhow::Result<()> {
         let (dw, dh) = (a.tf.width() as f64, a.tf.height() as f64);
         let size = size as f64;
-        self.draw_text(plan, a, x as f64 * dw, y as f64 * dh + 0.8 * size, text, size, color, style, None)
+        let max = style.width.filter(|w| *w > 0.0).map(|w| w as f64 * dw);
+        let (family, serif, mono) = new_text_family(style);
+        let page = plan.page;
+        let mut measure = |t: &str| -> anyhow::Result<f64> {
+            let (_, pieces) = fallback_text(&mut self.ctx, page, None, &family, "", style.bold, style.italic, serif, mono, t, None)?;
+            Ok(pieces_advance(&pieces, size, 0.0, 0.0, 1.0))
+        };
+        // Lines: those of the text, wrapped at word boundaries in a box.
+        let mut lines: Vec<(String, f64)> = Vec::new();
+        for para in text.split('\n') {
+            let para = para.trim_end_matches('\r');
+            let Some(max) = max else {
+                lines.push((para.to_string(), 0.0));
+                continue;
+            };
+            let mut line = String::new();
+            let mut width = 0.0;
+            for word in para.split_whitespace() {
+                let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+                let w = measure(&candidate)?;
+                if w > max && !line.is_empty() {
+                    lines.push((std::mem::take(&mut line), width));
+                    width = measure(word)?;
+                    line = word.to_string();
+                } else {
+                    line = candidate;
+                    width = w;
+                }
+            }
+            lines.push((line, width));
+        }
+        let pitch = 1.2 * size;
+        for (i, (line, w)) in lines.iter().enumerate() {
+            let shift = match (style.align, max) {
+                (Some(Align::Center), Some(m)) => ((m - w) / 2.0).max(0.0),
+                (Some(Align::Right), Some(m)) => (m - w).max(0.0),
+                _ => 0.0,
+            };
+            self.draw_text(plan, a, x as f64 * dw + shift, y as f64 * dh + 0.8 * size + i as f64 * pitch, line, size, color, style, max)?;
+        }
+        Ok(())
     }
 
     /// New text on the page (display points), drawn after everything else.
@@ -1732,13 +1778,8 @@ impl<'a, 'b> Session<'a, 'b> {
         if text.trim().is_empty() {
             return Ok(());
         }
-        let family = match style.family.to_ascii_lowercase().as_str() {
-            "" | "sans" | "sans-serif" => "Arial".to_string(),
-            "serif" => "Times New Roman".to_string(),
-            "mono" | "monospace" => "Courier New".to_string(),
-            _ => style.family.clone(),
-        };
-        let (fb, pieces) = fallback_text(&mut self.ctx, plan.page, None, &family, "", style.bold, style.italic, family == "Times New Roman", family == "Courier New", text, None)?;
+        let (family, serif, mono) = new_text_family(style);
+        let (fb, pieces) = fallback_text(&mut self.ctx, plan.page, None, &family, "", style.bold, style.italic, serif, mono, text, None)?;
         let used = self.ctx.fallbacks[fb].family.clone();
         let generic = matches!(style.family.to_ascii_lowercase().as_str(), "" | "sans" | "sans-serif" | "serif" | "mono" | "monospace");
         if !generic && !used.eq_ignore_ascii_case(&family) {
@@ -2885,6 +2926,18 @@ fn fit_scale(fit: bool, th: f64, old_adv: f64, new_adv: f64) -> Option<f64> {
     Some(th * (old_adv / new_adv).max(0.5))
 }
 
+/// The family new text is set in, and whether it is the serif or monospaced default.
+fn new_text_family(style: &NewTextStyle) -> (String, bool, bool) {
+    let family = match style.family.to_ascii_lowercase().as_str() {
+        "" | "sans" | "sans-serif" => "Arial".to_string(),
+        "serif" => "Times New Roman".to_string(),
+        "mono" | "monospace" => "Courier New".to_string(),
+        _ => style.family.clone(),
+    };
+    let (serif, mono) = (family == "Times New Roman", family == "Courier New");
+    (family, serif, mono)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2906,3 +2959,4 @@ mod tests {
         assert_eq!(find_in("cat concat cat", "cat", FindOptions { whole_word: true, ..o }), vec![(0, 3), (11, 14)]);
     }
 }
+

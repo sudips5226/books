@@ -194,8 +194,11 @@ changed, with a live preview of the page; Enter applies, Tab applies and
 moves to the next line, Esc cancels. Drag a line to move it; Ctrl-click
 several lines and press Delete to remove them. In **Paragraphs** mode click a
 paragraph to rewrite it: it wraps over as many lines as it needs, and the
-text below moves down (or the paragraph gets smaller to fit). Click empty
-space to add text. **Recognise outlined text** appears on pages whose
+text below moves down (or the paragraph gets smaller to fit); drag the
+handles on its sides to change the width it wraps in, or the one on top to
+move it. Click empty space to add text (several lines, any installed font,
+bold, italic, underline, strike-through, any colour), or drag a box there
+for a **text box** whose text wraps inside it, left, centred or right. **Recognise outlined text** appears on pages whose
 letters are drawn as shapes, and makes them editable too. **Find and
 replace…** lists every match (also across line breaks and hyphenated words,
 optionally matching case or whole words) to tick before replacing. **Undo**
@@ -247,6 +250,9 @@ start and end of the line are kept as they were too.
   letters closer and narrower, and only then reduces the size. When text
   flows on to the next column or page, a paragraph never leaves a single
   first line (orphan) or last line (widow) alone.
+* **Text boxes.** New text with `NewTextStyle::width` wraps at word
+  boundaries inside a box of that width, its lines aligned by
+  `NewTextStyle::align`; new lines in the text start new paragraphs.
 * **Formatting.** Parts of a paragraph can be styled (`StyledSpan`): bold,
   italic, another installed font family, size, colour, underline,
   strike-through, superscript and subscript, letter spacing and horizontal

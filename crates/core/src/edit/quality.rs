@@ -101,10 +101,16 @@ fn expected_areas(input: &Path, password: Option<&str>, page: usize, pt: &PageTe
                 let r = objects_box(pt, objects).map(|o| union(Some(o), [*x, *y, *w, *h])).unwrap_or([*x, *y, *w, *h]);
                 out.push([0.0, r[1], 1.0, 1.0 - r[1]]);
             }
-            TextEdit::Insert { x, y, size, text, .. } => {
-                let lines = text.lines().count().max(1) as f32;
+            TextEdit::Insert { x, y, size, text, style, .. } => {
+                let mut lines = text.lines().count().max(1) as f32;
+                let w = style.width.filter(|w| *w > 0.0).unwrap_or(1.0 - x);
+                if style.width.is_some() {
+                    // Wrapped: about half an em a character, and a spare line.
+                    let per_line = (w * pt.width / (size * 0.45)).max(1.0);
+                    lines = text.lines().map(|l| (l.chars().count() as f32 / per_line).ceil().max(1.0)).sum::<f32>() + 1.0;
+                }
                 let h = size / pt.height.max(1.0);
-                out.push([*x, y - h * 0.5, 1.0 - x, h * (1.5 * lines + 1.0)]);
+                out.push([*x, y - h * 0.5, w + 0.01, h * (1.5 * lines + 1.0)]);
             }
             TextEdit::Outlined { y, h, .. } => out.push([0.0, y - h * 0.3, 1.0, h * 1.6]),
             TextEdit::Redact { x, y, w, h, .. } | TextEdit::InsertImage { x, y, w, h, .. } => out.push([*x, *y, *w, *h]),
