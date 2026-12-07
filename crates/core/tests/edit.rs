@@ -1570,3 +1570,26 @@ fn text_boxes_wrap_inside_their_width() {
     let joined: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" ");
     assert!(joined.contains("wraps its words") || joined.contains("wraps"), "{joined}");
 }
+
+#[test]
+fn spell_check_skips_formulas_with_raised_or_lowered_text() {
+    if !pdfium_available() || pdf2word_core::edit::dictionaries().is_empty() {
+        return;
+    }
+    // "mc" with a raised small 2, "H" "O" around a lowered 2, and a real mistake.
+    let content = "BT /F1 12 Tf 72 700 Td (Energy is E = mc) Tj ET BT /F1 8 Tf 163.5 705 Td (2) Tj ET \
+                   BT /F1 12 Tf 72 680 Td (Water is mostly hyd) Tj ET BT /F1 8 Tf 176.1 677 Td (2) Tj ET \
+                   BT /F1 12 Tf 72 660 Td (You will recieve it soon.) Tj ET";
+    let input = make_pdf("spell-formula.pdf", content, 0);
+    let check = spell_check(&input, None, None, &[], None).unwrap();
+    let words: Vec<&str> = check
+        .misspellings
+        .iter()
+        .map(|m| m.found.found.as_str())
+        .collect();
+    assert!(words.contains(&"recieve"), "{words:?}");
+    assert!(
+        !words.contains(&"mc") && !words.contains(&"hyd"),
+        "{words:?}"
+    );
+}

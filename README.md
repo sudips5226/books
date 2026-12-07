@@ -189,7 +189,8 @@ remembered for the next start. Conversions run in the background and can be
 cancelled.
 
 **Edit text** outlines the page's text. In **Lines** mode click a line and
-type on the page itself: the caret and selection are on the line, the new
+type on the page itself (right-to-left lines from their right edge, and
+outlined text once recognised, too): the caret and selection are on the line, the new
 text shows at once and the real rendering replaces it as soon as it is
 ready. A toolbar next to it changes bold, italic, underline,
 strike-through, superscript/subscript, size, font family, letter spacing,
@@ -201,11 +202,12 @@ keys to move them by a point (with Shift by ten), or Ctrl+C / Ctrl+X to copy
 or cut them with their font, size, weight and colour: Ctrl+V pastes them
 where the pointer is, keeping their places relative to each other (text
 copied elsewhere is pasted as new text). Ctrl+F opens Find and replace. In **Paragraphs** mode click a
-paragraph to rewrite it in a rich-text editor: select words and make them
+paragraph to rewrite it on the page, in a rich-text editor laid over it at
+its own size and width: select words and make them
 bold, italic or underlined (Ctrl+B/I/U), struck through, raised or lowered,
 another size, font or colour, and set the paragraph's alignment, line
 spacing, indents, space before and after, or a list marker. It wraps over as
-many lines as it needs, and the text below moves down (or the paragraph gets
+many lines as it needs (the editor grows with it), and the text below moves down (or the paragraph gets
 smaller to fit); drag the
 handles on its sides to change the width it wraps in, or the one on top to
 move it. Click empty space to add text (several lines, any installed font,
@@ -223,8 +225,9 @@ size) to tick before replacing, and can give the replacement its own look
 (bold, italic, underlined, coloured); **Check spelling** lists the words the
 installed Hunspell dictionaries do not know, each with suggestions to click.
 While a line is edited, characters its font lacks are named with the font
-that will show them. After each edit the page is compared with how it was:
-if anything outside the edited text changed, the status line says so.
+that will show them. After each edit the page is compared with how it was, in the background so
+the next edit is not held up: if anything outside the edited text changed,
+the status line and the log say so.
 Signed, PDF/A and tagged documents say what editing does to them. **Undo**
 and **Redo** step through the edits (each kept as just the bytes it added
 to the file, so long editing sessions take little disk space; they are
@@ -328,7 +331,8 @@ start and end of the line are kept as they were too.
   installed Hunspell dictionary of its language (`/usr/share/hunspell`,
   `~/Library/Spelling`, a `dictionaries` folder next to the program, or
   `PDF2WORD_DICTIONARIES`), skipping abbreviations, names in mixed case,
-  numbers and addresses, and returns matches with suggestions that
+  numbers, addresses and the letters of formulas (a word touching raised or
+  lowered smaller text, like the "mc" of "E = mc²"), and returns matches with suggestions that
   `replace_matches()` applies.
 * **Joining and splitting paragraphs.** A paragraph edit rewraps exactly
   the lines whose objects it is given: the objects of two paragraphs join

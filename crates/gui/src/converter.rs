@@ -796,6 +796,48 @@ fn parse_format(v: &Value) -> pdf2word_core::edit::ParagraphFormat {
     }
 }
 
+/// Checks an applied edit in the background: if it changed more of its
+/// pages than the edited text, the status line and the log say so.
+fn spawn_quality_check(
+    qt: cxx_qt::CxxQtThread<qobject::Converter>,
+    before: &Path,
+    after: &Path,
+    password: Option<String>,
+    edits: Vec<pdf2word_core::edit::TextEdit>,
+) {
+    // Snapshots: the versions are moved into the history while this runs.
+    let n = PREVIEW_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir();
+    let (b, a) = (
+        dir.join(format!("pdf2word-check-{}-{n}-a.pdf", std::process::id())),
+        dir.join(format!("pdf2word-check-{}-{n}-b.pdf", std::process::id())),
+    );
+    let snapshot = |from: &Path, to: &Path| {
+        std::fs::hard_link(from, to).or_else(|_| std::fs::copy(from, to).map(|_| ()))
+    };
+    if snapshot(before, &b).is_err() || snapshot(after, &a).is_err() {
+        let _ = std::fs::remove_file(&b);
+        let _ = std::fs::remove_file(&a);
+        return;
+    }
+    std::thread::spawn(move || {
+        let notes = quality_notes(&b, &a, password.as_deref(), &edits);
+        let _ = std::fs::remove_file(&b);
+        let _ = std::fs::remove_file(&a);
+        if notes.is_empty() {
+            return;
+        }
+        let _ = qt.queue(move |mut obj| {
+            for note in &notes {
+                obj.as_mut().append_log(&format!("⚠ {note}"));
+            }
+            let status = obj.status().to_string();
+            obj.as_mut()
+                .set_status(QString::from(&format!("{status} — {}", notes.join(" · "))));
+        });
+    });
+}
+
 /// Warnings when an edit changed more of its pages than the edited text.
 fn quality_notes(before: &Path, after: &Path, password: Option<&str>, edits: &[pdf2word_core::edit::TextEdit]) -> Vec<String> {
     let Ok(q) = pdf2word_core::edit::check_edits(before, after, password, edits, None) else { return Vec::new() };
@@ -1674,6 +1716,15 @@ impl qobject::Converter {
                 self.as_mut().rust_mut().preview_edit = None;
                 let input = PathBuf::from(self.input_path().to_string());
                 let notes = std::mem::take(&mut self.as_mut().rust_mut().preview_notes);
+                if let Some(src) = &source {
+                    spawn_quality_check(
+                        self.qt_thread(),
+                        src,
+                        &path,
+                        opt_string(self.password()),
+                        edits,
+                    );
+                }
                 if let Some(index) = self.rust().queue.iter().position(|q| q.input == input) {
                     self.commit_version(index, path, what, &notes);
                 }
@@ -1681,13 +1732,16 @@ impl qobject::Converter {
             }
             self.as_mut().drop_pending();
         }
+        let check = (!preview).then(|| self.qt_thread());
         self.run_edit(
             what.to_string(),
             Box::new(move |src, pw, out| {
                 let r = pdf2word_core::edit::apply_edits(src, pw, &edits, out, None)?;
-                let mut notes = r.notes;
-                notes.extend(quality_notes(src, out, pw, &edits));
-                Ok((1, notes))
+                // Applied edits are checked afterwards, without holding them up.
+                if let Some(qt) = check {
+                    spawn_quality_check(qt, src, out, pw.map(str::to_string), edits);
+                }
+                Ok((1, r.notes))
             }),
             preview.then_some(key),
         );

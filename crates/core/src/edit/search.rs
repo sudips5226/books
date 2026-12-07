@@ -312,6 +312,41 @@ fn skip_word(w: &str, text: &[char], s: usize, e: usize) -> bool {
     chunk.contains(['@', '/', '\\', '_']) || inner_dot
 }
 
+/// Whether the word at `s..e` of a paragraph ends (or starts) its run right
+/// against a raised or lowered run on the page, like "mc" in E = mc² or
+/// "H" in H₂O: part of a formula, not a word.
+fn touches_script(a: &super::Analysis, src: &[super::objects::Src], s: usize, e: usize) -> bool {
+    use super::objects::Src;
+    let script = |r: usize, other: usize, after: bool| {
+        let (g, o) = (&a.geoms[r], &a.geoms[other]);
+        if other == r || !g.horizontal || !o.horizontal || a.texts[other].trim().is_empty() {
+            return false;
+        }
+        let gap = if after {
+            o.left - g.right
+        } else {
+            g.left - o.right
+        };
+        let size = g.size.max(1.0);
+        let near = gap > -0.15 * size && gap < 0.35 * size;
+        let overlaps = o.top < g.bottom && o.bottom > g.top;
+        let shifted = o.size < 0.85 * g.size || (o.baseline - g.baseline).abs() > 0.15 * size;
+        near && overlaps && shifted
+    };
+    let end_of_run = match src.get(e.wrapping_sub(1)) {
+        Some(Src::Run(r, i)) if *i + 1 == a.texts[*r].chars().count() => Some(*r),
+        _ => None,
+    };
+    let start_of_run = match src.get(s) {
+        Some(Src::Run(r, 0)) => Some(*r),
+        _ => None,
+    };
+    (0..a.geoms.len()).any(|o| {
+        end_of_run.is_some_and(|r| script(r, o, true))
+            || start_of_run.is_some_and(|r| script(r, o, false))
+    })
+}
+
 /// Checks the spelling of the document (or one page, 0-based) against the
 /// installed Hunspell dictionaries for the language of each paragraph.
 /// Words in `ignore` (case ignored) are accepted.
@@ -350,7 +385,10 @@ pub fn spell_check(input: &Path, password: Option<&str>, page: Option<usize>, ig
             };
             let chars: Vec<char> = para.text.chars().collect();
             for (s, e, w) in words(&para.text) {
-                if skip_word(&w, &chars, s, e) || ignore.contains(&w.to_lowercase()) {
+                if skip_word(&w, &chars, s, e)
+                    || ignore.contains(&w.to_lowercase())
+                    || touches_script(a, &para.src, s, e)
+                {
                     continue;
                 }
                 let w_plain = w.replace('’', "'");

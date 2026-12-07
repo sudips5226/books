@@ -1001,6 +1001,56 @@ ApplicationWindow {
                         z: 16
                     }
 
+                    // A paragraph is edited in place too: its text, rewrapped at the
+                    // paragraph's width, over the paragraph; the rest of the page
+                    // shows the live preview (text moved down, flowed on).
+                    Rectangle {
+                        id: inPlacePara
+                        readonly property var t: window.editTarget || ({ x: 0, y: 0, w: 0, h: 0 })
+                        readonly property real k: editOverlay.height / (window.pageText.h || 792)
+                        readonly property real x0: (editor.boxLeft >= 0 ? editor.boxLeft : t.x) + (editor.fmt.indent || 0) / (window.pageText.w || 612)
+                        readonly property real x1: editor.boxRight >= 0 ? editor.boxRight : t.x + t.w
+                        visible: editor.visible && editor.para && !!window.editTarget
+                        x: editOverlay.x + x0 * editOverlay.width - 2
+                        y: editOverlay.y + (editor.boxTop >= 0 ? editor.boxTop : t.y) * editOverlay.height - 2
+                        width: Math.max(40, (x1 - x0) * editOverlay.width) + 4
+                        height: Math.max(t.h * editOverlay.height, paraField.contentHeight + 2) + 4
+                        z: 17
+                        color: "white"
+                        border.color: window.accent
+                        border.width: 1
+                        clip: true
+                        TextArea {
+                            id: paraField
+                            textFormat: TextEdit.RichText
+                            wrapMode: TextEdit.Wrap
+                            padding: 1
+                            background: null
+                            font.family: editor.baseFamily
+                            font.pixelSize: Math.max(4, editor.baseSize * inPlacePara.k)
+                            selectionColor: Qt.rgba(window.accent.r, window.accent.g, window.accent.b, 0.35)
+                            color: editor.baseColor
+                            font.bold: editor.baseBold
+                            font.italic: editor.baseItalic
+                            horizontalAlignment: {
+                                var al = editor.fmt.align || editor.item.align
+                                return al === "right" ? Text.AlignRight : al === "center" ? Text.AlignHCenter : al === "justify" ? Text.AlignJustify : Text.AlignLeft
+                            }
+                            onTextChanged: if (!editor.rendering) editor.syncPlain()
+                            Keys.onEscapePressed: window.closeEditor(true)
+                            Keys.onReturnPressed: (event) => {
+                                if (event.modifiers & Qt.ControlModifier) editor.apply(-1); else event.accepted = false
+                            }
+                            Keys.onPressed: (event) => {
+                                if (!(event.modifiers & Qt.ControlModifier)) return
+                                var key = event.key === Qt.Key_B ? "bold" : event.key === Qt.Key_I ? "italic" : event.key === Qt.Key_U ? "underline" : ""
+                                if (key) { editor.toggle(key); event.accepted = true }
+                            }
+                            anchors.fill: parent
+                            anchors.margins: 1
+                        }
+                    }
+
                     // A line is edited in place: caret and selection on the page, the
                     // new text drawn at once, and the real rendering shown through
                     // as soon as it matches what is typed.
@@ -1009,8 +1059,9 @@ ApplicationWindow {
                         readonly property var t: window.editTarget || ({ x: 0, y: 0, w: 0, h: 0 })
                         readonly property real k: editOverlay.height / (window.pageText.h || 792)
                         readonly property bool rendered: conv.previewing && editor.renderedKey === editor.key()
-                        visible: editor.visible && !editor.para && !!window.editTarget && !editor.item.outlined && !editor.item.rtl
-                        x: editOverlay.x + t.x * editOverlay.width - 2
+                        visible: editor.visible && !editor.para && !!window.editTarget
+                        // Right-to-left lines grow to the left from their right edge.
+                        x: editor.item.rtl ? editOverlay.x + (t.x + t.w) * editOverlay.width + 2 - width : editOverlay.x + t.x * editOverlay.width - 2
                         y: editOverlay.y + t.y * editOverlay.height - 2
                         width: Math.max(t.w * editOverlay.width, inPlaceInput.contentWidth) + 6
                         height: Math.max(t.h * editOverlay.height, inPlaceInput.contentHeight) + 4
@@ -1023,6 +1074,7 @@ ApplicationWindow {
                             anchors.fill: parent
                             anchors.leftMargin: 2
                             verticalAlignment: TextInput.AlignVCenter
+                            horizontalAlignment: editor.item.rtl ? TextInput.AlignRight : TextInput.AlignLeft
                             selectByMouse: true
                             font.family: window.familyOf(editor.item.font) || (editor.item.serif ? "serif" : "sans-serif")
                             font.pixelSize: Math.max(4, sizeBox.value * inPlace.k)
@@ -1065,9 +1117,12 @@ ApplicationWindow {
                         x: editOverlay.x + (editor.boxLeft >= 0 ? editor.boxLeft : t.x) * editOverlay.width
                         y: editOverlay.y + (editor.boxTop >= 0 ? editor.boxTop : t.y) * editOverlay.height
                         width: ((editor.boxRight >= 0 ? editor.boxRight : t.x + t.w) - (editor.boxLeft >= 0 ? editor.boxLeft : t.x)) * editOverlay.width
-                        height: t.h * editOverlay.height
+                        // The paragraph editor on the page grows as the text does;
+                        // the box and its handles follow it.
+                        height: inPlacePara.visible ? inPlacePara.height - 4 : t.h * editOverlay.height
                         Rectangle {
                             anchors.fill: parent
+                            visible: !inPlacePara.visible
                             color: "transparent"
                             border.color: window.accent
                             border.width: 1
@@ -1240,7 +1295,7 @@ ApplicationWindow {
                         readonly property bool para: window.paragraphMode
                         readonly property real tx: editOverlay.x + (window.editTarget ? window.editTarget.x * editOverlay.width : 0)
                         readonly property real ty: editOverlay.y + (window.editTarget ? window.editTarget.y * editOverlay.height : 0)
-                        readonly property real th: window.editTarget ? window.editTarget.h * editOverlay.height : 0
+                        readonly property real th: !window.editTarget ? 0 : para ? Math.max(window.editTarget.h * editOverlay.height, inPlacePara.height) : window.editTarget.h * editOverlay.height
                         width: Math.min(stage.width - 8, Math.max(editorColumn.implicitWidth + 2 * padding, para ? 480 : 420, (window.editTarget ? window.editTarget.w * editOverlay.width : 0) + 40))
                         x: Math.max(4, Math.min(tx - 10, stage.width - width - 4))
                         // Above the text when there is room, else below it.
@@ -1259,6 +1314,9 @@ ApplicationWindow {
                         property bool rendering: false
                         property bool baseBold: false
                         property bool baseItalic: false
+                        property real baseSize: 11
+                        property string baseFamily: ""
+                        property string baseColor: "#000000"
                         // Paragraph formatting from the panel (align, lineSpacing,
                         // indent, firstIndent, spaceBefore, spaceAfter, list).
                         property var fmt: ({})
@@ -1286,6 +1344,9 @@ ApplicationWindow {
                                 var first = t.items && t.items.length > 0 ? window.textItems[t.items[0]] : null
                                 baseBold = !!(first && first.bold)
                                 baseItalic = !!(first && first.italic)
+                                baseSize = first ? first.size : 11
+                                baseFamily = first ? (window.familyOf(first.font) || (first.serif ? "serif" : "sans-serif")) : "sans-serif"
+                                baseColor = first && first.color ? first.color : "#000000"
                                 paraSize.value = Math.round(first ? first.size : 11)
                                 plain = t.text
                                 var cs = []
@@ -1340,7 +1401,7 @@ ApplicationWindow {
                                 if (st.strike) deco.push("line-through")
                                 if (deco.length) css.push("text-decoration:" + deco.join(" "))
                                 if (st.color) css.push("color:" + st.color)
-                                if (st.size) css.push("font-size:" + Math.max(6, Math.min(28, st.size)) + "pt")
+                                if (st.size) css.push("font-size:" + Math.max(4, st.size * inPlacePara.k).toFixed(1) + "px")
                                 if (st.family) css.push("font-family:'" + st.family.replace(/'/g, "") + "'")
                                 if (st.script) css.push("vertical-align:" + st.script)
                                 if (st.spacing) css.push("letter-spacing:" + Math.round(st.spacing * 100) + "%")
@@ -1539,35 +1600,6 @@ ApplicationWindow {
                                 font.pointSize: 8
                                 color: "#d35400"
                                 text: "⚠ " + conv.glyphHint
-                            }
-                            ScrollView {
-                                id: paraScroll
-                                visible: editor.para
-                                Layout.fillWidth: true
-                                Layout.preferredWidth: 520
-                                Layout.preferredHeight: 130
-                                contentWidth: availableWidth
-                                TextArea {
-                                    id: paraField
-                                    textFormat: TextEdit.RichText
-                                    wrapMode: TextEdit.Wrap
-                                    font.bold: editor.baseBold
-                                    font.italic: editor.baseItalic
-                                    horizontalAlignment: {
-                                        var al = editor.fmt.align || editor.item.align
-                                        return al === "right" ? Text.AlignRight : al === "center" ? Text.AlignHCenter : al === "justify" ? Text.AlignJustify : Text.AlignLeft
-                                    }
-                                    onTextChanged: if (!editor.rendering) editor.syncPlain()
-                                    Keys.onEscapePressed: window.closeEditor(true)
-                                    Keys.onReturnPressed: (event) => {
-                                        if (event.modifiers & Qt.ControlModifier) editor.apply(-1); else event.accepted = false
-                                    }
-                                    Keys.onPressed: (event) => {
-                                        if (!(event.modifiers & Qt.ControlModifier)) return
-                                        var key = event.key === Qt.Key_B ? "bold" : event.key === Qt.Key_I ? "italic" : event.key === Qt.Key_U ? "underline" : ""
-                                        if (key) { editor.toggle(key); event.accepted = true }
-                                    }
-                                }
                             }
                             // Character formatting of a line.
                             Flow {
@@ -2647,7 +2679,16 @@ ApplicationWindow {
     Timer {
         running: window.inplaceDemo
         interval: 3500
-        onTriggered: { for (var i = 0; i < window.textItems.length; i++) if (window.textItems[i].text.indexOf("Revenue grew") === 0) { window.openEditor(i); break } }
+        onTriggered: {
+            // The "Revenue grew" line, or else the first right-to-left line.
+            var k = -1
+            for (var i = 0; i < window.textItems.length; i++) {
+                var it = window.textItems[i]
+                if (it.text.indexOf("Revenue grew") === 0) { k = i; break }
+                if (k < 0 && it.rtl) k = i
+            }
+            if (k >= 0) window.openEditor(k)
+        }
     }
     Timer {
         running: window.inplaceDemo
