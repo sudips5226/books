@@ -189,12 +189,17 @@ remembered for the next start. Conversions run in the background and can be
 cancelled.
 
 **Edit text** outlines the page's text. In **Lines** mode click a line: an
-editor opens next to it where the text, bold, italic, size and colour can be
-changed, with a live preview of the page; Enter applies, Tab applies and
+editor opens next to it where the text, bold, italic, underline,
+strike-through, superscript/subscript, size, font family, letter spacing,
+letter width and colour can be changed, with a live preview of the page; Enter applies, Tab applies and
 moves to the next line, Esc cancels. Drag a line to move it; Ctrl-click
 several lines and press Delete to remove them. In **Paragraphs** mode click a
-paragraph to rewrite it: it wraps over as many lines as it needs, and the
-text below moves down (or the paragraph gets smaller to fit); drag the
+paragraph to rewrite it in a rich-text editor: select words and make them
+bold, italic or underlined (Ctrl+B/I/U), struck through, raised or lowered,
+another size, font or colour, and set the paragraph's alignment, line
+spacing, indents, space before and after, or a list marker. It wraps over as
+many lines as it needs, and the text below moves down (or the paragraph gets
+smaller to fit); drag the
 handles on its sides to change the width it wraps in, or the one on top to
 move it. Click empty space to add text (several lines, any installed font,
 bold, italic, underline, strike-through, any colour), or drag a box there

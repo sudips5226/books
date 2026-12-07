@@ -1583,14 +1583,11 @@ impl qobject::Converter {
         let text = text.to_string();
         let st: Value = serde_json::from_str(&style.to_string()).unwrap_or(Value::Null);
         let page = self.page_index();
-        let color = st.get("color").and_then(Value::as_str).and_then(parse_color);
-        let change = StyleChange {
-            bold: st.get("bold").and_then(Value::as_bool).filter(|b| *b != item.bold),
-            italic: st.get("italic").and_then(Value::as_bool).filter(|b| *b != item.italic),
-            size: st.get("size").and_then(Value::as_f64).map(|v| v as f32).filter(|v| (*v - item.size).abs() > 0.05),
-            color: color.filter(|c| *c != item.color),
-            ..Default::default()
-        };
+        let mut change = parse_change(&st);
+        change.bold = change.bold.filter(|b| *b != item.bold);
+        change.italic = change.italic.filter(|b| *b != item.italic);
+        change.size = change.size.filter(|v| (*v - item.size).abs() > 0.05);
+        change.color = change.color.filter(|c| *c != item.color);
         if item.outlined {
             let family = if item.font.contains("(serif)") {
                 "serif"
