@@ -1980,3 +1980,51 @@ fn links_are_added_sent_elsewhere_and_removed() {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].target, LinkTarget::Uri("mailto:someone@example.com".into()));
 }
+
+#[test]
+fn page_numbers_bates_numbers_and_watermarks() {
+    use pdf2word_core::edit::{page_mark_edits, Bates, PageMarks, Watermark};
+    if !pdfium_available() {
+        return;
+    }
+    let input = two_pages(&make_pdf("marks1.pdf", LINES, 0), "marks.pdf");
+    let marks = PageMarks {
+        footer: ["".into(), "Page {page} of {pages}".into(), "".into()],
+        header: ["{file}".into(), "".into(), "{bates}".into()],
+        size: 10.0,
+        margin: 36.0,
+        bates: Some(Bates { prefix: "ABC".into(), suffix: String::new(), start: 7, digits: 6 }),
+        watermark: Some(Watermark { text: "DRAFT".into(), size: 90.0, color: [200, 0, 0], opacity: 0.3, angle: 45.0, behind: true }),
+        file_name: "report.pdf".into(),
+        ..Default::default()
+    };
+    let edits = page_mark_edits(2, &marks);
+    assert_eq!(edits.len(), 8);
+    let out = tmp("marks-out.pdf");
+    apply_edits(&input, None, &edits, &out, None).unwrap();
+    for (page, number, bates) in [(0, "Page 1 of 2", "ABC000007"), (1, "Page 2 of 2", "ABC000008")] {
+        let items = text_items(&out, None, page, None).unwrap();
+        let find = |t: &str| items.iter().find(|i| i.text.trim() == t).unwrap_or_else(|| panic!("{t} on page {page}: {:?}", texts(&items))).clone();
+        let footer = find(number);
+        assert!(((footer.x + footer.w / 2.0) - 0.5).abs() < 0.01 && ((footer.y + footer.h) - (1.0 - 36.0 / 792.0)).abs() < 0.01, "{footer:?}");
+        let b = find(bates);
+        assert!(((b.x + b.w) - (1.0 - 36.0 / 612.0)).abs() < 0.005 && b.y < 0.07, "{b:?}");
+        find("report.pdf");
+        // The page's own text is still there.
+        find("Hello world");
+    }
+    // The watermark is behind, see-through and marked as an artifact.
+    let content = page_content(&out);
+    assert!(content.trim_start().starts_with("/Artifact <</Type /Pagination>> BDC"), "{content}");
+    let p = page_pixel(&out, 0.5, 0.5);
+    assert!(p[0] > 230 && p[1] > 150 && p[1] < 235, "a light red: {p:?}");
+
+    // On a page shown turned, the footer is at the bottom of what is shown.
+    let turned = make_pdf("marks-rot.pdf", LINES, 90);
+    let marks = PageMarks { footer: ["".into(), "".into(), "Page {page}".into()], margin: 36.0, ..Default::default() };
+    let out = tmp("marks-rot-out.pdf");
+    apply_edits(&turned, None, &page_mark_edits(1, &marks), &out, None).unwrap();
+    let items = text_items(&out, None, 0, None).unwrap();
+    let f = items.iter().find(|i| i.text.trim() == "Page 1").unwrap_or_else(|| panic!("{:?}", texts(&items)));
+    assert!(((f.x + f.w) - (1.0 - 36.0 / 792.0)).abs() < 0.01 && ((f.y + f.h) - (1.0 - 36.0 / 612.0)).abs() < 0.01 && f.w > f.h, "{f:?}");
+}

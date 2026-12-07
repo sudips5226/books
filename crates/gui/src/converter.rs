@@ -381,6 +381,15 @@ pub mod qobject {
         #[cxx_name = "addLink"]
         fn add_link(self: Pin<&mut Converter>, x: f64, y: f64, w: f64, h: f64, target: &QString);
 
+        /// Adds headers, footers, page and Bates numbers and a watermark to
+        /// the pages. `spec`: JSON `{"header": [left, centre, right],
+        /// "footer": [...], "size", "margin", "color", "pages" ("1-3, 7"; empty
+        /// for all), "first", "bates": {"prefix", "suffix", "start", "digits"},
+        /// "watermark": {"text", "size", "color", "opacity", "angle", "behind"}}`.
+        #[qinvokable]
+        #[cxx_name = "addPageMarks"]
+        fn add_page_marks(self: Pin<&mut Converter>, spec: &QString);
+
         /// Sends link `annot` (its index among the page's annotations) to
         /// `target` (as for `addLink`), or removes it when `target` is empty.
         #[qinvokable]
@@ -2626,6 +2635,64 @@ impl qobject::Converter {
         let change = LinkChange::Add { x: x as f32, y: y as f32, w: w as f32, h: h as f32, target };
         let page = self.page_index();
         self.apply("Adding a link", vec![TextEdit::Link { page, change }], false);
+    }
+
+    pub fn add_page_marks(mut self: Pin<&mut Self>, spec: &QString) {
+        use pdf2word_core::edit::{page_mark_edits, Bates, PageMarks, Watermark};
+        let v: Value = serde_json::from_str(&spec.to_string()).unwrap_or(Value::Null);
+        let count = (*self.page_count()).max(0) as usize;
+        let three = |k: &str| {
+            let a = v.get(k).and_then(Value::as_array);
+            std::array::from_fn(|i| a.and_then(|a| a.get(i)).and_then(Value::as_str).unwrap_or("").to_string())
+        };
+        let num = |o: &Value, k: &str, d: f64| o.get(k).and_then(Value::as_f64).unwrap_or(d);
+        let colour = |o: &Value, d: [u8; 3]| o.get("color").and_then(Value::as_str).and_then(parse_color).unwrap_or(d);
+        let spec_pages = v.get("pages").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let pages = if spec_pages.is_empty() {
+            Vec::new()
+        } else {
+            match pdf2word_core::parse_page_range(&spec_pages, count) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.as_mut().set_status(QString::from(e.to_string().as_str()));
+                    return;
+                }
+            }
+        };
+        let bates = v.get("bates").filter(|b| b.is_object()).map(|b| Bates {
+            prefix: b.get("prefix").and_then(Value::as_str).unwrap_or("").to_string(),
+            suffix: b.get("suffix").and_then(Value::as_str).unwrap_or("").to_string(),
+            start: num(b, "start", 1.0).max(0.0) as u64,
+            digits: num(b, "digits", 6.0).clamp(0.0, 20.0) as usize,
+        });
+        let watermark = v.get("watermark").filter(|w| w.is_object()).map(|w| Watermark {
+            text: w.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
+            size: num(w, "size", 72.0) as f32,
+            color: colour(w, [200, 200, 200]),
+            opacity: num(w, "opacity", 0.3).clamp(0.0, 1.0) as f32,
+            angle: num(w, "angle", 45.0) as f32,
+            behind: w.get("behind").and_then(Value::as_bool).unwrap_or(true),
+        });
+        let input = PathBuf::from(self.input_path().to_string());
+        let marks = PageMarks {
+            header: three("header"),
+            footer: three("footer"),
+            size: num(&v, "size", 10.0) as f32,
+            color: colour(&v, [0, 0, 0]),
+            margin: num(&v, "margin", 28.0) as f32,
+            pages,
+            first_number: num(&v, "first", 1.0).max(1.0) as usize,
+            bates,
+            watermark,
+            file_name: input.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            ..Default::default()
+        };
+        let edits = page_mark_edits(count, &marks);
+        if edits.is_empty() {
+            self.as_mut().set_status(QString::from("Nothing to add"));
+            return;
+        }
+        self.apply("Adding headers and footers", edits, false);
     }
 
     pub fn set_link(mut self: Pin<&mut Self>, annot: i32, target: &QString) {

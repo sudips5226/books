@@ -693,6 +693,101 @@ ApplicationWindow {
             TextField { id: pagesField; Layout.fillWidth: true; onAccepted: extractDialog.accept() }
         }
     }
+    Dialog {
+        id: marksDialog
+        title: "Headers, footers and watermark"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 80, 560)
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        function spec() {
+            var s = {
+                header: [hLeft.text, hCentre.text, hRight.text],
+                footer: [fLeft.text, fCentre.text, fRight.text],
+                size: marksSize.value, margin: marksMargin.value,
+                pages: marksPages.text, first: marksFirst.value
+            }
+            if (batesOn.checked) {
+                // Bates numbers go bottom right unless placed elsewhere.
+                var all = s.header.concat(s.footer).join(" ")
+                if (all.indexOf("{bates}") < 0) {
+                    if (s.footer[2].trim().length === 0) s.footer[2] = "{bates}"
+                    else s.footer[2] += "  {bates}"
+                }
+                s.bates = { prefix: batesPrefix.text, suffix: batesSuffix.text, start: batesStart.value, digits: batesDigits.value }
+            }
+            if (wmText.text.trim().length > 0)
+                s.watermark = { text: wmText.text, size: wmSize.value, color: wmColor.currentValue, opacity: wmOpacity.value / 100, angle: wmAngle.value, behind: wmBehind.checked }
+            return JSON.stringify(s)
+        }
+        onAccepted: conv.addPageMarks(spec())
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 8
+            Label {
+                text: "Use {page}, {pages}, {bates}, {date} and {file} in the text."
+                opacity: 0.7
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            GridLayout {
+                columns: 4
+                Layout.fillWidth: true
+                Label { text: "" }
+                Label { text: "Left" }
+                Label { text: "Centre" }
+                Label { text: "Right" }
+                Label { text: "Header" }
+                TextField { id: hLeft; Layout.fillWidth: true }
+                TextField { id: hCentre; Layout.fillWidth: true }
+                TextField { id: hRight; Layout.fillWidth: true }
+                Label { text: "Footer" }
+                TextField { id: fLeft; Layout.fillWidth: true }
+                TextField { id: fCentre; Layout.fillWidth: true; placeholderText: "Page {page} of {pages}" }
+                TextField { id: fRight; Layout.fillWidth: true }
+            }
+            RowLayout {
+                Label { text: "Size" }
+                SpinBox { id: marksSize; from: 5; to: 36; value: 10; editable: true }
+                Label { text: "From the edge (pt)" }
+                SpinBox { id: marksMargin; from: 4; to: 144; value: 28; editable: true }
+            }
+            RowLayout {
+                Label { text: "Pages" }
+                TextField { id: marksPages; placeholderText: "all"; Layout.fillWidth: true }
+                Label { text: "First number" }
+                SpinBox { id: marksFirst; from: 1; to: 99999; value: 1; editable: true }
+            }
+            RowLayout {
+                CheckBox { id: batesOn; text: "Bates numbers"; ToolTip.visible: hovered; ToolTip.text: "Shown where you type {bates}, else bottom right" }
+                TextField { id: batesPrefix; placeholderText: "Prefix"; enabled: batesOn.checked; Layout.preferredWidth: 80 }
+                SpinBox { id: batesStart; from: 0; to: 999999999; value: 1; editable: true; enabled: batesOn.checked }
+                Label { text: "digits" }
+                SpinBox { id: batesDigits; from: 1; to: 12; value: 6; editable: true; enabled: batesOn.checked }
+                TextField { id: batesSuffix; placeholderText: "Suffix"; enabled: batesOn.checked; Layout.preferredWidth: 60 }
+            }
+            RowLayout {
+                Label { text: "Watermark" }
+                TextField { id: wmText; placeholderText: "e.g. DRAFT"; Layout.fillWidth: true }
+                ComboBox {
+                    id: wmColor
+                    textRole: "text"
+                    valueRole: "value"
+                    model: [{ text: "Grey", value: "#a0a0a0" }, { text: "Red", value: "#c00000" }, { text: "Blue", value: "#1f4e9c" }, { text: "Black", value: "#000000" }]
+                }
+            }
+            RowLayout {
+                enabled: wmText.text.trim().length > 0
+                Label { text: "Size" }
+                SpinBox { id: wmSize; from: 12; to: 300; value: 90; editable: true }
+                Label { text: "Angle" }
+                SpinBox { id: wmAngle; from: -90; to: 90; value: 45; editable: true }
+                Label { text: "Opacity %" }
+                SpinBox { id: wmOpacity; from: 5; to: 100; value: 30; editable: true }
+                CheckBox { id: wmBehind; text: "Behind text"; checked: true }
+            }
+        }
+    }
     FileDialog {
         id: extractFileDialog
         title: "Save the pages as"
@@ -2930,6 +3025,8 @@ ApplicationWindow {
                                 MenuItem { text: "Insert PDF after…"; onTriggered: insertPdfDialog.open() }
                                 MenuItem { text: "Delete page"; enabled: conv.pageCount > 1; onTriggered: conv.pageOp("delete") }
                                 MenuSeparator {}
+                                MenuItem { text: "Headers, footers and watermark…"; onTriggered: marksDialog.open() }
+                                MenuSeparator {}
                                 MenuItem { text: "Save pages as PDF…"; onTriggered: extractDialog.open() }
                                 MenuItem { text: "Split into files…"; onTriggered: splitDialog.open() }
                             }
@@ -3769,7 +3866,27 @@ ApplicationWindow {
             linkDialog.annot = l.annot; linkDialog.box = null; linkDialog.current = l.label; linkDialog.open()
         }
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add):/.test(conv.editDemo)
+    // "marks:WATERMARK" adds a page-number footer, a file-name header,
+    // Bates numbers and a watermark through the dialog.
+    Timer {
+        running: conv.editDemo.startsWith("marks:")
+        interval: 3500
+        onTriggered: {
+            marksDialog.open()
+            hLeft.text = "{file}"
+            fCentre.text = "Page {page} of {pages}"
+            batesOn.checked = true
+            batesPrefix.text = "ABC"
+            wmText.text = conv.editDemo.substring(6)
+            wmColor.currentIndex = 1
+        }
+    }
+    Timer {
+        running: conv.editDemo.startsWith("marks:")
+        interval: 5500
+        onTriggered: marksDialog.accept()
+    }
+    readonly property bool namedDemo: conv.editDemo === "ocr" || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks):/.test(conv.editDemo)
     Timer {
         running: window.richDemo
         interval: 4000

@@ -260,6 +260,11 @@ Links are outlined in blue with a 🔗 badge: click it to send the link
 elsewhere or remove it. Select lines or paragraphs and **Link…** makes them
 a link: type a page number, a web address (https:// is added) or an e-mail
 address.
+**Page ▾ → Headers, footers and watermark…** adds text at the left, centre
+or right of the top and bottom of every page (or of the pages listed), with
+`{page}`, `{pages}`, `{bates}`, `{date}` and `{file}` filled in, Bates numbers
+(prefix, start, digits, suffix; bottom right unless placed) and a big
+see-through watermark, behind the text or over it, at any angle.
 While a line is edited, characters its font lacks are named with the font
 that will show them. After each edit the page is compared with how it was, in the background so
 the next edit is not held up: if anything outside the edited text changed,
@@ -365,6 +370,14 @@ start and end of the line are kept as they were too.
   targets (`LinkTarget::Uri`, or `Page` with the spot on it, from /Dest or
   GoTo actions, named destinations included); `TextEdit::Link` adds one
   over a box, sends one elsewhere or removes it (the text stays).
+* **Headers, footers and watermarks.** `page_mark_edits()` turns a
+  `PageMarks` (three header and three footer texts with `{page}`, `{pages}`,
+  `{bates}`, `{date}` and `{file}`, the pages, the first number, `Bates`
+  numbers and a `Watermark`) into `TextEdit::Stamp`s: text placed from the
+  page's edges as it is shown (rotated pages too) or across its middle at
+  an angle and opacity, behind the content or over it, and marked as a
+  pagination artifact so it stays out of the tag structure and the reading
+  order.
 * **Outlined text** (letters converted to vector shapes, common in print and
   design exports) is recognised with Tesseract; editing removes the shapes of
   those letters and writes real text in an installed font of the recognised

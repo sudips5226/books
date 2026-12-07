@@ -422,6 +422,116 @@ pub enum TextEdit {
     InsertShape { page: usize, kind: ShapeKind, x: f32, y: f32, w: f32, h: f32, fill: Option<[u8; 3]>, stroke: Option<[u8; 3]>, line_width: f32 },
     /// Adds, retargets or removes a link ([`page_links`]).
     Link { page: usize, change: LinkChange },
+    /// Writes a header, footer or watermark ([`page_mark_edits`] makes them
+    /// for a whole document): one line of `text`, `margin` points from the
+    /// page's edges, turned `angle` degrees anticlockwise, see-through with
+    /// `opacity` < 1, behind the page's content or over it.
+    Stamp { page: usize, text: String, place: StampPlace, margin: f32, size: f32, color: [u8; 3], style: NewTextStyle, angle: f32, opacity: f32, behind: bool },
+}
+
+/// Where a stamp goes on the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StampPlace {
+    Header(Align),
+    Footer(Align),
+    /// The middle of the page (watermarks).
+    Center,
+}
+
+/// Headers, footers, page numbers, Bates numbers and a watermark for the
+/// pages of a document. Header and footer texts (left, centre, right) can
+/// hold `{page}`, `{pages}`, `{bates}`, `{date}` and `{file}`.
+#[derive(Clone, Debug, Default)]
+pub struct PageMarks {
+    pub header: [String; 3],
+    pub footer: [String; 3],
+    pub size: f32,
+    pub color: [u8; 3],
+    pub style: NewTextStyle,
+    /// Distance from the page's edges, in points.
+    pub margin: f32,
+    /// Pages to mark (from 0); empty for all.
+    pub pages: Vec<usize>,
+    /// The number `{page}` shows on the first marked page.
+    pub first_number: usize,
+    pub bates: Option<Bates>,
+    pub watermark: Option<Watermark>,
+    /// Replaces `{file}` (the document's name).
+    pub file_name: String,
+}
+
+/// Bates numbers: `prefix`, the number with at least `digits` digits
+/// (counting from `start` on the first marked page), `suffix`.
+#[derive(Clone, Debug, Default)]
+pub struct Bates {
+    pub prefix: String,
+    pub suffix: String,
+    pub start: u64,
+    pub digits: usize,
+}
+
+/// Big text across the middle of the page.
+#[derive(Clone, Debug)]
+pub struct Watermark {
+    pub text: String,
+    pub size: f32,
+    pub color: [u8; 3],
+    pub opacity: f32,
+    /// Degrees anticlockwise.
+    pub angle: f32,
+    /// Behind the page's content (else over it).
+    pub behind: bool,
+}
+
+/// The stamps that put `marks` on a document of `page_count` pages.
+pub fn page_mark_edits(page_count: usize, marks: &PageMarks) -> Vec<TextEdit> {
+    let pages: Vec<usize> = if marks.pages.is_empty() { (0..page_count).collect() } else { marks.pages.iter().copied().filter(|p| *p < page_count).collect() };
+    let date = chrono_free_date();
+    let mut out = Vec::new();
+    let size = if marks.size > 0.0 { marks.size } else { 10.0 };
+    let margin = if marks.margin > 0.0 { marks.margin } else { 28.0 };
+    for (k, page) in pages.iter().enumerate() {
+        let number = marks.first_number.max(1) + k;
+        let bates = marks.bates.as_ref().map(|b| format!("{}{:0width$}{}", b.prefix, b.start + k as u64, b.suffix, width = b.digits)).unwrap_or_default();
+        let fill = |t: &str| {
+            t.replace("{page}", &number.to_string())
+                .replace("{pages}", &(marks.first_number.max(1) + pages.len() - 1).to_string())
+                .replace("{bates}", &bates)
+                .replace("{date}", &date)
+                .replace("{file}", &marks.file_name)
+        };
+        let aligns = [Align::Left, Align::Center, Align::Right];
+        for (texts, header) in [(&marks.header, true), (&marks.footer, false)] {
+            for (t, align) in texts.iter().zip(aligns) {
+                if t.trim().is_empty() {
+                    continue;
+                }
+                let place = if header { StampPlace::Header(align) } else { StampPlace::Footer(align) };
+                out.push(TextEdit::Stamp { page: *page, text: fill(t), place, margin, size, color: marks.color, style: marks.style.clone(), angle: 0.0, opacity: 1.0, behind: false });
+            }
+        }
+        if let Some(w) = marks.watermark.as_ref().filter(|w| !w.text.trim().is_empty()) {
+            out.push(TextEdit::Stamp { page: *page, text: fill(&w.text), place: StampPlace::Center, margin, size: w.size, color: w.color, style: marks.style.clone(), angle: w.angle, opacity: w.opacity, behind: w.behind });
+        }
+    }
+    out
+}
+
+/// Today's date (year-month-day, UTC), without a date library.
+fn chrono_free_date() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    // Days since 1970-01-01 to a civil date (H. Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// A box on a page (fractions of the displayed page) that text flows through.
@@ -452,7 +562,8 @@ impl TextEdit {
             | TextEdit::Cell { page, .. }
             | TextEdit::Shape { page, .. }
             | TextEdit::InsertShape { page, .. }
-            | TextEdit::Link { page, .. } => *page,
+            | TextEdit::Link { page, .. }
+            | TextEdit::Stamp { page, .. } => *page,
             TextEdit::Story { frames, .. } => frames.first().map(|f| f.page).unwrap_or(0),
         }
     }
@@ -1509,6 +1620,9 @@ struct CPlan {
     res_dirty: bool,
     splices: Vec<(usize, usize, Out)>,
     appended: Vec<Out>,
+    /// Headers, footers and watermarks: (behind the page's content, graphics
+    /// state set first, the text). Drawn as pagination artifacts.
+    stamps: Vec<(bool, String, Out)>,
     /// Tagged PDF: the page's content belongs to the logical structure.
     tagged: bool,
     /// Next free marked-content id; ids given to pieces of split sequences
@@ -1689,6 +1803,7 @@ impl<'a, 'b> Session<'a, 'b> {
             res_dirty: false,
             splices: Vec::new(),
             appended: Vec::new(),
+            stamps: Vec::new(),
             tagged: false,
             next_mcid: 0,
             splits: Vec::new(),
@@ -1742,7 +1857,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 | TextEdit::Paragraph { objects, .. }
                 | TextEdit::StyledRun { objects, .. }
                 | TextEdit::Cell { objects, .. } => objects,
-                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } | TextEdit::Story { .. } | TextEdit::Shape { .. } | TextEdit::InsertShape { .. } | TextEdit::Link { .. } => &[],
+                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } | TextEdit::Story { .. } | TextEdit::Shape { .. } | TextEdit::InsertShape { .. } | TextEdit::Link { .. } | TextEdit::Stamp { .. } => &[],
             };
             for o in objects {
                 if !touched.insert(o.clone()) {
@@ -1785,6 +1900,9 @@ impl<'a, 'b> Session<'a, 'b> {
                 TextEdit::Shape { path, change, .. } => self.shape(&mut plan, &a, path, change)?,
                 TextEdit::InsertShape { kind, x, y, w, h, fill, stroke, line_width, .. } => self.insert_shape(&mut plan, &a, *kind, [*x, *y, *w, *h], *fill, *stroke, *line_width)?,
                 TextEdit::Link { change, .. } => links::apply(&mut self.doc, &self.page_ids, page, change)?,
+                TextEdit::Stamp { text, place, margin, size, color, style, angle, opacity, behind, .. } => {
+                    self.stamp(&mut plan, &a, text, *place, *margin, *size, *color, style, *angle, *opacity, *behind)?
+                }
                 TextEdit::AnnotationText { annot, text, .. } => {
                     let page_id = self.page_ids[page];
                     annots::set_text(&mut self.doc, &mut self.ctx, page, page_id, *annot, text, &mut self.pending_aps)?
@@ -2214,6 +2332,70 @@ impl<'a, 'b> Session<'a, 'b> {
             runs.push(SegRun { font: Some(RunFont::Fallback(fb)), size: sz, color: Some(color), tz, tm: Some(mk), items: pieces.into_iter().map(Item::Piece).collect(), deco, ..Default::default() });
         }
         plan.containers[c].appended.push(Out::Block(Segment { prefix: String::new(), reset: false, runs, resume: String::new(), moved: false }));
+        Ok(())
+    }
+
+    /// A header, footer or watermark: one line, placed, turned and faded.
+    #[allow(clippy::too_many_arguments)]
+    fn stamp(&mut self, plan: &mut PagePlan, a: &Analysis, text: &str, place: StampPlace, margin: f32, size: f32, color: [u8; 3], style: &NewTextStyle, angle: f32, opacity: f32, behind: bool) -> anyhow::Result<()> {
+        let text = text.replace(['\n', '\r'], " ");
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        let (dw, dh) = (a.tf.width() as f64, a.tf.height() as f64);
+        let (size, margin) = (size.max(1.0) as f64, margin.max(0.0) as f64);
+        let parts = self.new_text_parts(plan.page, style, size, &text)?;
+        let width: f64 = parts.iter().map(|p| p.2).sum();
+        // The anchor (display points), and where the line starts from it.
+        let (ax, ay, align) = match place {
+            StampPlace::Header(al) => (0.0, margin + 0.8 * size, al),
+            StampPlace::Footer(al) => (0.0, dh - margin, al),
+            StampPlace::Center => (dw / 2.0, dh / 2.0, Align::Center),
+        };
+        let ax = match (place, align) {
+            (StampPlace::Center, _) => ax,
+            (_, Align::Center) => dw / 2.0,
+            (_, Align::Right) => dw - margin,
+            _ => margin,
+        };
+        let s0 = match align {
+            Align::Center => -width / 2.0,
+            Align::Right => -width,
+            _ => 0.0,
+        };
+        // Watermarks sit with their middle on the anchor.
+        let t0 = if place == StampPlace::Center { -0.35 * size } else { 0.0 };
+        let th = (angle as f64).to_radians();
+        let (u, v) = ((th.cos(), -th.sin()), (-th.sin(), -th.cos()));
+        let user = |x: f64, y: f64| {
+            let p = a.tf.to_user(x as f32, y as f32);
+            (p.0 as f64, p.1 as f64)
+        };
+        let o = user(ax, ay);
+        let r = user(ax + u.0, ay + u.1);
+        let up = user(ax + v.0, ay + v.1);
+        let m: Mat = [r.0 - o.0, r.1 - o.1, up.0 - o.0, up.1 - o.1, o.0, o.1];
+        let mut runs = Vec::new();
+        let mut s = s0;
+        for (fb, pieces, adv, sz) in parts {
+            let mut mk = m;
+            mk[4] = o.0 + m[0] * s + m[2] * t0;
+            mk[5] = o.1 + m[1] * s + m[3] * t0;
+            s += adv;
+            runs.push(SegRun { font: Some(RunFont::Fallback(fb)), size: sz, color: Some(color), tm: Some(mk), items: pieces.into_iter().map(Item::Piece).collect(), ..Default::default() });
+        }
+        let c = self.container(plan, &a.po, &[])?;
+        let mut gs = String::new();
+        if opacity < 0.999 {
+            if self.pdfa1 {
+                bail!("PDF/A-1 files cannot have see-through watermarks");
+            }
+            let v = opacity.clamp(0.0, 1.0);
+            let id = self.doc.add_object(lopdf::dictionary! { "Type" => "ExtGState", "ca" => v, "CA" => v });
+            let name = plan.containers[c].resource_name(&self.doc, b"ExtGState", id);
+            gs = format!("{} gs ", write_name(&name));
+        }
+        plan.containers[c].stamps.push((behind, gs, Out::Block(Segment { prefix: String::new(), reset: false, runs, resume: String::new(), moved: false })));
         Ok(())
     }
 
@@ -3151,7 +3333,7 @@ impl<'a, 'b> Session<'a, 'b> {
             let mut order: Vec<usize> = (0..plan.containers.len()).collect();
             order.sort_by_key(|i| std::cmp::Reverse(plan.containers[*i].path.len()));
             for i in order {
-                let changed = !plan.containers[i].splices.is_empty() || !plan.containers[i].appended.is_empty();
+                let changed = !plan.containers[i].splices.is_empty() || !plan.containers[i].appended.is_empty() || !plan.containers[i].stamps.is_empty();
                 if !changed {
                     continue;
                 }
@@ -3382,8 +3564,20 @@ impl<'a, 'b> Session<'a, 'b> {
         splices.extend(extra);
         splices.sort_by_key(|s| s.0);
         let appended = std::mem::take(&mut cp.appended);
+        let stamps = std::mem::take(&mut cp.stamps);
         let mut out: Vec<u8> = Vec::with_capacity(cp.content.len() + 256);
-        let wrap = !appended.is_empty();
+        // Marks behind the page come first, each in its own graphics state.
+        let mut front = Vec::new();
+        for (behind, gs, o) in &stamps {
+            let text = self.render_out(cp, o)?;
+            let mark = format!("/Artifact <</Type /Pagination>> BDC q {gs}{text}Q EMC\n");
+            if *behind {
+                out.extend_from_slice(mark.as_bytes());
+            } else {
+                front.push(mark);
+            }
+        }
+        let wrap = !appended.is_empty() || !front.is_empty();
         let k = if wrap { 1 + (-cp.scan.min_depth).max(0) } else { 0 };
         for _ in 0..k {
             out.extend_from_slice(b"q\n");
@@ -3432,6 +3626,9 @@ impl<'a, 'b> Session<'a, 'b> {
                     _ => format!("/Artifact BMC {text} EMC\n"),
                 };
                 out.extend_from_slice(text.as_bytes());
+            }
+            for mark in &front {
+                out.extend_from_slice(mark.as_bytes());
             }
         }
         cp.content = content;
