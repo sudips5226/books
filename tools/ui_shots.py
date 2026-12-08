@@ -52,6 +52,8 @@ SCENES = [
      "a line of a scan rewritten in the picture, with the editor open on it"),
     ("scan-styles", "scanned.pdf", "scanedit:Text can be=>/bold,/heavy,/italic,/slanted,/red,/green,",
      "words of a scan replaced: each keeps the bold, italic or colour of the word it replaces"),
+    ("scan-signed", "signed.pdf", "scanedit:Thank you=>/28 February/1 March",
+     "a signed letter's line edited: the signature, the note and the stamp stay pictures, with no line to edit"),
 ]
 
 # A pixel counts as changed when a channel differs by more than this, and a

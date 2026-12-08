@@ -529,6 +529,40 @@ fn ocr_straightens_turned_and_skewed_scans() {
 }
 
 #[test]
+fn signatures_stamps_and_handwriting_stay_pictures() {
+    use pdf2word_core::model::RawPage;
+    use pdf2word_core::ocr::{process_scan, OcrEngine, OcrSettings};
+
+    if !pdfium_available() {
+        return;
+    }
+    let Ok(mut engine) = OcrEngine::new(OcrSettings::default()) else { return };
+    let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+    let doc = pdfium.load_pdf_from_file(&fixture("signed.pdf"), None).unwrap();
+    let page = doc.pages().get(0).unwrap();
+    let img = pdf2word_core::extract::render_page(&page, 300.0).unwrap();
+    let mut raw = RawPage { width: page.width().value, height: page.height().value, ..Default::default() };
+    let opts = pdf2word_core::extract::ExtractOptions { extract_images: true, ..Default::default() };
+    let rep = process_scan(&mut engine, &mut raw, img, 300.0, &opts, true).unwrap();
+    // The letter's text, all of it (a line read with a scrawl at its end
+    // too), and none of the pen strokes read as letters.
+    let text: String = raw.glyphs.iter().map(|g| g.ch).collect();
+    for want in ["BristolBS14QA", "Yourssincerely,", "JamesWhitfield,SalesDirector", "cc:Accountsdepartment"] {
+        assert!(text.contains(want), "{want} not in {text}");
+    }
+    assert!(!text.contains("avav") && !text.contains("vay"), "{text}");
+    assert!(rep.marks.len() >= 2, "{rep:?}");
+    // The signature, the margin note and the stamp are pictures, whole.
+    let pictured = |x: f32, y: f32| raw.images.iter().find(|im| im.bbox.contains_point(x, y)).map(|im| im.bbox);
+    let signature = pictured(130.0, 340.0).unwrap_or_else(|| panic!("no signature picture: {:?}", raw.images.iter().map(|i| i.bbox).collect::<Vec<_>>()));
+    assert!(signature.x0 < 80.0 && signature.x1 > 240.0, "{signature:?}");
+    assert!(pictured(450.0, 130.0).is_some(), "no picture of the note");
+    assert!(pictured(400.0, 355.0).is_some(), "no picture of the stamp");
+    // No ruling made of the signature's stroke.
+    assert!(!raw.rules.iter().any(|r| signature.contains(&r.bbox)), "{:?}", raw.rules);
+}
+
+#[test]
 fn parallel_ocr_with_automatic_language() {
     if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {
         return;

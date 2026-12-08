@@ -2556,6 +2556,27 @@ fn scanned_words_keep_their_own_style() {
 }
 
 #[test]
+fn signatures_are_not_text_on_scans() {
+    use pdf2word_core::edit::{make_searchable, SearchableOptions};
+    if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {
+        return;
+    }
+    // The lines to edit are the letter's, not the pen strokes'.
+    let input = fixture("signed.pdf");
+    let lines = scan_lines(&input, 0);
+    assert!(lines.iter().any(|l| l == "Bristol BS1 4QA"), "{lines:?}");
+    assert!(lines.iter().all(|l| !l.contains("avav") && !l.contains("vay")), "{lines:?}");
+    // Nor does the searchable layer hold them.
+    let out = tmp("signed-searchable.pdf");
+    let opts = SearchableOptions { language: "eng".into(), ..Default::default() };
+    make_searchable(&input, None, &out, &opts, None, &mut |_, _| {}).unwrap();
+    let all = texts(&text_items(&out, None, 0, None).unwrap()).join(" ");
+    assert!(all.contains("4QA") && all.contains("James Whitfield"), "{all}");
+    assert!(!all.contains("avav") && !all.contains("vay"), "{all}");
+    let _ = std::fs::remove_file(out);
+}
+
+#[test]
 fn scanned_fonts_are_named_by_their_shapes() {
     use pdf2word_core::scan;
     if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {

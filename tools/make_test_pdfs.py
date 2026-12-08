@@ -606,6 +606,83 @@ def scanned(src_pdf, path, workdir):
     c.save()
 
 
+def signed(path, workdir):
+    """A letter with a pen signature, a handwritten margin note and a red
+    rubber stamp: scanned, these stay pictures, not text."""
+    import math
+    import random
+    src = os.path.join(workdir, "signed-src.pdf")
+    c = canvas.Canvas(src, pagesize=A4)
+    w, h = A4
+    c.setFont("Times-Roman", 12)
+    y = h - 90
+    for line in ["Northwind Trading Ltd", "14 Harbour Street", "Bristol BS1 4QA", "", "3 March 2025", "",
+                 "Dear Ms Patel,", "",
+                 "Thank you for your order of 28 February. We confirm that the goods will be",
+                 "delivered to your warehouse on 12 March, and that the invoice will follow",
+                 "by post. Please do not hesitate to contact us with any questions.", "",
+                 "Yours sincerely,"]:
+        c.drawString(72, y, line)
+        y -= 17
+    # The signature: one stroke of loops in blue-black ink.
+    rnd = random.Random(7)
+    c.setStrokeColorRGB(0.08, 0.12, 0.45)
+    c.setLineWidth(1.6)
+    c.setLineCap(1)
+    c.setLineJoin(1)
+    p = c.beginPath()
+    x0, y0 = 80, y - 30
+    p.moveTo(x0, y0)
+    x = x0
+    for k in range(9):
+        a = rnd.uniform(10, 22)
+        p.curveTo(x + 4, y0 + a, x + 14, y0 + a, x + 12, y0 - 2)
+        p.curveTo(x + 10, y0 - rnd.uniform(4, 12), x + 16, y0 - 6, x + 19, y0 + 1)
+        x += 17
+    p.curveTo(x + 20, y0 + 10, x + 40, y0 - 8, x0 - 6, y0 - 14)
+    c.drawPath(p, stroke=1, fill=0)
+    c.setFillColorRGB(0, 0, 0)
+    c.setFont("Times-Roman", 12)
+    c.drawString(72, y - 62, "James Whitfield, Sales Director")
+    # A note in the margin, in pencil-grey loops.
+    c.setStrokeColorRGB(0.25, 0.25, 0.3)
+    c.setLineWidth(1.1)
+    for row in range(2):
+        p = c.beginPath()
+        bx, by = 400, h - 130 - row * 22
+        p.moveTo(bx, by)
+        for k in range(8):
+            t = rnd.uniform(6, 11)
+            p.curveTo(bx + 2, by + t, bx + 8, by + t, bx + 7, by)
+            p.curveTo(bx + 6, by - 3, bx + 10, by - 3, bx + 12, by + 1)
+            bx += 12
+        c.drawPath(p, stroke=1, fill=0)
+    # The stamp: a red frame, turned, with its words.
+    c.saveState()
+    c.translate(400, y - 40)
+    c.rotate(14)
+    c.setStrokeColorRGB(0.8, 0.1, 0.12)
+    c.setFillColorRGB(0.8, 0.1, 0.12)
+    c.setLineWidth(2.5)
+    c.roundRect(-70, -26, 140, 52, 6, stroke=1, fill=0)
+    c.setLineWidth(1)
+    c.roundRect(-65, -21, 130, 42, 4, stroke=1, fill=0)
+    c.setFont("Helvetica-Bold", 16)
+    c.drawCentredString(0, 2, "RECEIVED")
+    c.setFont("Helvetica-Bold", 9)
+    c.drawCentredString(0, -13, "05 MAR 2025")
+    c.restoreState()
+    c.setFillColorRGB(0, 0, 0)
+    c.setFont("Times-Roman", 12)
+    y -= 110
+    for line in ["Enclosure: delivery schedule", "cc: Accounts department"]:
+        c.drawString(72, y, line)
+        y -= 17
+    c.showPage()
+    c.save()
+    scanned(src, path, workdir)
+
+
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "."
     os.makedirs(out, exist_ok=True)
@@ -625,6 +702,7 @@ def main():
     annotated(os.path.join(out, "annotated.pdf"), out)
     rtl_office(os.path.join(out, "rtl-office.pdf"), out)
     scanned(os.path.join(out, "typography.pdf"), os.path.join(out, "typography-scan.pdf"), out)
+    signed(os.path.join(out, "signed.pdf"), out)
     print("written to", out)
 
 

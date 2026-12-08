@@ -29,7 +29,7 @@ layout and formatting of the original, including scanned pages through OCR.
 | Tables | ruled tables with merged cells (row/column spans), per-edge borders, cell shading; **booktabs tables** (horizontal rules only); whitespace-aligned tables (invoices, statements) with per-column alignment; a distinct first row repeats as **header row** on every page |
 | Graphics | embedded raster images (PNG/JPEG); **simple vector charts and diagrams as editable shapes and text boxes** (with the picture as fallback), other figures rasterised with their labels; background images/watermarks behind text; pictures with text flowing beside them; text inside pictures becomes their **alternative text** |
 | Pages | page size and orientation per page, margins derived from content, one section per page so pages stay aligned (or one continuous flow, see below) |
-| Scans | Tesseract OCR with per-letter boxes and baselines, **several pages recognised in parallel**; scans are **straightened** (skew) and **turned upright** (sideways or upside-down pages); the OCR **language is detected** from the document; **bold** (stroke width), **italic** (slant) and **font class** (serif / sans / monospace → Times New Roman / Arial / Courier New) from the letter shapes; colour, bullet repair, **table rulings and underlines recovered from pixels**, pictures cropped from the scan; PDFs that already carry an invisible OCR text layer reuse it; scanned PDFs can also be **made searchable** in place: an invisible text layer over the untouched scan, and **edited**: changed words are rewritten in the scanned picture, in the installed font that **looks most like the scan's** (measured from the letters' ink) |
+| Scans | Tesseract OCR with per-letter boxes and baselines, **several pages recognised in parallel**; scans are **straightened** (skew) and **turned upright** (sideways or upside-down pages); the OCR **language is detected** from the document; **bold** (stroke width), **italic** (slant) and **font class** (serif / sans / monospace → Times New Roman / Arial / Courier New) from the letter shapes; colour, bullet repair, **table rulings and underlines recovered from pixels**, pictures cropped from the scan; **signatures, handwriting and stamps stay pictures** (the scrawl OCR misreads as words is told from print and kept as it was scanned); PDFs that already carry an invisible OCR text layer reuse it; scanned PDFs can also be **made searchable** in place: an invisible text layer over the untouched scan, and **edited**: changed words are rewritten in the scanned picture, in the installed font that **looks most like the scan's** (measured from the letters' ink) |
 
 Three layout modes:
 
@@ -477,6 +477,17 @@ start and end of the line are kept as they were too.
   letters are repaired. The scan is not touched, and pages that already
   have text are left alone. `scan::image_pdf()` (and the `scan` example)
   makes a scan-like copy of a PDF to try it on.
+* **Signatures, handwriting and stamps.** OCR reads a pen's loops as
+  words ("avavavay") with very low confidence. `ocr::split_marks()` tells
+  them from print: a doubtful word joined, a word gap at a time along its
+  row, to a better read one is poorly read print and stays (a line read
+  with a scrawl at its end loses confidence too); one that is not, or is
+  far taller than the text, is a mark. Marks are left out of the
+  recognised words (`ScanReport::marks` holds their boxes): conversion
+  keeps them as pictures with all the ink round them (and makes no ruling
+  of a signature's stroke), the searchable layer holds no text for them,
+  and scan editing offers no line there. A stamp's turned words, which OCR
+  does not read, stay a picture as before.
 * **Editing scans.** `scanned_text()` recognises the lines of a scanned page
   with their exact box (`TextItem::scan`: baseline start, direction, and
   each word's place along it, with its own bold, italic and colour), font,
@@ -650,7 +661,8 @@ table joining and the DOCX writer. Integration tests
 * rotated and vertical text boxes;
 * equations (fractions, radicals, n-ary operators, scripts) and the matrix pictures;
 * OCR: table rulings from pixels, bold/italic/font class, a sideways and skewed scan
-  turned upright, and parallel OCR with automatic language.
+  turned upright, parallel OCR with automatic language, and a signed letter
+  (`signed.pdf`) whose signature, margin note and stamp stay pictures.
 
 Without PDFium (or Tesseract language data), those tests are skipped.
 
@@ -688,11 +700,12 @@ python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pill
 python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
 ```
 
-Eleven scenes open a fixture in the app off screen, run one of its demos
+Twelve scenes open a fixture in the app off screen, run one of its demos
 (opening a PDF, editing a line, find and replace, comments, headers and a
 watermark, a shape, the accessibility panel, comparing, a scan made
 searchable and searched, a line of a scan rewritten, words of a scan
-replaced in their own bold, italic and colour) and compare the
+replaced in their own bold, italic and colour, a line of a signed letter
+edited) and compare the
 window with `crates/gui/tests/screenshots`. A scene fails when more than
 0.2% of its pixels changed; the new pictures and the differences (in red)
 go to `eval/report/ui`, which CI uploads when the check fails. To look the
