@@ -2778,11 +2778,32 @@ impl<'a, 'b> Session<'a, 'b> {
         let filter = get(b"Filter").map(|f| format!("{f:?}")).unwrap_or_default();
         let space = get(b"ColorSpace").map(|f| format!("{f:?}")).unwrap_or_default();
         // Pictures with their own decoding are read as PDFium draws them.
-        let decoded = if bits == 1 || get(b"Decode").is_some() || space.contains("Indexed") || space.contains("Separation") || space.contains("DeviceN") {
+        let mut decoded = if bits == 1 || get(b"Decode").is_some() || space.contains("Indexed") || space.contains("Separation") || space.contains("DeviceN") {
             self.processed_image(page, path)?
         } else {
             self.decoded_image(page, path)?
         };
+        // PDFium draws a picture the size it has on the page, which can be
+        // a pixel or two off its own: written back, every pixel would move.
+        // Then the picture as stored is read, at its own size, the way up
+        // PDFium draws it (a 1-bit picture's black may be stored as 1).
+        let native = (get(b"Width").and_then(|o| o.as_i64().ok()).unwrap_or(0), get(b"Height").and_then(|o| o.as_i64().ok()).unwrap_or(0));
+        if (decoded.width() as i64, decoded.height() as i64) != native {
+            if let Ok(raw) = self.decoded_image(page, path) {
+                if (raw.width() as i64, raw.height() as i64) == native {
+                    let mean = |im: &image::DynamicImage| {
+                        let g = im.to_luma8();
+                        g.pixels().map(|p| p.0[0] as f64).sum::<f64>() / (g.len().max(1)) as f64
+                    };
+                    let (drawn, stored) = (mean(&decoded), mean(&raw));
+                    let mut raw = raw;
+                    if (drawn - (255.0 - stored)).abs() < (drawn - stored).abs() {
+                        raw.invert();
+                    }
+                    decoded = raw;
+                }
+            }
+        }
         let gray = bits == 1 || space.contains("Gray") || matches!(decoded.color(), image::ColorType::L8 | image::ColorType::L16 | image::ColorType::La8 | image::ColorType::La16);
         let mut rgb = decoded.to_rgb8();
         let (w, h) = (rgb.width() as f64, rgb.height() as f64);

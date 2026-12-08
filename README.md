@@ -662,7 +662,8 @@ table joining and the DOCX writer. Integration tests
 * equations (fractions, radicals, n-ary operators, scripts) and the matrix pictures;
 * OCR: table rulings from pixels, bold/italic/font class, a sideways and skewed scan
   turned upright, parallel OCR with automatic language, and a signed letter
-  (`signed.pdf`) whose signature, margin note and stamp stay pictures.
+  (`signed.pdf`) whose signature, margin note and stamp stay pictures;
+* edits on a 1-bit CCITT scan (`scanned-bw.pdf`) keep the picture at its stored size.
 
 Without PDFium (or Tesseract language data), those tests are skipped.
 
@@ -765,6 +766,41 @@ differently once the same font has been drawn as synthetic bold (the file is
 unchanged there; Poppler renders it identically), and `arabic-rotated` has
 runs whose characters PDFium attributes to the wrong text objects, so
 rewriting them is not reliable.
+
+### Scan quality
+
+`eval.py scans` makes scans of seven fixture pages the way a desk scanner
+would: printed at 200 dpi, turned a little, blurred, with paper grain, and
+saved as a JPEG picture or as a 1-bit (CCITT) picture. Each is made
+searchable, and the words of its text layer are counted against the page's
+real text (`recall`: the share of real words read; `precision`: the share of
+words read that are real). Then one word read on the page is replaced, with
+`--replace --check`, and the edit is scored and read back like the edit
+trials. The scans are made the same way on every run.
+
+```sh
+python3 tools/eval.py scans --bin target/release/pdf2word   # eval/report/scans.md
+python3 tools/eval.py compare-scans eval/report/scans.json eval/scan-baseline.json
+```
+
+| scan | recall | precision | edit |
+|---|---|---|---|
+| report (JPEG) | 0.992 | 0.989 | 100 |
+| report (1-bit) | 0.992 | 0.989 | 100 |
+| two columns | 1.000 | 1.000 | 100 |
+| invoice | 1.000 | 1.000 | 100 |
+| typography | 1.000 | 1.000 | 100 |
+| tables | 0.952 | 0.970 | 100 |
+| signed letter | 1.000 | 1.000 | 100 |
+
+The CI fails when a scan's recall or precision falls by more than 0.01 from
+`eval/scan-baseline.json`, or its edit no longer reads as meant. The report
+lists the words read that are not on the page: on `report` the pieces of the
+formulas (mc², H₂O), on `tables` superscript note numbers read together with
+the word before them. Measuring found one bug: PDFium gave the 1-bit picture
+back two pixels smaller than it is stored, so writing the edited picture
+resampled the whole page and the edit scored 0. Edits now work on the stored
+picture.
 
 ## Limitations
 

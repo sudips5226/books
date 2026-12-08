@@ -6,6 +6,8 @@
     python3 tools/eval.py compare eval/report/results.json eval/baseline.json
     python3 tools/eval.py edits --bin target/release/pdf2word    # edit trials
     python3 tools/eval.py compare-edits eval/report/edits.json eval/edit-baseline.json
+    python3 tools/eval.py scans --bin target/release/pdf2word    # scan quality
+    python3 tools/eval.py compare-scans eval/report/scans.json eval/scan-baseline.json
 
 For every document the PDF is converted, the DOCX is rendered back to PDF with
 LibreOffice, and both are compared:
@@ -407,6 +409,142 @@ def cmd_compare_edits(args):
         print("  REGRESSION", p)
     sys.exit(1 if problems else 0)
 
+# Scan quality: scan-like copies of fixtures whose text is known (rendered,
+# turned a little, blurred, with paper noise, saved as JPEG or 1-bit), then
+# made searchable (how much of the text OCR reads, and how little it
+# invents) and edited in the picture (one word replaced: how much else
+# changed, and whether the page then reads as meant).
+SCAN_CASES = [
+    # name, source, page, rotation (degrees), 1-bit
+    ("report", "report.pdf", 1, 0.5, False),
+    ("report-bw", "report.pdf", 1, -0.3, True),
+    ("twocol", "twocol.pdf", 1, -0.6, False),
+    ("invoice", "invoice.pdf", 1, 0.4, False),
+    ("typography", "typography.pdf", 1, 0.0, False),
+    ("tables", "tables.pdf", 1, 0.3, False),
+    # Already a scan: a letter with a signature, a pencil note and a stamp
+    # (none of which may become text).
+    ("signed", "signed.pdf", 1, None, False),
+]
+
+
+def make_scan(src, page, rotation, bilevel, out, workdir, seed):
+    """A scan-like PDF of one page of `src` (200 dpi), the same every time."""
+    from PIL import Image, ImageFilter
+    prefix = workdir / f"page-{seed}"
+    subprocess.run(["pdftoppm", "-r", "200", "-f", str(page), "-l", str(page), "-singlefile", "-png", str(src), str(prefix)], check=True)
+    img = Image.open(f"{prefix}.png").convert("RGB")
+    img = img.rotate(rotation, resample=Image.BICUBIC, fillcolor=(255, 255, 255))
+    img = img.filter(ImageFilter.GaussianBlur(0.6))
+    # Paper grain from a seeded tile, so every run scans alike.
+    import random
+    rnd = random.Random(seed)
+    tile = Image.new("L", (64, 64))
+    tile.putdata([max(0, min(255, int(rnd.gauss(128, 10)))) for _ in range(64 * 64)])
+    grain = Image.new("L", img.size)
+    for y in range(0, img.height, 64):
+        for x in range(0, img.width, 64):
+            grain.paste(tile, (x, y))
+    shade = Image.merge("RGB", (grain, grain, grain))
+    img = Image.blend(img, shade, 0.06)
+    img = img.point(lambda v: min(255, int(v * 1.06)))
+    if bilevel:
+        img.convert("L").point(lambda v: 255 if v > 150 else 0).convert("1").save(out, "PDF", resolution=200.0)
+    else:
+        img.save(out, "PDF", resolution=200.0, quality=72)
+
+
+def cmd_scans(args):
+    out = Path(args.out)
+    work = out / "scans"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    env = trial_env()
+    results = []
+    for seed, (name, source, page, rotation, bilevel) in enumerate(SCAN_CASES):
+        if args.only and args.only not in name:
+            continue
+        t0 = time.time()
+        src = FIXTURES / source
+        truth_file = EVAL / "scan-truth" / f"{name}.txt"
+        truth = truth_file.read_text() if truth_file.exists() else pdf_text(src, str(page))
+        if rotation is None:
+            scan = src
+        else:
+            scan = work / f"{name}.pdf"
+            make_scan(src, page, rotation, bilevel, scan, work, seed)
+        r = {"name": name}
+        # What OCR reads, through the searchable layer.
+        searchable = work / f"{name}-searchable.pdf"
+        p = subprocess.run([args.bin, "-q", "--searchable", "--lang", "eng", "-o", str(searchable), str(scan)], capture_output=True, text=True, timeout=600, env=env)
+        if p.returncode != 0:
+            r["error"] = (p.stderr.strip().splitlines() or ["--searchable failed"])[-1]
+            results.append(r)
+            print(f"{name:12} error: {r['error']}")
+            continue
+        read = pdf_text(searchable)
+        tw, rw = Counter(words(truth)), Counter(words(read))
+        common = sum((tw & rw).values())
+        r["recall"] = round(common / max(1, sum(tw.values())), 4)
+        r["precision"] = round(common / max(1, sum(rw.values())), 4)
+        r["invented"] = sorted((rw - tw).keys())[:20]
+        # One word replaced in the picture: a word read right, once, of a
+        # middling length (a longer replacement, so the words after it move).
+        once = [w for w in tw if tw[w] == 1 and rw[w] == 1 and w.isalpha() and 5 <= len(w) <= 12]
+        once.sort(key=lambda w: (abs(len(w) - 8), w))
+        if once:
+            old = next((m.group(0) for m in re.finditer(r"\w+", truth) if m.group(0).lower() == once[0]), once[0])
+            new = old + "ed" if not old.endswith("ed") else old[:-2] + "ing"
+            edited = work / f"{name}-edited.pdf"
+            p = subprocess.run([args.bin, "--replace", f"{old}={new}", "--whole-word", "--match-case", "--check", "--lang", "eng", "-o", str(edited), str(scan)],
+                               capture_output=True, text=True, timeout=600, env=env)
+            m = re.search(r"edit quality ([\d.]+)/100", p.stdout + p.stderr)
+            r["edit"] = f"{old} → {new}"
+            r["edit_score"] = float(m.group(1)) if m else 0.0
+            after = Counter(words(pdf_text(edited))) if edited.exists() else Counter()
+            r["edit_reads"] = after[new.lower()] >= 1 and after[old.lower()] == 0
+            if p.returncode != 0:
+                r["edit_error"] = (p.stderr.strip().splitlines() or ["--replace failed"])[-1]
+        results.append(r)
+        print(f"{name:12} recall {r['recall']:.3f}  precision {r['precision']:.3f}  edit {r.get('edit_score', '-')}"
+              f"{'' if r.get('edit_reads', True) else ' (does not read as meant)'}  {time.time() - t0:5.1f}s")
+    (out / "scans.json").write_text(json.dumps(results, indent=1, ensure_ascii=False))
+    md = ["# Scan quality", "", "| Scan | Words read | Words right | Edit | Score | Reads |", "|---|---|---|---|---|---|"]
+    for r in results:
+        md.append(f"| {r['name']} | {r.get('recall', '-')} | {r.get('precision', '-')} | {html.escape(r.get('edit', '-'))} | {r.get('edit_score', '-')} | {r.get('edit_reads', '-')} |")
+    md += ["", "Words read: share of the page's words OCR found. Words right: share of the words OCR gave that are on the page."]
+    for r in results:
+        if r.get("invented"):
+            md.append(f"* **{r['name']}** invented: {html.escape(', '.join(r['invented']))}")
+    (out / "scans.md").write_text("\n".join(md) + "\n")
+
+
+def cmd_compare_scans(args):
+    cur = {r["name"]: r for r in json.loads(Path(args.results).read_text())}
+    base = {r["name"]: r for r in json.loads(Path(args.baseline).read_text())}
+    problems, better = [], []
+    for k, b in base.items():
+        c = cur.get(k)
+        if c is None or "error" in c:
+            problems.append(f"{k}: {'not tried' if c is None else c['error']}")
+            continue
+        for key in ("recall", "precision"):
+            if c.get(key, 0) < b.get(key, 0) - args.tolerance:
+                problems.append(f"{k}: {key} {b[key]} → {c[key]}")
+            elif c.get(key, 0) > b.get(key, 0) + args.tolerance:
+                better.append(f"{k}: {key} {b[key]} → {c[key]}")
+        if "edit_score" in b:
+            if c.get("edit_score", 0) < b["edit_score"] - 0.5:
+                problems.append(f"{k}: edit score {b['edit_score']} → {c.get('edit_score')}")
+            if b.get("edit_reads") and not c.get("edit_reads"):
+                problems.append(f"{k}: the edit ({c.get('edit')}) no longer reads as meant")
+    print(f"{len(better)} better, {len(problems)} regressed")
+    for x in better:
+        print("  BETTER", x)
+    for x in problems:
+        print("  REGRESSION", x)
+    sys.exit(1 if problems else 0)
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -430,8 +568,17 @@ def main():
     ce.add_argument("results")
     ce.add_argument("baseline")
     ce.add_argument("--tolerance", type=float, default=0.5)
+    sc = sub.add_parser("scans")
+    sc.add_argument("--bin", default=str(ROOT / "target" / "release" / "pdf2word"))
+    sc.add_argument("--only")
+    sc.add_argument("--out", default=str(EVAL / "report"))
+    cs = sub.add_parser("compare-scans")
+    cs.add_argument("results")
+    cs.add_argument("baseline")
+    cs.add_argument("--tolerance", type=float, default=0.01)
     args = ap.parse_args()
-    {"fetch": cmd_fetch, "run": cmd_run, "compare": cmd_compare, "edits": cmd_edits, "compare-edits": cmd_compare_edits}[args.cmd](args)
+    {"fetch": cmd_fetch, "run": cmd_run, "compare": cmd_compare, "edits": cmd_edits, "compare-edits": cmd_compare_edits,
+     "scans": cmd_scans, "compare-scans": cmd_compare_scans}[args.cmd](args)
 
 
 if __name__ == "__main__":

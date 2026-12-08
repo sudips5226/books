@@ -606,6 +606,20 @@ def scanned(src_pdf, path, workdir):
     c.save()
 
 
+def scanned_bw(src_pdf, path, workdir):
+    """A black-and-white scan: one 1-bit picture (CCITT G4, as office
+    scanners make them), whose PDFium rendering can differ from its stored
+    size by a pixel or two."""
+    if not shutil.which("pdftoppm"):
+        print("pdftoppm not found; skipping scanned-bw.pdf")
+        return
+    from PIL import Image
+    prefix = os.path.join(workdir, "scan-bw")
+    subprocess.run(["pdftoppm", "-r", "200", "-f", "1", "-l", "1", "-singlefile", "-gray", "-png", src_pdf, prefix], check=True)
+    img = Image.open(prefix + ".png").convert("L")
+    img.point(lambda v: 255 if v > 150 else 0).convert("1").save(path, "PDF", resolution=200.0)
+
+
 def signed(path, workdir):
     """A letter with a pen signature, a handwritten margin note and a red
     rubber stamp: scanned, these stay pictures, not text."""
@@ -703,6 +717,7 @@ def main():
     rtl_office(os.path.join(out, "rtl-office.pdf"), out)
     scanned(os.path.join(out, "typography.pdf"), os.path.join(out, "typography-scan.pdf"), out)
     signed(os.path.join(out, "signed.pdf"), out)
+    scanned_bw(os.path.join(out, "report.pdf"), os.path.join(out, "scanned-bw.pdf"), out)
     print("written to", out)
 
 

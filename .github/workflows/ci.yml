@@ -100,6 +100,17 @@ jobs:
       - name: Compare the edit trials with the baseline
         if: always()
         run: python3 tools/eval.py compare-edits eval/report/edits.json eval/edit-baseline.json
+      # Scans: pages of the fixtures printed, tilted, blurred and saved as
+      # JPEG or 1-bit pictures, then made searchable (words read against the
+      # page's real text) and edited (see eval/scan-baseline.json).
+      - name: Scan quality
+        if: always()
+        env:
+          PDFIUM_DYNAMIC_LIB_PATH: ${{ github.workspace }}/pdfium
+        run: python3 -W ignore tools/eval.py scans --bin target/release/pdf2word
+      - name: Compare the scans with the baseline
+        if: always()
+        run: python3 tools/eval.py compare-scans eval/report/scans.json eval/scan-baseline.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

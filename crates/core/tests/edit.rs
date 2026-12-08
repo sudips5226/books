@@ -2737,3 +2737,32 @@ fn crooked_and_black_and_white_scans_are_edited() {
         let _ = std::fs::remove_file(f);
     }
 }
+
+#[test]
+fn black_and_white_scans_keep_their_picture() {
+    use pdf2word_core::edit::scan_replace;
+    if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {
+        return;
+    }
+    // A 1-bit CCITT scan: PDFium renders it a pixel or two smaller than it
+    // is stored, and the edit must not resample the whole page to that.
+    let input = fixture("scanned-bw.pdf");
+    let (edits, n, _) = scan_replace(&input, None, &[("Quarterly Business", "Yearly Business")], FindOptions::default(), &[], "eng", None).unwrap();
+    assert_eq!(n, vec![1]);
+    let out = tmp("scan-bw-replaced.pdf");
+    apply_edits(&input, None, &edits, &out, None).unwrap();
+    let after = scan_lines(&out, 0);
+    assert!(after.iter().any(|t| t.contains("Yearly Business Report")), "{after:?}");
+    // The page's picture keeps its stored size, and the rest of the page
+    // looks as it did.
+    let doc = Document::load(&out).unwrap();
+    let sizes: Vec<(i64, i64)> = doc
+        .objects
+        .values()
+        .filter_map(|o| o.as_stream().ok())
+        .filter(|s| s.dict.get(b"Subtype").and_then(|v| v.as_name()).ok() == Some(b"Image".as_slice()))
+        .map(|s| (s.dict.get(b"Width").unwrap().as_i64().unwrap(), s.dict.get(b"Height").unwrap().as_i64().unwrap()))
+        .collect();
+    assert!(sizes.contains(&(1654, 2339)), "{sizes:?}");
+    assert!(changed_outside(&input, &out, [0.0, 0.0, 1.0, 0.2], 60) < 0.002);
+}

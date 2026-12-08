@@ -1,0 +1,12 @@
+Northwind Trading Ltd
+14 Harbour Street
+Bristol BS1 4QA
+3 March 2025
+Dear Ms Patel,
+Thank you for your order of 28 February. We confirm that the goods will be
+delivered to your warehouse on 12 March, and that the invoice will follow
+by post. Please do not hesitate to contact us with any questions.
+Yours sincerely,
+James Whitfield, Sales Director
+Enclosure: delivery schedule
+cc: Accounts department
