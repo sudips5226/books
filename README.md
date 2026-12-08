@@ -585,6 +585,30 @@ Without PDFium (or Tesseract language data), those tests are skipped.
 `cargo run -p pdf2word-core --example dump_layout -- file.pdf [page]` prints
 the analysed layout tree (`DUMP_GLYPHS=1` adds glyphs, rules and rotated text).
 
+### Fuzzing
+
+Damaged PDFs must give errors, never panics. `pdf2word_core::robustness`
+damages a file the way real files are damaged and the way an attacker
+would (flipped bytes, cuts, odd numbers and names, references pointed at
+missing objects or at themselves, changed content-stream operators; half
+the cases work on a decompressed copy, whose content streams are text) and
+runs the library on it: information, text, links, comments, form fields,
+accessibility, search, a replacement and compaction, and in thorough cases
+also conversion, the edit trials, tagging and comparing. The test suite
+runs 96 fixed cases (`tests/robustness.rs`); for longer runs:
+
+```sh
+PDFIUM_DYNAMIC_LIB_PATH=./pdfium cargo run --release -p pdf2word-core --example fuzz -- --seconds 600 [--thorough] [file.pdf…]
+```
+
+Each case runs in a child process, so crashes, aborts and hangs (over
+`--timeout`, 120 s) are caught too, and the run reports how many calls
+still returned a result, which shows that the damaged files get past the
+first error. Failing cases are kept in `target/fuzz/failures` with what
+happened; cases come from `--seed`, so a run can be repeated. The Fuzz
+workflow runs it for 30 minutes every week (or by hand, for as long as
+asked) and uploads what fails.
+
 ### App screenshots
 
 ```sh

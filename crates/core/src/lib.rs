@@ -32,6 +32,7 @@ pub mod model;
 pub mod ocr;
 pub mod pages;
 pub mod reflow;
+pub mod robustness;
 pub mod scan;
 pub mod structure;
 
