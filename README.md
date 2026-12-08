@@ -319,10 +319,14 @@ scanned text** reads the page's lines, and a line is then edited like any
 other. Only the words that change are rewritten: their letters are taken
 out of the scanned picture (the paper's own shade and grain fill in where
 they were), the new words are written in their place in the line's size
-and ink colour, and when they are shorter the words after them close up,
-moved as scanned pixels. The editor names the font the letters look like
-(an installed one), which new words are written in. Find and replace works
-on scans the same way.
+and ink colour, and the words after them move as scanned pixels: up, when
+the new words are shorter, or on into the free space at the line's end
+(and a little closer together) when they are longer, so a formula or a
+superscript further along is never retyped. Each new word takes the style
+of the word it replaces: a word that was **bold**, *italic* or in red stays
+so. The editor names the font the letters look like (an installed one),
+which new words are written in. Find and replace works on scans the same
+way.
 
 ### Editing the text of a PDF
 
@@ -475,7 +479,8 @@ start and end of the line are kept as they were too.
   makes a scan-like copy of a PDF to try it on.
 * **Editing scans.** `scanned_text()` recognises the lines of a scanned page
   with their exact box (`TextItem::scan`: baseline start, direction, and
-  each word's place along it), font, bold, size and ink colour. The font
+  each word's place along it, with its own bold, italic and colour), font,
+  bold, size and ink colour. The font
   is named by the letters' shapes: each letter's ink is measured in the
   scan (its own blob of pixels, paired with the recognised letter when the
   word's blobs and letters agree), and the widths of the letters and the
@@ -489,12 +494,18 @@ start and end of the line are kept as they were too.
   words is taken out of the picture under them (also 1-bit and grey scans,
   kept in their format; the faint marks JPEG leaves round letters go too,
   and an OCR text layer over them is removed) and the new words are drawn
-  along the line, condensed a little if needed, or the rest of the line is
-  rewritten when they do not fit. Words after a shorter change move up as
-  pixels, with their text layer. `replace_matches()` and `match_edits()`
-  turn matches on a scan's OCR layer into such edits, and `scan_replace()`
-  finds and replaces on scans without one. Edited scans stay scans
-  (`PageText::scanned`).
+  along the line, each in the style of the word it replaces (word for
+  word; otherwise most of those replaced). Words after a shorter change
+  move up as pixels, with their text layer; after a longer one they move on
+  into the free space before the column's edge (`ScanBox::room`) and a
+  little closer together, each group of words with the gap after it (ink
+  OCR did not read there, a superscript, goes along), and letters reaching
+  out of the line's box move whole. Only when that is not enough are the
+  new words condensed a little, or the rest of the line rewritten.
+  `replace_matches()` and `match_edits()` turn matches on a scan's OCR layer
+  into such edits, and `scan_replace()` finds and replaces on scans without
+  one, several replacements at once (a line is read and rewritten once).
+  Edited scans stay scans (`PageText::scanned`).
 * **Tagged PDFs** keep their logical structure: text redrawn on its own is
   closed and reopened in its marked-content sequences, the pieces get
   marked-content ids that are added to the original structure element, a
@@ -588,7 +599,7 @@ document among the installed languages), `--ocr-dpi`, `--ocr-font`,
 `--password` and `--pdfium`. With `--replace OLD=NEW` (repeatable) the PDF's
 text is corrected and a PDF is written instead (default `<input>-edited.pdf`;
 on scanned pages the lines are recognised with `--lang` and the words are
-rewritten in the picture);
+rewritten in the picture, all the replacements in one pass);
 `--match-case` and `--whole-word` narrow the matches, `--regex` makes OLD a
 regular expression (NEW can use its groups as `$1`), `--check` compares the
 pages before and after each edit, and `--keep-history`
@@ -675,10 +686,11 @@ python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pill
 python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
 ```
 
-Ten scenes open a fixture in the app off screen, run one of its demos
+Eleven scenes open a fixture in the app off screen, run one of its demos
 (opening a PDF, editing a line, find and replace, comments, headers and a
 watermark, a shape, the accessibility panel, comparing, a scan made
-searchable and searched, a line of a scan rewritten) and compare the
+searchable and searched, a line of a scan rewritten, words of a scan
+replaced in their own bold, italic and colour) and compare the
 window with `crates/gui/tests/screenshots`. A scene fails when more than
 0.2% of its pixels changed; the new pictures and the differences (in red)
 go to `eval/report/ui`, which CI uploads when the check fails. To look the

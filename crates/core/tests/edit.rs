@@ -2520,6 +2520,42 @@ fn scanned_lines_are_rewritten_in_the_picture() {
 }
 
 #[test]
+fn scanned_words_keep_their_own_style() {
+    if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {
+        return;
+    }
+    let input = fixture("scanned.pdf");
+    let items = pdf2word_core::edit::scanned_text(&input, None, 0, "eng", None).unwrap();
+    let line = items.iter().find(|i| i.text.starts_with("Text can be")).unwrap_or_else(|| panic!("{:?}", texts(&items)));
+    let words = &line.scan.as_ref().unwrap().words;
+    let word = |t: &str| words.iter().find(|w| w.text == t).unwrap_or_else(|| panic!("{t} not in {words:?}"));
+    assert!(word("bold,").bold && !word("can").bold, "{words:?}");
+    assert!(word("italic,").italic && !word("can").italic, "{words:?}");
+    let red = word("red,").color.unwrap_or_else(|| panic!("{words:?}"));
+    assert!(red[0] > 150 && red[1] < 100, "{red:?}");
+    // Words written in their place take their style.
+    let out = tmp("scan-word-styles.pdf");
+    scan_edit(&input, &out, "Text can be", &line.text.replace("bold,", "heavy,").replace("italic,", "slanted,").replace("red,", "green,"));
+    let after = pdf2word_core::edit::scanned_text(&out, None, 0, "eng", None).unwrap();
+    let edited = after.iter().find(|i| i.text.starts_with("Text can be")).unwrap_or_else(|| panic!("{:?}", texts(&after)));
+    let words = &edited.scan.as_ref().unwrap().words;
+    let word = |t: &str| words.iter().find(|w| w.text == t).unwrap_or_else(|| panic!("{t} not in {words:?}"));
+    // Bold as written (OCR's stroke width tells new crisp bold letters from
+    // the scan's blurred regular ones only just).
+    let written = page_text(&out, None, 0, None).unwrap();
+    let drawn = |t: &str| written.items.iter().find(|i| !i.invisible && i.text.trim() == t).unwrap_or_else(|| panic!("{t} not in {:?}", texts(&written.items)));
+    assert!(drawn("heavy,").bold && !drawn("heavy,").italic, "{:?}", texts(&written.items));
+    assert!(drawn("slanted,").italic && !drawn("slanted,").bold, "{:?}", texts(&written.items));
+    // The longer words pushed the rest of the line on as scanned pixels
+    // (the formula further along is not retyped).
+    assert!(!written.items.iter().any(|i| !i.invisible && i.text.contains("underlined")), "{:?}", texts(&written.items));
+    assert!(word("slanted,").italic, "{words:?}");
+    assert!(word("green,").color.is_some_and(|c| c[0] > 150 && c[1] < 100), "{words:?}");
+    assert!(!word("can").bold && !word("can").italic, "{words:?}");
+    let _ = std::fs::remove_file(out);
+}
+
+#[test]
 fn scanned_fonts_are_named_by_their_shapes() {
     use pdf2word_core::scan;
     if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {
@@ -2594,21 +2630,24 @@ fn find_and_replace_rewrites_scans() {
     // A scan without a text layer, replaced twice: once a line is rewritten
     // the page has visible text, and it is still a scan.
     let opts = FindOptions::default();
-    let (edits, n, pages) = scan_replace(&input, None, "consolidation of two", "merger of", opts, &[], "eng", None).unwrap();
-    assert_eq!((n, pages), (1, vec![0]));
+    let (edits, n, pages) = scan_replace(&input, None, &[("consolidation of two", "merger of")], opts, &[], "eng", None).unwrap();
+    assert_eq!((n, pages), (vec![1], vec![0]));
     let once = tmp("scan-replaced-once.pdf");
     apply_edits(&input, None, &edits, &once, None).unwrap();
     assert!(page_text(&once, None, 0, None).unwrap().scanned);
-    let (edits, n, _) = scan_replace(&once, None, "12%", "15%", opts, &[], "eng", None).unwrap();
-    assert_eq!(n, 1);
+    let (edits, n, _) = scan_replace(&once, None, &[("12%", "15%")], opts, &[], "eng", None).unwrap();
+    assert_eq!(n, vec![1]);
     let twice = tmp("scan-replaced-twice.pdf");
     apply_edits(&once, None, &edits, &twice, None).unwrap();
     let after = scan_lines(&twice, 0);
     assert!(after.iter().any(|t| t.contains("merger of data centres")), "{after:?}");
     assert!(after.iter().any(|t| t.contains("grew by 15%")), "{after:?}");
     // A page that is not a scan is left to find_text.
-    let (_, n, pages) = scan_replace(&fixture("report.pdf"), None, "Revenue", "Income", opts, &[], "eng", None).unwrap();
-    assert_eq!((n, pages.len()), (0, 0));
+    let (_, n, pages) = scan_replace(&fixture("report.pdf"), None, &[("Revenue", "Income")], opts, &[], "eng", None).unwrap();
+    assert_eq!((n, pages.len()), (vec![0], 0));
+    // Replacements in one line make one edit of it.
+    let (edits, n, _) = scan_replace(&input, None, &[("bold,", "heavy,"), ("red,", "green,"), ("absent", "x")], opts, &[], "eng", None).unwrap();
+    assert_eq!((edits.len(), n), (1, vec![1, 1, 0]));
     for f in [searchable, out, once, twice] {
         let _ = std::fs::remove_file(f);
     }

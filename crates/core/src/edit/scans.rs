@@ -230,6 +230,9 @@ pub struct ScanBox {
     /// baseline (points from the line's start): an edit rewrites only the
     /// words that change.
     pub words: Vec<ScanWord>,
+    /// Free space after its end (points): words after a longer
+    /// replacement can move into it.
+    pub room: f32,
 }
 
 /// A word of a [`ScanBox`].
@@ -238,6 +241,11 @@ pub struct ScanWord {
     pub text: String,
     pub start: f32,
     pub end: f32,
+    /// Its letters' style, which words written in its place take.
+    pub bold: bool,
+    pub italic: bool,
+    /// Its colour when it is not the line's (a word in red).
+    pub color: Option<[u8; 3]>,
 }
 
 impl ScanBox {
@@ -444,8 +452,26 @@ pub fn scanned_text(input: &Path, password: Option<&str>, page: usize, language:
         let b = scan.to_original(line.x1, line.baseline, iw, ih);
         let (angle, width) = direction(a, b);
         let texts = line.texts();
-        let words = line.words.iter().zip(texts).map(|(w, text)| ScanWord { text, start: (w.bbox.x0 - line.x0) * scale, end: (w.bbox.x1 - line.x0) * scale }).collect();
-        let at = ScanBox { x: a.0 / iw, y: a.1 / ih, width: width * scale, ascent: (line.baseline - line.top) * scale, descent: (line.bottom - line.baseline) * scale, angle, words };
+        // Each word's own style: most of its letters'.
+        let word_style = |w: &crate::ocr::OcrWord| {
+            let mut counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+            for g in glyphs.iter().filter(|g| w.bbox.expand(0.5).contains_point(g.bbox.cx(), g.bbox.cy())) {
+                *counts.entry(g.style).or_default() += 1;
+            }
+            counts.into_iter().max_by_key(|(s, n)| (*n, usize::MAX - s)).and_then(|(s, _)| raw.styles.get(s)).cloned().unwrap_or_else(|| style.clone())
+        };
+        let differs = |a: &crate::model::Rgb, b: &crate::model::Rgb| (a.0 as i32 - b.0 as i32).abs() + (a.1 as i32 - b.1 as i32).abs() + (a.2 as i32 - b.2 as i32).abs() > 90;
+        let words = line
+            .words
+            .iter()
+            .zip(texts)
+            .map(|(w, text)| {
+                let ws = word_style(w);
+                let color = differs(&ws.color, &style.color).then_some([ws.color.0, ws.color.1, ws.color.2]);
+                ScanWord { text, start: (w.bbox.x0 - line.x0) * scale, end: (w.bbox.x1 - line.x0) * scale, bold: ws.bold, italic: ws.italic, color }
+            })
+            .collect();
+        let at = ScanBox { x: a.0 / iw, y: a.1 / ih, width: width * scale, ascent: (line.baseline - line.top) * scale, descent: (line.bottom - line.baseline) * scale, angle, words, room: 0.0 };
         // The box on the page, square to it.
         let corners = [(line.x0, line.top), (line.x1, line.top), (line.x1, line.bottom), (line.x0, line.bottom)].map(|(x, y)| scan.to_original(x, y, iw, ih));
         let (x0, x1) = (corners.iter().map(|c| c.0).fold(f32::MAX, f32::min), corners.iter().map(|c| c.0).fold(f32::MIN, f32::max));
@@ -491,6 +517,26 @@ pub fn scanned_text(input: &Path, password: Option<&str>, page: usize, language:
             scan: Some(at),
         });
     }
+    // The free space after each line: up to the edge of its column (the
+    // furthest end of the lines over and under it) and short of a line
+    // beside it.
+    let page_w = tf.width();
+    let boxes: Vec<(f32, f32, f32, f32, f32)> = items.iter().map(|i| (i.x, i.y, i.x + i.w, i.y + i.h, i.size)).collect();
+    for (k, item) in items.iter_mut().enumerate() {
+        let (x0, y0, x1, y1, size) = boxes[k];
+        let Some(at) = item.scan.as_mut() else { continue };
+        if at.angle.abs() > 2.0 {
+            continue;
+        }
+        let edge = boxes.iter().filter(|b| b.0 < x1 && b.2 > x0).map(|b| b.2).fold(x1, f32::max);
+        let beside = boxes
+            .iter()
+            .enumerate()
+            .filter(|(j, b)| *j != k && b.0 >= x1 - 0.002 && b.3.min(y1) - b.1.max(y0) > 0.3 * (b.3 - b.1).min(y1 - y0))
+            .map(|(_, b)| b.0 - size / page_w)
+            .fold(f32::MAX, f32::min);
+        at.room = ((edge.min(beside) - x1) * page_w).max(0.0);
+    }
     // The installed family closest to the letters of each line, judged
     // with the lines next to it in the same style (one line has few
     // letters); lines with too few take their style's on the page. With
@@ -529,7 +575,15 @@ pub fn scanned_text(input: &Path, password: Option<&str>, page: usize, language:
         if let Some((family, bold)) = best(&total).or_else(|| by_style.get(&keys[i]).cloned()) {
             items[i].font = super::fontmatch::family_name(&family);
             // The face that fits says whether the letters are bold (a page
-            // all in bold has no lighter letters to tell by).
+            // all in bold has no lighter letters to tell by); words that
+            // differ from the line still do.
+            if items[i].bold != bold {
+                if let Some(at) = items[i].scan.as_mut() {
+                    for w in &mut at.words {
+                        w.bold = !w.bold;
+                    }
+                }
+            }
             items[i].bold = bold;
         }
     }
@@ -655,12 +709,14 @@ fn ink_tone(rgb: &image::RgbImage, dpi: f32, r: &crate::model::Rect) -> Option<[
 /// Find and replace on the scanned pages of a PDF (`pages`, 0-based; all its
 /// scanned pages when empty): their lines are recognised ([`scanned_text`])
 /// and each line with a match becomes a [`TextEdit::ScanText`], which
-/// rewrites the changed words in the picture. Returns the edits, the number
-/// of matches and the scanned pages looked at. Other pages are left to
-/// [`super::find_text`].
-#[allow(clippy::too_many_arguments)]
-pub fn scan_replace(input: &Path, password: Option<&str>, query: &str, replacement: &str, opts: super::FindOptions, pages: &[usize], language: &str, pdfium_path: Option<&Path>) -> anyhow::Result<(Vec<super::TextEdit>, usize, Vec<usize>)> {
-    let finder = super::search::Finder::new(query, opts)?;
+/// rewrites the changed words in the picture. The `replacements` (find,
+/// replace with) apply one after the other to each line's text, so a line
+/// is read and rewritten once for all of them. Returns the edits, the
+/// number of matches of each replacement and the scanned pages looked at.
+/// Other pages are left to [`super::find_text`].
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn scan_replace(input: &Path, password: Option<&str>, replacements: &[(&str, &str)], opts: super::FindOptions, pages: &[usize], language: &str, pdfium_path: Option<&Path>) -> anyhow::Result<(Vec<super::TextEdit>, Vec<usize>, Vec<usize>)> {
+    let finders = replacements.iter().map(|(q, r)| Ok((super::search::Finder::new(q, opts)?, *r))).collect::<anyhow::Result<Vec<_>>>()?;
     // Pages with a picture over half of them, a quick first look; the
     // editable text then tells which are scans.
     let pictured: Vec<usize> = {
@@ -677,7 +733,7 @@ pub fn scan_replace(input: &Path, password: Option<&str>, query: &str, replaceme
             })
             .collect()
     };
-    let (mut edits, mut found, mut scanned) = (Vec::new(), 0, Vec::new());
+    let (mut edits, mut found, mut scanned) = (Vec::new(), vec![0; replacements.len()], Vec::new());
     for page in pictured {
         if !super::page_text(input, password, page, pdfium_path)?.scanned {
             continue;
@@ -685,19 +741,26 @@ pub fn scan_replace(input: &Path, password: Option<&str>, query: &str, replaceme
         scanned.push(page);
         for line in scanned_text(input, password, page, language, pdfium_path)? {
             let Some(at) = line.scan.clone() else { continue };
-            let hits = finder.find(&line.text);
-            if hits.is_empty() {
+            let mut text = line.text.clone();
+            for (k, (finder, replacement)) in finders.iter().enumerate() {
+                let hits = finder.find(&text);
+                if hits.is_empty() {
+                    continue;
+                }
+                found[k] += hits.len();
+                let chars: Vec<char> = text.chars().collect();
+                let (mut out, mut last) = (String::new(), 0);
+                for (s, e, groups) in &hits {
+                    out.extend(&chars[last..*s]);
+                    out.push_str(&super::search::expand(replacement, groups));
+                    last = *e;
+                }
+                out.extend(&chars[last..]);
+                text = out;
+            }
+            if text == line.text {
                 continue;
             }
-            found += hits.len();
-            let chars: Vec<char> = line.text.chars().collect();
-            let (mut text, mut last) = (String::new(), 0);
-            for (s, e, groups) in &hits {
-                text.extend(&chars[last..*s]);
-                text.push_str(&super::search::expand(replacement, groups));
-                last = *e;
-            }
-            text.extend(&chars[last..]);
             // The installed family named for the scan (or its class).
             let family = line.font.as_str();
             let style = super::NewTextStyle { family: family.into(), bold: line.bold, italic: line.italic, ..Default::default() };

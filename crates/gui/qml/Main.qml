@@ -4958,7 +4958,8 @@ ApplicationWindow {
         }
     }
     // "scanedit:FIND=>NEW": recognises the scanned page, rewrites the line
-    // with FIND in it as NEW, then opens the editor on it.
+    // with FIND in it as NEW, then opens the editor on it. NEW written as
+    // "/A/B/C/D" replaces A with B and C with D in the line instead.
     readonly property bool scanEditDemo: conv.editDemo.startsWith("scanedit:")
     property string scanDemoOld: ""
     function scanDemoLine() {
@@ -4979,7 +4980,13 @@ ApplicationWindow {
             var i = window.scanDemoLine()
             if (conv.ocrBusy || i < 0 || window.scanDemoOld !== "") return
             window.scanDemoOld = window.textItems[i].text
-            conv.editRun(i, conv.editDemo.substring(9).split("=>")[1], true, "{}")
+            var text = conv.editDemo.substring(9).split("=>")[1]
+            if (text.startsWith("/")) {
+                var parts = text.substring(1).split("/")
+                text = window.scanDemoOld
+                for (var k = 0; k + 1 < parts.length; k += 2) text = text.replace(parts[k], parts[k + 1])
+            }
+            conv.editRun(i, text, true, "{}")
         }
         // The page is recognised again after the edit: the editor opens on
         // the new line once it is there.

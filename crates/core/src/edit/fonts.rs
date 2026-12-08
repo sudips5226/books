@@ -808,8 +808,9 @@ pub(crate) fn fallback_text(
 fn ps_name(face: &ttf_parser::Face) -> String {
     face.names()
         .into_iter()
-        .find(|n| n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME)
-        .and_then(|n| n.to_string())
+        .filter(|n| n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME)
+        // The first record may be one not in Unicode (Mac Roman): the next.
+        .find_map(|n| n.to_string())
         .or_else(|| crate::metrics::face_families(face).into_iter().next())
         .unwrap_or_else(|| "Font".into())
         .chars()

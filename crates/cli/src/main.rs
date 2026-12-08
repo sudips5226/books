@@ -279,22 +279,41 @@ fn pdf_tools(args: &Args) -> anyhow::Result<()> {
     std::fs::create_dir_all(&tmp)?;
     let mut current = input.clone();
     let mut total = 0;
-    for (i, pair) in args.replace.iter().enumerate() {
+    let mut pairs = Vec::new();
+    for pair in &args.replace {
         let Some((old, new)) = pair.split_once('=') else { bail!("--replace expects OLD=NEW, got '{pair}'") };
-        let next = tmp.join(format!("step{i}.pdf"));
-        let opts = pdf2word_core::edit::FindOptions { match_case: args.match_case, whole_word: args.whole_word, regex: args.regex };
         if old.is_empty() {
             bail!("--replace: nothing to find in '{pair}'");
         }
-        // Scanned pages: their lines are recognised and the changed words
-        // rewritten in the picture (finding in an OCR layer would only change
-        // the invisible text).
-        let (scan_edits, in_scans, scanned) = pdf2word_core::edit::scan_replace(&current, pw, old, new, opts, &[], &args.lang, args.pdfium.as_deref())?;
+        pairs.push((old, new));
+    }
+    let opts = pdf2word_core::edit::FindOptions { match_case: args.match_case, whole_word: args.whole_word, regex: args.regex };
+    // Scanned pages first, all the replacements at once: their lines are
+    // recognised and the changed words rewritten in the picture, each line
+    // once (finding in an OCR layer would only change the invisible text).
+    let (scanned, in_scans) = if pairs.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let (edits, in_scans, scanned) = pdf2word_core::edit::scan_replace(&current, pw, &pairs, opts, &[], &args.lang, args.pdfium.as_deref())?;
+        if !edits.is_empty() {
+            let next = tmp.join("scans.pdf");
+            let report = pdf2word_core::edit::apply_edits(&current, pw, &edits, &next, args.pdfium.as_deref())?;
+            for note in report.notes {
+                log::warn!("{note}");
+            }
+            if args.check {
+                check(&current, &next, pw, &edits, args, "scanned pages")?;
+            }
+            current = next;
+        }
+        (scanned, in_scans)
+    };
+    for (i, (old, new)) in pairs.iter().copied().enumerate() {
+        let next = tmp.join(format!("step{i}.pdf"));
         let matches: Vec<_> = pdf2word_core::edit::find_text(&current, pw, old, opts, args.pdfium.as_deref())?.into_iter().filter(|m| !scanned.contains(&m.page)).collect();
-        let n = matches.len() + in_scans;
-        if n > 0 {
-            let mut edits = if matches.is_empty() { Vec::new() } else { pdf2word_core::edit::match_edits(&current, pw, &matches, new, &Default::default(), args.pdfium.as_deref())? };
-            edits.extend(scan_edits);
+        let n = matches.len() + in_scans[i];
+        if !matches.is_empty() {
+            let edits = pdf2word_core::edit::match_edits(&current, pw, &matches, new, &Default::default(), args.pdfium.as_deref())?;
             let report = pdf2word_core::edit::apply_edits(&current, pw, &edits, &next, args.pdfium.as_deref())?;
             for note in report.notes {
                 log::warn!("{note}");
@@ -307,7 +326,7 @@ fn pdf_tools(args: &Args) -> anyhow::Result<()> {
             log::info!("'{old}' → '{new}': {n} occurrence(s) replaced");
         }
         total += n;
-        if n > 0 {
+        if !matches.is_empty() {
             current = next;
         }
     }
