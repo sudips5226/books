@@ -230,13 +230,13 @@ pub fn load_pdfium(explicit: Option<&Path>) -> anyhow::Result<Pdfium> {
             continue;
         }
         match Pdfium::bind_to_library(c) {
-            Ok(b) => return Ok(Pdfium::new(b)),
+            Ok(b) => return Ok(new_pdfium(b)),
             Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => return Ok(Pdfium::default()),
             Err(e) => errors.push(format!("{}: {e}", c.display())),
         }
     }
     match Pdfium::bind_to_system_library() {
-        Ok(b) => Ok(Pdfium::new(b)),
+        Ok(b) => Ok(new_pdfium(b)),
         Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => Ok(Pdfium::default()),
         Err(e) => {
             errors.push(format!("system library: {e}"));
@@ -246,6 +246,35 @@ pub fn load_pdfium(explicit: Option<&Path>) -> anyhow::Result<Pdfium> {
                 errors.join("; ")
             ))
         }
+    }
+}
+
+/// Seconds since 1970 (UTC): the time written into edited PDFs (comment and
+/// modification dates, `{date}` in headers) and kept with each version.
+/// `SOURCE_DATE_EPOCH` fixes it, so the output of tests and builds can be
+/// reproduced.
+pub(crate) fn unix_now() -> u64 {
+    if let Some(t) = std::env::var("SOURCE_DATE_EPOCH").ok().and_then(|v| v.trim().parse().ok()) {
+        return t;
+    }
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Starts PDFium. With `PDF2WORD_FONT_DIRS` set (folders separated like
+/// PATH), PDFium looks for the fonts a PDF does not embed in those folders
+/// only, as the installed-font search does, so pages render the same on
+/// every machine with those folders.
+fn new_pdfium(bindings: Box<dyn PdfiumLibraryBindings>) -> Pdfium {
+    let dirs: Vec<String> = std::env::var_os("PDF2WORD_FONT_DIRS")
+        .map(|v| std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    if dirs.is_empty() {
+        return Pdfium::new(bindings);
+    }
+    let paths: Vec<&str> = dirs.iter().map(String::as_str).collect();
+    match PdfiumLibraryConfig::new().set_user_font_paths(&paths) {
+        Ok(config) => Pdfium::new_with_config(bindings, config),
+        Err(_) => Pdfium::new(bindings),
     }
 }
 

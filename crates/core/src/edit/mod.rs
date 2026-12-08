@@ -529,7 +529,7 @@ pub fn page_mark_edits(page_count: usize, marks: &PageMarks) -> Vec<TextEdit> {
 
 /// Today's date (year-month-day, UTC), without a date library.
 fn chrono_free_date() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let secs = crate::unix_now();
     let days = (secs / 86_400) as i64;
     // Days since 1970-01-01 to a civil date (H. Hinnant's algorithm).
     let z = days + 719_468;

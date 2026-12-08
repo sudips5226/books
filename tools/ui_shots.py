@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Screenshot tests for the desktop app.
+
+    python3 tools/ui_shots.py check  --bin target/release/pdf2word-gui
+    python3 tools/ui_shots.py update --bin target/release/pdf2word-gui
+
+Each scene opens a fixture in the app (off screen, with the app's demo hooks
+PDF2WORD_EDIT_DEMO and PDF2WORD_SCREENSHOT), lets the demo run and saves the
+window. `check` compares the pictures with crates/gui/tests/screenshots and
+fails when one differs in more than a few pixels; the differences are saved
+next to the new pictures (in --out) with the changed pixels in red.
+`update` writes the new pictures as the references.
+
+To be the same on every machine the app only sees a fixed set of fonts (the
+same folders as the edit trials, for the window through fontconfig and for
+the pages through PDF2WORD_FONT_DIRS), a fixed date (SOURCE_DATE_EPOCH) and
+an empty home folder in a fixed place, so the paths it shows are the same. The references were made
+on Ubuntu 24.04 with Qt 6.4 and those font packages, as in CI.
+"""
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from PIL import Image, ImageChops
+
+ROOT = Path(__file__).resolve().parent.parent
+REFS = ROOT / "crates/gui/tests/screenshots"
+FIXTURES = ROOT / "crates/core/tests/fixtures"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from eval import TRIAL_FONT_DIRS  # noqa: E402
+
+# Where the app runs: a fixed place, so the paths in the window are the same.
+WORK = Path("/tmp/pdf2word-ui")
+
+# name, fixture, demo (PDF2WORD_EDIT_DEMO), what it shows
+SCENES = [
+    ("start", "report.pdf", "", "a PDF opened, with the conversion settings"),
+    ("edit-text", "report.pdf", "text", "a line replaced and the text editor open on another"),
+    ("find", "report.pdf", "find:Revenue", "find and replace with its matches marked"),
+    ("comment", "report.pdf", "comment:Check these figures", "comments: a note, marked text and the list"),
+    ("marks", "report.pdf", "marks:DRAFT", "header, footer and watermark"),
+    ("shape", "report.pdf", "shape:", "a shape drawn and selected"),
+    ("access", "report.pdf", "access", "the accessibility panel after Add tags"),
+    ("compare", "report.pdf", "compare:{old}", "comparing with an older version"),
+]
+
+# A pixel counts as changed when a channel differs by more than this, and a
+# scene fails when more than this share of its pixels changed (a text
+# cursor caught mid-blink is well under it).
+PIXEL_TOLERANCE = 40
+SHARE_TOLERANCE = 0.002
+
+
+def fontconfig(work):
+    conf = work / "fonts.conf"
+    dirs = "\n".join(f"  <dir>{d}</dir>" for d in TRIAL_FONT_DIRS)
+    conf.write_text(f"""<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+{dirs}
+  <cachedir>{work / "fc-cache"}</cachedir>
+  <include ignore_missing="yes">/etc/fonts/conf.d</include>
+</fontconfig>
+""")
+    return conf
+
+
+def environment(work, pdfium):
+    home = work / "home"
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "QT_", "PDF2WORD_"))}
+    env.update({
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_DATA_HOME": str(home / ".local/share"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "XDG_RUNTIME_DIR": str(work / "run"),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "TZ": "UTC",
+        # The dates the app writes and shows (comments, headers).
+        "SOURCE_DATE_EPOCH": "1767225600",  # 2026-01-01 00:00 UTC
+        "QT_QPA_PLATFORM": "offscreen",
+        "QT_SCALE_FACTOR": "1",
+        "FONTCONFIG_FILE": str(fontconfig(work)),
+        "PDF2WORD_FONT_DIRS": os.pathsep.join(TRIAL_FONT_DIRS),
+        "PDFIUM_DYNAMIC_LIB_PATH": str(pdfium),
+    })
+    return env
+
+
+def older_version(cli, env, work):
+    """A copy of report.pdf with a few words changed, for the compare scene."""
+    old = work / "files" / "report-older.pdf"
+    subprocess.run([str(cli), str(FIXTURES / "report.pdf"), "-q", "--replace", "Revenue=Income", "--replace",
+                    "Executive=Short", "-o", str(old)], env=env, check=True, capture_output=True)
+    return old
+
+
+def shoot(app, cli, pdfium, out):
+    """Runs every scene and returns {name: picture path}."""
+    shutil.rmtree(WORK, ignore_errors=True)
+    for d in ("home/.config", "home/.local/share", "home/.cache", "run", "files", "fc-cache"):
+        (WORK / d).mkdir(parents=True, exist_ok=True)
+    os.chmod(WORK / "run", 0o700)
+    env = environment(WORK, pdfium)
+    old = older_version(cli, env, WORK)
+    out.mkdir(parents=True, exist_ok=True)
+    shots = {}
+    for name, fixture, demo, _ in SCENES:
+        # Each scene starts from an empty home, so nothing carries over.
+        shutil.rmtree(WORK / "home", ignore_errors=True)
+        for d in ("home/.config", "home/.local/share", "home/.cache"):
+            (WORK / d).mkdir(parents=True, exist_ok=True)
+        pdf = WORK / "files" / f"{name}.pdf"
+        shutil.copy(FIXTURES / fixture, pdf)
+        shot = out / f"{name}.png"
+        shot.unlink(missing_ok=True)
+        e = dict(env, PDF2WORD_SCREENSHOT=str(shot), PDF2WORD_EDIT_DEMO=demo.replace("{old}", str(old)))
+        t0 = time.time()
+        p = subprocess.run([str(app), str(pdf)], env=e, capture_output=True, text=True, timeout=120)
+        if not shot.exists():
+            sys.exit(f"{name}: no screenshot (exit {p.returncode})\n{p.stderr[-2000:]}")
+        errors = [l for l in p.stderr.splitlines() if "qml" in l.lower() and ("error" in l.lower() or "warning" in l.lower())]
+        for l in errors:
+            print(f"  {name}: {l}")
+        print(f"{name:12} {time.time() - t0:5.1f}s")
+        shots[name] = shot
+    return shots
+
+
+def compare(new, ref, diff_path):
+    """The share of pixels that changed; saves a picture of them if any did."""
+    a, b = Image.open(new).convert("RGB"), Image.open(ref).convert("RGB")
+    if a.size != b.size:
+        return 1.0
+    d = ImageChops.difference(a, b).convert("L").point(lambda v: 255 if v > PIXEL_TOLERANCE // 3 else 0)
+    # convert("L") averages the channels; a change of PIXEL_TOLERANCE in one
+    # channel is about a third of that in the average.
+    changed = d.histogram()[255]
+    share = changed / (a.size[0] * a.size[1])
+    if changed:
+        grey = b.convert("L").convert("RGB").point(lambda v: 128 + v // 2)
+        red = Image.new("RGB", a.size, (230, 30, 30))
+        Image.composite(red, grey, d).save(diff_path)
+    return share
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=["check", "update"])
+    ap.add_argument("--bin", default=str(ROOT / "target/release/pdf2word-gui"), help="the app")
+    ap.add_argument("--cli", default=None, help="the command-line tool (default: next to the app)")
+    ap.add_argument("--pdfium", default=os.environ.get("PDFIUM_DYNAMIC_LIB_PATH", str(ROOT / "pdfium")))
+    ap.add_argument("--out", default=str(ROOT / "eval/report/ui"), help="where the new pictures go")
+    args = ap.parse_args()
+    app = Path(args.bin).resolve()
+    cli = Path(args.cli).resolve() if args.cli else app.with_name("pdf2word")
+    shots = shoot(app, cli, Path(args.pdfium).resolve(), Path(args.out))
+    if args.command == "update":
+        REFS.mkdir(parents=True, exist_ok=True)
+        for name, shot in shots.items():
+            shutil.copy(shot, REFS / f"{name}.png")
+        print(f"{len(shots)} references written to {REFS}")
+        return
+    failed = []
+    for name, shot in shots.items():
+        ref = REFS / f"{name}.png"
+        if not ref.exists():
+            failed.append(f"{name}: no reference (run update)")
+            continue
+        share = compare(shot, ref, shot.with_name(f"{name}-diff.png"))
+        status = "ok" if share <= SHARE_TOLERANCE else "DIFFERS"
+        print(f"{name:12} {share * 100:6.3f}% of pixels changed  {status}")
+        if share > SHARE_TOLERANCE:
+            failed.append(f"{name}: {share * 100:.2f}% of pixels changed (see {shot.with_name(name + '-diff.png')})")
+    if failed:
+        print("\n" + "\n".join(failed))
+        sys.exit(1)
+    print(f"all {len(shots)} scenes match")
+
+
+if __name__ == "__main__":
+    main()

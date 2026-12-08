@@ -38,7 +38,7 @@ pub struct Step {
 }
 
 fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    crate::unix_now()
 }
 
 /// The versions of one PDF. (A clone describes the same files: change

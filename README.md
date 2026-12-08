@@ -585,6 +585,26 @@ Without PDFium (or Tesseract language data), those tests are skipped.
 `cargo run -p pdf2word-core --example dump_layout -- file.pdf [page]` prints
 the analysed layout tree (`DUMP_GLYPHS=1` adds glyphs, rules and rotated text).
 
+### App screenshots
+
+```sh
+python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pillow
+python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
+```
+
+Eight scenes open a fixture in the app off screen, run one of its demos
+(opening a PDF, editing a line, find and replace, comments, headers and a
+watermark, a shape, the accessibility panel, comparing) and compare the
+window with `crates/gui/tests/screenshots`. A scene fails when more than
+0.2% of its pixels changed; the new pictures and the differences (in red)
+go to `eval/report/ui`, which CI uploads when the check fails. To look the
+same on every machine the app sees only the edit trials' font folders
+(fontconfig for the window, `PDF2WORD_FONT_DIRS` for the pages), a fixed
+date (`SOURCE_DATE_EPOCH`, which fixes every date the program writes) and an
+empty home folder under `/tmp/pdf2word-ui`. The references come from Ubuntu
+24.04 with its Qt 6.4 and the packages the CI's Linux job installs; on
+other systems use `update` to make your own.
+
 ### Conversion quality
 
 `tools/eval.py` measures conversion quality on real PDFs (`eval/corpus.json`
