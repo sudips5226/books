@@ -21,6 +21,24 @@ struct Rev {
     /// Bytes appended to the version before it, or (`whole`) the version itself.
     file: PathBuf,
     whole: bool,
+    /// What the edit was ("Replacing text" …), and when (seconds since 1970).
+    label: String,
+    time: u64,
+}
+
+/// One version in the history, for showing it ([`History::steps`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    /// What the edit was.
+    pub label: String,
+    /// When it was made (seconds since 1970; 0 when not known).
+    pub time: u64,
+    /// Applied (else undone, and can be redone).
+    pub done: bool,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// The versions of one PDF. (A clone describes the same files: change
@@ -79,11 +97,13 @@ impl History {
         let text = std::fs::read_to_string(dir.join("history.txt")).ok()?;
         let mut h = History::new(base, dir);
         for line in text.lines() {
+            // kind, id, length, delta/whole, file[, time, label]
             let f: Vec<&str> = line.split('\t').collect();
-            if f.len() != 5 {
+            if f.len() != 5 && f.len() != 7 {
                 continue;
             }
-            let rev = Rev { id: f[1].parse().ok()?, len: f[2].parse().ok()?, whole: f[3] == "whole", file: dir.join(f[4]) };
+            let (time, label) = if f.len() == 7 { (f[5].parse().unwrap_or(0), f[6].to_string()) } else { (0, String::new()) };
+            let rev = Rev { id: f[1].parse().ok()?, len: f[2].parse().ok()?, whole: f[3] == "whole", file: dir.join(f[4]), label, time };
             if !rev.file.is_file() {
                 return None;
             }
@@ -118,7 +138,8 @@ impl History {
         for (kind, list) in [("done", &self.done), ("undone", &self.undone)] {
             for r in list {
                 let name = r.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                s.push_str(&format!("{kind}\t{}\t{}\t{}\t{name}\n", r.id, r.len, if r.whole { "whole" } else { "delta" }));
+                let label: String = r.label.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+                s.push_str(&format!("{kind}\t{}\t{}\t{}\t{name}\t{}\t{label}\n", r.id, r.len, if r.whole { "whole" } else { "delta" }, r.time));
             }
         }
         std::fs::write(self.dir.join("history.txt"), s)?;
@@ -148,6 +169,11 @@ impl History {
     /// Makes `pdf` (an edit of the current version) the current version; the
     /// file is moved into the history. Undone versions are dropped.
     pub fn commit(&mut self, pdf: &Path) -> anyhow::Result<PathBuf> {
+        self.commit_labelled(pdf, "")
+    }
+
+    /// Like [`History::commit`], saying what the edit was (for [`History::steps`]).
+    pub fn commit_labelled(&mut self, pdf: &Path, label: &str) -> anyhow::Result<PathBuf> {
         std::fs::create_dir_all(&self.dir).with_context(|| format!("cannot create {}", self.dir.display()))?;
         let prev = self.current();
         let len = std::fs::metadata(pdf)?.len();
@@ -158,11 +184,11 @@ impl History {
             let mut out = File::create(&file)?;
             append_from(pdf, std::fs::metadata(&prev)?.len(), &mut out)?;
             out.flush()?;
-            Rev { id, len, file, whole: false }
+            Rev { id, len, file, whole: false, label: label.to_string(), time: now() }
         } else {
             let file = self.dir.join(format!("r{id}.pdf"));
             std::fs::copy(pdf, &file)?;
-            Rev { id, len, file, whole: true }
+            Rev { id, len, file, whole: true, label: label.to_string(), time: now() }
         };
         for r in self.undone.drain(..) {
             let _ = std::fs::remove_file(&r.file);
@@ -202,6 +228,41 @@ impl History {
         }
         self.save()?;
         Ok(Some(self.current()))
+    }
+
+    /// The versions, oldest first: the applied ones, then the undone ones in
+    /// the order they would be redone.
+    pub fn steps(&self) -> Vec<Step> {
+        let step = |r: &Rev, done| Step { label: r.label.clone(), time: r.time, done };
+        self.done.iter().map(|r| step(r, true)).chain(self.undone.iter().rev().map(|r| step(r, false))).collect()
+    }
+
+    /// Goes to the version with `applied` edits applied (0: the original),
+    /// undoing or redoing as many as it takes, in one step. Returns the PDF
+    /// as it is then.
+    pub fn go_to(&mut self, applied: usize) -> anyhow::Result<PathBuf> {
+        let total = self.done.len() + self.undone.len();
+        if applied > total {
+            bail!("there are only {total} versions");
+        }
+        if applied == self.done.len() {
+            return Ok(self.current());
+        }
+        let (done, undone) = (self.done.clone(), self.undone.clone());
+        while self.done.len() > applied {
+            let r = self.done.pop().unwrap();
+            self.undone.push(r);
+        }
+        while self.done.len() < applied {
+            let r = self.undone.pop().unwrap();
+            self.done.push(r);
+        }
+        if let Err(e) = self.rebuild() {
+            (self.done, self.undone) = (done, undone);
+            return Err(e);
+        }
+        self.save()?;
+        Ok(self.current())
     }
 
     /// Removes every version and its files.
@@ -328,6 +389,29 @@ mod tests {
         assert_eq!(again.redo_count(), 0);
         again.clear();
         assert_eq!(again.current(), base);
+
+        // Labelled steps, and jumps to any of them.
+        let mut h = History::new(&base, &d.join("steps"));
+        let mut versions = vec![std::fs::read(&base).unwrap()];
+        for (i, label) in ["Bold", "Delete", "Insert"].iter().enumerate() {
+            let mut next = versions.last().unwrap().clone();
+            next.extend_from_slice(label.as_bytes());
+            let p = d.join(format!("s{i}.pdf"));
+            std::fs::write(&p, &next).unwrap();
+            h.commit_labelled(&p, label).unwrap();
+            versions.push(next);
+        }
+        let cur = h.go_to(1).unwrap();
+        assert_eq!(std::fs::read(&cur).unwrap(), versions[1]);
+        let labels: Vec<(String, bool)> = h.steps().into_iter().map(|s| (s.label, s.done)).collect();
+        assert_eq!(labels, vec![("Bold".into(), true), ("Delete".into(), false), ("Insert".into(), false)]);
+        assert_eq!(std::fs::read(h.go_to(3).unwrap()).unwrap(), versions[3]);
+        assert_eq!(h.go_to(0).unwrap(), base);
+        assert!(h.go_to(4).is_err());
+        // Labels and times are kept on disk.
+        let again = History::load(&base, &d.join("steps")).unwrap();
+        assert_eq!(again.steps().iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), ["Bold", "Delete", "Insert"]);
+        assert!(again.steps()[0].time > 0);
         assert!(std::fs::read_dir(&hist).unwrap().next().is_none(), "files left behind");
     }
 

@@ -26,8 +26,130 @@ ApplicationWindow {
     readonly property var images: pageText.images || []
     // Dragging on the page draws a box that is redacted.
     property bool redactMode: false
+    // Drawn shapes: shown and editable in shape mode; `drawShape` is the kind
+    // the next drag draws ("" for none), with these colours and width.
+    property bool shapeMode: false
+    property string drawShape: ""
+    // Click the page to put a sticky note there.
+    property bool noteMode: false
+    readonly property var comments: pageText.comments || []
+    // What screen readers get from the file (read when the panel opens).
+    readonly property var access: JSON.parse(conv.accessJson)
+    property int accessSel: -1
+    readonly property var accessRoleColors: ({ "H": "#7b3fbf", "P": "#4a78b0", "Figure": "#d9822b", "Formula": "#d9822b", "Caption": "#8a8a3a", "TH": "#2e8b57", "TD": "#3fa36b", "LI": "#1f9e9e", "LBody": "#1f9e9e", "Lbl": "#1f9e9e" })
+    function accessColor(role) {
+        if (/^H[1-6]?$/.test(role)) return accessRoleColors["H"]
+        return accessRoleColors[role] || "#777777"
+    }
+    // The tags read as blocks on this page, in reading order, with their box here.
+    readonly property var accessBlocks: {
+        var out = []
+        var els = access.elements || []
+        for (var i = 0; i < els.length; i++) {
+            var e = els[i]
+            if (!e.block) continue
+            for (var k = 0; k < e.boxes.length; k++)
+                if (e.boxes[k][0] === conv.previewPage) {
+                    out.push({ id: e.id, role: e.role, tag: e.tag, text: e.text, alt: e.alt, box: e.boxes[k].slice(1), n: out.length + 1 })
+                    break
+                }
+        }
+        return out
+    }
+    function accessChange(list) { conv.changeAccess(JSON.stringify(list)) }
+
+    // The last comparison with another PDF (or the file as opened).
+    readonly property var comparison: JSON.parse(conv.compareJson)
+    readonly property bool comparing: comparison.count !== undefined
+    readonly property var compareColors: ({ "added": "#2e9d4f", "removed": "#d0393b", "changed": "#e69b00", "moved": "#7b61ff", "graphics": "#2a7de1", "page added": "#2e9d4f", "page removed": "#d0393b" })
+    // Every change, with the page of the newer file to show it on.
+    readonly property var compareRows: {
+        var rows = []
+        if (!comparing) return rows
+        var last = 1
+        for (var i = 0; i < comparison.pages.length; i++) {
+            var p = comparison.pages[i]
+            if (p.new > 0) last = p.new
+            var label = p.new > 0 ? (p.old > 0 && p.old !== p.new ? "Page " + p.new + " (was " + p.old + ")" : p.old > 0 ? "Page " + p.new : "Page " + p.new + " (new)") : "Old page " + p.old + " (removed)"
+            for (var k = 0; k < p.changes.length; k++)
+                rows.push({ section: label, page: Math.min(last, Math.max(1, conv.pageCount)), change: p.changes[k] })
+        }
+        return rows
+    }
+    // The changes shown on this page.
+    readonly property var compareHere: {
+        if (!comparing) return []
+        for (var i = 0; i < comparison.pages.length; i++)
+            if (comparison.pages[i].new === conv.previewPage) return comparison.pages[i].changes
+        return []
+    }
+    function changeText(c) {
+        var q = function (t) { return "“" + (t.length > 120 ? t.substring(0, 120) + "…" : t) + "”" }
+        if (c.kind === "added") return "Added " + q(c.new)
+        if (c.kind === "removed") return "Removed " + q(c.old)
+        if (c.kind === "changed") return q(c.old) + " → " + q(c.new)
+        if (c.kind === "moved") return "Moved " + q(c.new)
+        if (c.kind === "graphics") return "A picture or drawing changed"
+        if (c.kind === "page added") return "Page added"
+        return "Page removed"
+    }
+    // Comments that answer no other (answers are shown inside them).
+    readonly property var topComments: comments.filter(function (c) { return c.replyTo === null || c.replyTo === undefined })
+    // The selected lines' boxes (in paragraph mode, the lines in the
+    // selected paragraphs), for marking text.
+    function selectedLineBoxes() {
+        var sel = editIndex >= 0 ? [editIndex] : selection
+        var out = []
+        for (var k = 0; k < sel.length; k++) {
+            if (!paragraphMode) {
+                var t = textItems[sel[k]]
+                if (t) out.push([t.x, t.y, t.w, t.h])
+                continue
+            }
+            var p = paragraphs[sel[k]]
+            if (!p) continue
+            for (var i = 0; i < textItems.length; i++) {
+                var l = textItems[i], cx = l.x + l.w / 2, cy = l.y + l.h / 2
+                if (!l.outlined && cx >= p.x && cx <= p.x + p.w && cy >= p.y && cy <= p.y + p.h) out.push([l.x, l.y, l.w, l.h])
+            }
+        }
+        return out
+    }
+    function markSelection(kind) {
+        var boxes = selectedLineBoxes()
+        closeEditor(true)
+        conv.markText(kind, JSON.stringify(boxes), "", "")
+        selection = []
+    }
+    function kindName(k) {
+        return ({ Note: "Note", Highlight: "Highlight", Underline: "Underline", StrikeOut: "Strike-out", Squiggly: "Squiggle",
+                  FreeText: "Text box", Drawing: "Drawing", Stamp: "Stamp", Other: "Comment" })[k] || k
+    }
+    property string shapeFill: ""
+    property string shapeStroke: "#1f4e79"
+    property real shapeWidth: 1.5
+    readonly property var shapes: pageText.shapes || []
+    readonly property var links: pageText.links || []
+    // The box around the selected lines or paragraphs (fractions of the page), or null.
+    function selectionBox() {
+        var sel = editIndex >= 0 ? [editIndex] : selection
+        if (sel.length === 0) return null
+        var x0 = 1, y0 = 1, x1 = 0, y1 = 0
+        for (var k = 0; k < sel.length; k++) {
+            var t = paragraphMode ? paragraphs[sel[k]] : textItems[sel[k]]
+            if (!t) continue
+            x0 = Math.min(x0, t.x); y0 = Math.min(y0, t.y); x1 = Math.max(x1, t.x + t.w); y1 = Math.max(y1, t.y + t.h)
+        }
+        return x1 > x0 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : null
+    }
+    // A picture being cropped (its index), or -1.
+    property int cropIndex: -1
     // Edit whole paragraphs instead of single lines.
     property bool paragraphMode: false
+    // Words the dictionary does not know are underlined in the editors.
+    property bool spellAsYouType: true
+    // Counts words ignored or added, so the marks are checked again.
+    property int spellingLearned: 0
     // Runs selected with Ctrl/Shift-click.
     property var selection: []
     // Copied runs with their look, for pasting with formatting.
@@ -108,6 +230,138 @@ ApplicationWindow {
         editIndex = i
         editor.load(t)
     }
+    // The look copied with "Copy look": pasted on selected text, or painted
+    // on each line or paragraph clicked while `painting`.
+    property var copiedLook: null
+    // Linking text boxes: the next box drawn continues the text of the
+    // insert dialog, or of paragraph `linkPara` (≥ 0).
+    property bool linking: false
+    property int linkPara: -1
+    function startLinking(para) {
+        linkPara = para
+        linking = true
+        conv.status = (para >= 0 ? "Draw the box the paragraph continues in" : "Draw the box the text continues in") + " — on this page or another; Esc cancels"
+    }
+    // A box drawn while linking (fractions of the page).
+    function linkBox(b) {
+        linking = false
+        var f = { page: conv.previewPage - 1, x: b.x, y: b.y, w: b.width, h: b.height }
+        if (linkPara >= 0) {
+            // The paragraph's text in the text box dialog, with its look:
+            // what does not fit its own place goes on in the new box.
+            var p = paragraphs[linkPara], look = lookOf(linkPara)
+            var st = look ? look.style : {}
+            insertDialog.para = linkPara
+            insertDialog.frames = [{ page: f.page, x: p.x, y: p.y, w: p.w, h: p.h * 1.02 }]
+            insertDialog.page = f.page
+            insertDialog.px = f.x; insertDialog.py = f.y; insertDialog.pw = f.w; insertDialog.ph = f.h
+            insertDialog.keep = true
+            insertDialog.open()
+            insertField.text = p.text
+            insertFamily.editText = st.family || ""
+            insertSize.value = Math.round(st.size || 11)
+            insertBold.checked = !!st.bold
+            insertItalic.checked = !!st.italic
+            insertDialog.pickedColor = st.color || "#000000"
+            insertAlign.currentIndex = Math.max(0, ["left", "center", "right", "justify"].indexOf(p.align))
+            linkPara = -1
+            conv.status = "Edit the paragraph: what does not fit its place flows into the new box"
+            return
+        }
+        insertDialog.frames = insertDialog.frames.concat([{ page: insertDialog.page, x: insertDialog.px, y: insertDialog.py, w: insertDialog.pw, h: insertDialog.ph }])
+        insertDialog.page = f.page
+        insertDialog.px = f.x; insertDialog.py = f.y; insertDialog.pw = f.w; insertDialog.ph = f.h
+        insertDialog.keep = true
+        insertDialog.open()
+        conv.status = (insertDialog.frames.length + 1) + " linked boxes: the text flows through them in order"
+    }
+    // Linked boxes on the page shown (numbered), while they are being made.
+    readonly property var linkOutlines: {
+        if (!insertDialog.visible && !linking) return []
+        var all = insertDialog.frames.concat(insertDialog.pw > 0 && insertDialog.ph > 0 ? [{ page: insertDialog.page, x: insertDialog.px, y: insertDialog.py, w: insertDialog.pw, h: insertDialog.ph }] : [])
+        var out = []
+        for (var i = 0; i < all.length; i++)
+            if (all[i].page === conv.previewPage - 1 && all.length > 1) out.push(Object.assign({ n: i + 1 }, all[i]))
+        return out
+    }
+    property bool painting: false
+    property var savedStyles: { try { return JSON.parse(conv.textStyles) } catch (e) { return [] } }
+    function installedFamily(font) {
+        var f = familyOf(font)
+        return f === "" ? "Arial" : f === "serif" ? "Times New Roman" : f === "mono" ? "Courier New" : f
+    }
+    function firstItemOf(i) {
+        var t = paragraphMode ? paragraphs[i] : textItems[i]
+        return !t ? null : paragraphMode ? textItems[t.items[0]] : t
+    }
+    // The look of line (or paragraph) i: font, size, weight, slant, colour,
+    // and a paragraph's alignment and the spacing set in its editor.
+    function lookOf(i) {
+        var first = firstItemOf(i)
+        if (!first) return null
+        var look = {
+            style: { family: installedFamily(first.font), size: first.size, bold: first.bold, italic: first.italic, color: first.color },
+            font: first.font,
+            label: (familyOf(first.font) || "Sans") + " " + first.size + " pt" + (first.bold ? " bold" : "") + (first.italic ? " italic" : "")
+        }
+        if (paragraphMode) {
+            var fmt = { align: paragraphs[i].align }
+            if (editIndex === i)
+                for (var k in editor.fmt)
+                    if (["align", "lineSpacing", "firstIndent", "spaceBefore", "spaceAfter", "list"].indexOf(k) >= 0) fmt[k] = editor.fmt[k]
+            look.format = fmt
+        }
+        return look
+    }
+    function copyLook() {
+        var i = editIndex >= 0 ? editIndex : selection.length > 0 ? selection[0] : -1
+        copiedLook = i >= 0 ? lookOf(i) : null
+        if (copiedLook) conv.status = "Copied the look: " + copiedLook.label + " — click text to give it this look, Esc to stop"
+        painting = !!copiedLook
+    }
+    function applyLook(look, indices) {
+        if (!look || indices.length === 0) return
+        var out = []
+        for (var k = 0; k < indices.length; k++) {
+            var first = firstItemOf(indices[k])
+            if (!first) continue
+            var st = Object.assign({}, look.style)
+            // The same font: the text keeps the PDF's own font.
+            if (look.font === first.font || st.family === installedFamily(first.font)) delete st.family
+            var e = { i: indices[k], style: st }
+            if (paragraphMode && look.format) e.format = look.format
+            out.push(e)
+        }
+        closeEditor(true)
+        conv.applyLooks(JSON.stringify(out), paragraphMode)
+    }
+    // Lines (or paragraphs) that look like line i: same font, size, weight,
+    // slant and colour.
+    function selectSimilar() {
+        var i = editIndex >= 0 ? editIndex : selection.length > 0 ? selection[0] : -1
+        var a = firstItemOf(i)
+        if (!a) return
+        var n = paragraphMode ? paragraphs.length : textItems.length, sel = []
+        for (var k = 0; k < n; k++) {
+            var b = firstItemOf(k)
+            if (b && b.font === a.font && Math.abs(b.size - a.size) < 0.3 && b.bold === a.bold && b.italic === a.italic && b.color === a.color)
+                sel.push(k)
+        }
+        closeEditor(true)
+        selection = sel
+        conv.status = sel.length + (paragraphMode ? " paragraphs" : " lines") + " look like it"
+    }
+    function saveStyle(name) {
+        if (!copiedLook || !name) return
+        var list = savedStyles.filter(st => st.name !== name)
+        list.push({ name: name, style: copiedLook.style, format: copiedLook.format || null, font: copiedLook.font, label: copiedLook.label })
+        conv.textStyles = JSON.stringify(list)
+        conv.saveSettings()
+    }
+    function deleteStyle(name) {
+        conv.textStyles = JSON.stringify(savedStyles.filter(st => st.name !== name))
+        conv.saveSettings()
+    }
     function closeEditor(cancelPreview) {
         editIndex = -1
         if (cancelPreview)
@@ -178,6 +432,15 @@ ApplicationWindow {
     ]
 
     property bool quitting: false
+    readonly property var recoverable: JSON.parse(conv.recoverableJson || "[]")
+    readonly property var historySteps: JSON.parse(conv.historyJson || "[]")
+    function clock(t) {
+        if (!t) return ""
+        var d = new Date(t * 1000), now = new Date()
+        var hm = d.toLocaleTimeString(Qt.locale(), "HH:mm")
+        return d.toDateString() === now.toDateString() ? hm : d.toLocaleDateString(Qt.locale(), Locale.ShortFormat) + " " + hm
+    }
+    Component.onCompleted: if (conv.crashed && recoverable.length > 0 && (conv.screenshotPath.length === 0 || conv.editDemo === "recover")) recoverDialog.open()
     onClosing: (close) => {
         conv.saveSettings()
         if (!quitting && conv.unsavedFiles() > 0) {
@@ -297,6 +560,646 @@ ApplicationWindow {
         onAccepted: conv.saveEditedPdf(selectedFile)
     }
 
+    // Every edit of the selected file: click one to go back (or forward) to it.
+    Popup {
+        id: historyPopup
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 80, 420)
+        height: Math.min(window.height - 80, 460)
+        padding: 12
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 6
+            Label { text: "History"; font.bold: true }
+            Label {
+                text: "Click a step to go back to it; later steps stay until the next edit."
+                color: window.subtle
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            ListView {
+                id: historyList
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                ScrollBar.vertical: ScrollBar {}
+                // The original first, then each edit.
+                model: [{ label: "As opened", time: 0, done: true }].concat(window.historySteps)
+                readonly property int current: conv.editCount
+                delegate: ItemDelegate {
+                    required property var modelData
+                    required property int index
+                    width: ListView.view.width
+                    highlighted: index === historyList.current
+                    enabled: !conv.editBusy && !conv.busy
+                    onClicked: { window.closeEditor(false); conv.goToVersion(index); historyPopup.close() }
+                    contentItem: RowLayout {
+                        Label {
+                            text: (index === historyList.current ? "▶ " : "    ") + (index > 0 ? index + ". " : "") + modelData.label
+                            opacity: modelData.done ? 1 : 0.45
+                            font.italic: !modelData.done
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                        }
+                        Label { text: window.clock(modelData.time); color: window.subtle }
+                    }
+                }
+            }
+            RowLayout {
+                Item { Layout.fillWidth: true }
+                Button { text: "Close"; onClicked: historyPopup.close() }
+            }
+        }
+    }
+
+    // Files with edits left from earlier runs (after a crash it opens by itself).
+    Dialog {
+        id: recoverDialog
+        title: conv.crashed ? "Recover your edits" : "Unsaved edits"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 80, 520)
+        property var picked: ({})
+        onAboutToShow: {
+            conv.refreshRecoverable()
+            var p = {}
+            for (var i = 0; i < window.recoverable.length; i++) p[window.recoverable[i].path] = true
+            picked = p
+        }
+        function chosen() {
+            var out = []
+            for (var i = 0; i < window.recoverable.length; i++) if (picked[window.recoverable[i].path]) out.push(window.recoverable[i].path)
+            return out
+        }
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 8
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: conv.crashed ? "The program did not close properly last time. These files have edits that were not saved as PDFs:"
+                                   : "These files have edits from earlier that were not saved as PDFs:"
+            }
+            Repeater {
+                model: window.recoverable
+                delegate: CheckBox {
+                    required property var modelData
+                    checked: !!recoverDialog.picked[modelData.path]
+                    text: modelData.name + " — " + modelData.edits + (modelData.edits === 1 ? " edit" : " edits") + (modelData.when ? ", " + window.clock(modelData.when) : "")
+                    onToggled: { var p = Object.assign({}, recoverDialog.picked); p[modelData.path] = checked; recoverDialog.picked = p }
+                    ToolTip.text: modelData.path
+                    ToolTip.visible: hovered
+                }
+            }
+            Label { visible: window.recoverable.length === 0; text: "Nothing to recover"; color: window.subtle }
+            RowLayout {
+                Button {
+                    text: "Discard the chosen"
+                    enabled: recoverDialog.chosen().length > 0
+                    onClicked: window.confirmDiscard("The edits of " + recoverDialog.chosen().length + " file(s) will be lost.", function() { conv.discardRecoverable(JSON.stringify(recoverDialog.chosen())); recoverDialog.close() })
+                }
+                Item { Layout.fillWidth: true }
+                Button { text: "Later"; onClicked: recoverDialog.close() }
+                Button {
+                    text: "Open with their edits"
+                    highlighted: true
+                    enabled: recoverDialog.chosen().length > 0
+                    onClicked: { conv.recoverFiles(JSON.stringify(recoverDialog.chosen())); recoverDialog.close() }
+                }
+            }
+        }
+    }
+
+    // A new sticky note.
+    Dialog {
+        id: noteDialog
+        property real px: 0
+        property real py: 0
+        property string pickedColor: "#ffd966"
+        title: "Add a note"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 80, 420)
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onOpened: { noteText.text = ""; noteText.forceActiveFocus() }
+        onAccepted: conv.addNote(px, py, noteText.text, pickedColor)
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 8
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 110
+                TextArea { id: noteText; wrapMode: TextArea.Wrap; placeholderText: "Your note" }
+            }
+            Row {
+                spacing: 4
+                Repeater {
+                    model: ["#ffd966", "#f4a6a6", "#a8d5a2", "#9fc5e8", "#d5a6e8"]
+                    delegate: Rectangle {
+                        required property string modelData
+                        width: 18; height: 18; radius: 9
+                        color: modelData
+                        border.color: noteDialog.pickedColor === modelData ? window.accent : "#999999"
+                        border.width: noteDialog.pickedColor === modelData ? 3 : 1
+                        MouseArea { anchors.fill: parent; onClicked: noteDialog.pickedColor = parent.modelData }
+                    }
+                }
+            }
+            Label { text: "By " + (conv.commentAuthor || "an unnamed author"); color: window.subtle }
+        }
+    }
+
+    // One comment: its text, answers and state; answer, mark, recolour or remove it.
+    Popup {
+        id: commentPopup
+        property var comment: ({})
+        readonly property var answers: window.comments.filter(function (r) { return r.replyTo === commentPopup.comment.annot })
+        function show(c) { comment = c; commentText.text = c.text || ""; replyField.text = ""; open() }
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 80, 460)
+        padding: 14
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 8
+            Label {
+                font.bold: true
+                text: window.kindName(commentPopup.comment.kind) + " — " + (commentPopup.comment.author || "Unknown") + (commentPopup.comment.date ? ", " + commentPopup.comment.date : "")
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+            }
+            Label {
+                visible: !!commentPopup.comment.state
+                text: commentPopup.comment.state ? commentPopup.comment.state.state + (commentPopup.comment.state.by ? " by " + commentPopup.comment.state.by : "") : ""
+                color: window.subtle
+            }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 80
+                TextArea {
+                    id: commentText
+                    wrapMode: TextArea.Wrap
+                    readOnly: commentPopup.comment.kind === "FreeText"
+                    placeholderText: "No text"
+                }
+            }
+            Button {
+                text: "Save the text"
+                visible: commentText.text !== (commentPopup.comment.text || "") && !commentText.readOnly
+                onClicked: { conv.changeComment(commentPopup.comment.annot, JSON.stringify({ text: commentText.text })); commentPopup.close() }
+            }
+            Repeater {
+                model: commentPopup.answers
+                delegate: Label {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: "↳ <b>" + (modelData.author || "Unknown") + "</b>" + (modelData.date ? " (" + modelData.date + ")" : "") + ": " + modelData.text
+                    textFormat: Text.StyledText
+                }
+            }
+            RowLayout {
+                TextField { id: replyField; Layout.fillWidth: true; placeholderText: "Answer…"; onAccepted: replyButton.clicked() }
+                Button {
+                    id: replyButton
+                    text: "Answer"
+                    enabled: replyField.text.trim().length > 0
+                    onClicked: { conv.changeComment(commentPopup.comment.annot, JSON.stringify({ reply: replyField.text })); commentPopup.close() }
+                }
+            }
+            RowLayout {
+                Label { text: "Status" }
+                Repeater {
+                    model: ["Accepted", "Rejected", "Completed", "Cancelled", "None"]
+                    delegate: Button {
+                        required property string modelData
+                        text: modelData === "None" ? "Clear" : modelData
+                        flat: true
+                        onClicked: { conv.changeComment(commentPopup.comment.annot, JSON.stringify({ state: modelData })); commentPopup.close() }
+                    }
+                }
+            }
+            RowLayout {
+                visible: ["Note", "Highlight", "Underline", "StrikeOut", "Squiggly"].indexOf(commentPopup.comment.kind) >= 0
+                Label { text: "Colour" }
+                Repeater {
+                    model: ["#ffd966", "#ffe100", "#f4a6a6", "#a8d5a2", "#9fc5e8", "#c00000", "#1f4e9c"]
+                    delegate: Rectangle {
+                        required property string modelData
+                        width: 18; height: 18; radius: 9
+                        color: modelData
+                        border.color: commentPopup.comment.color === modelData ? window.accent : "#999999"
+                        border.width: commentPopup.comment.color === modelData ? 3 : 1
+                        MouseArea { anchors.fill: parent; onClicked: { conv.changeComment(commentPopup.comment.annot, JSON.stringify({ color: parent.modelData })); commentPopup.close() } }
+                    }
+                }
+            }
+            RowLayout {
+                Button { text: "Remove the comment"; onClicked: { conv.changeComment(commentPopup.comment.annot, JSON.stringify({ delete: true })); commentPopup.close() } }
+                Item { Layout.fillWidth: true }
+                Button { text: "Close"; onClicked: commentPopup.close() }
+            }
+        }
+    }
+
+    // Accessibility: title, language, tags, problems, reading order.
+    Popup {
+        id: accessPanel
+        parent: stage
+        x: stage.width - width - 12
+        y: 12
+        width: Math.min(stage.width - 24, 380)
+        height: stage.height - 24
+        modal: false
+        closePolicy: Popup.CloseOnEscape
+        padding: 10
+        onOpened: conv.refreshAccess()
+        onClosed: window.accessSel = -1
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 6
+            RowLayout {
+                Layout.fillWidth: true
+                Label { text: "Accessibility"; font.bold: true; Layout.fillWidth: true }
+                BusyIndicator { running: conv.accessBusy || conv.editBusy; visible: running; Layout.preferredWidth: 22; Layout.preferredHeight: 22 }
+                Button { text: "Close"; onClicked: accessPanel.close() }
+            }
+            GridLayout {
+                Layout.fillWidth: true
+                columns: 2
+                columnSpacing: 6
+                rowSpacing: 4
+                Label { text: "Title" }
+                TextField {
+                    id: accessTitle
+                    Layout.fillWidth: true
+                    placeholderText: "What the document is"
+                    text: window.access.title || ""
+                }
+                Label { text: "Language" }
+                RowLayout {
+                    Layout.fillWidth: true
+                    ComboBox {
+                        id: accessLang
+                        Layout.fillWidth: true
+                        editable: true
+                        model: ["en-US", "en-GB", "de-DE", "fr-FR", "es-ES", "it-IT", "nl-NL", "pt-BR", "pl-PL", "sv-SE", "ru-RU", "ar", "he", "hi-IN", "ja-JP", "zh-CN", "ko-KR"]
+                        Component.onCompleted: editText = ""
+                        Connections {
+                            target: conv
+                            function onAccessJsonChanged() { accessLang.editText = window.access.lang || "" }
+                        }
+                    }
+                    Button {
+                        text: "Apply"
+                        enabled: !conv.editBusy && window.access.tagged !== undefined && (accessTitle.text.trim() !== (window.access.title || "") || accessLang.editText.trim() !== (window.access.lang || ""))
+                        onClicked: {
+                            var list = []
+                            if (accessTitle.text.trim() !== (window.access.title || "")) list.push({ title: accessTitle.text.trim() })
+                            if (accessLang.editText.trim() !== (window.access.lang || "")) list.push({ lang: accessLang.editText.trim() })
+                            window.accessChange(list)
+                        }
+                    }
+                }
+            }
+            Pane {
+                Layout.fillWidth: true
+                visible: window.access.tagged === false
+                padding: 8
+                background: Rectangle { color: window.dark ? "#3a2f20" : "#fff4e0"; radius: 4 }
+                RowLayout {
+                    anchors.fill: parent
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        text: "Not tagged: screen readers cannot tell headings, lists, tables and pictures apart. Tags can be added from the page layout."
+                    }
+                    Button { text: "Add tags"; enabled: !conv.editBusy; onClicked: conv.autoTag(accessLang.editText.trim()) }
+                }
+            }
+            Label {
+                text: window.access.issues === undefined ? "Reading…" : window.access.issues.length === 0 ? "✓ No problems found" : "Problems (" + window.access.issues.length + ")"
+                font.bold: true
+                color: window.access.issues !== undefined && window.access.issues.length === 0 ? "#2e8b57" : window.palette.windowText
+            }
+            ListView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(contentHeight, 120)
+                visible: (window.access.issues || []).length > 0
+                clip: true
+                model: window.access.issues || []
+                ScrollBar.vertical: ScrollBar {}
+                delegate: ItemDelegate {
+                    required property var modelData
+                    width: ListView.view.width
+                    padding: 3
+                    onClicked: {
+                        if (modelData.page > 0 && modelData.page !== conv.previewPage) conv.showPage(modelData.page)
+                        if (modelData.elem !== null && modelData.elem !== undefined) window.accessSel = modelData.elem
+                    }
+                    contentItem: Label {
+                        text: (modelData.error ? "✗ " : "! ") + (modelData.page > 0 ? "p. " + modelData.page + ": " : "") + modelData.message
+                        color: modelData.error ? "#c0392b" : window.dark ? "#e0b050" : "#9a6a00"
+                        wrapMode: Text.Wrap
+                    }
+                }
+            }
+            Label {
+                text: "Reading order on page " + conv.previewPage + " (" + window.accessBlocks.length + ")"
+                font.bold: true
+                visible: window.access.tagged === true
+            }
+            ListView {
+                id: accessList
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                visible: window.access.tagged === true
+                clip: true
+                spacing: 2
+                model: window.accessBlocks
+                ScrollBar.vertical: ScrollBar {}
+                delegate: Rectangle {
+                    required property var modelData
+                    required property int index
+                    width: ListView.view.width
+                    height: row.implicitHeight + 6
+                    radius: 3
+                    color: window.accessSel === modelData.id ? Qt.rgba(0.3, 0.5, 0.9, 0.18) : "transparent"
+                    MouseArea { anchors.fill: parent; onClicked: window.accessSel = modelData.id }
+                    RowLayout {
+                        id: row
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 4
+                        Rectangle {
+                            Layout.preferredWidth: 20; Layout.preferredHeight: 20; radius: 10
+                            color: window.accessColor(modelData.role)
+                            Label { anchors.centerIn: parent; text: modelData.n; color: "white"; font.pixelSize: 10; font.bold: true }
+                        }
+                        ComboBox {
+                            Layout.preferredWidth: 92
+                            model: window.access.roles || []
+                            currentIndex: (window.access.roles || []).indexOf(modelData.tag) >= 0 ? (window.access.roles || []).indexOf(modelData.tag) : (window.access.roles || []).indexOf(modelData.role)
+                            enabled: !conv.editBusy
+                            onActivated: if (currentText !== modelData.role) window.accessChange([{ elem: modelData.id, role: currentText }])
+                            ToolTip.text: "What this is: paragraph, heading level, list item, table cell, picture …"
+                            ToolTip.visible: hovered
+                        }
+                        Label {
+                            visible: modelData.role !== "Figure" && modelData.role !== "Formula"
+                            Layout.fillWidth: true
+                            text: modelData.text
+                            elide: Text.ElideRight
+                        }
+                        TextField {
+                            visible: modelData.role === "Figure" || modelData.role === "Formula"
+                            Layout.fillWidth: true
+                            placeholderText: "Alternative text (what it shows)"
+                            text: modelData.alt || ""
+                            enabled: !conv.editBusy
+                            onEditingFinished: if (text.trim() !== (modelData.alt || "")) window.accessChange([{ elem: modelData.id, alt: text.trim() }])
+                        }
+                        ToolButton {
+                            text: "▲"
+                            enabled: index > 0 && !conv.editBusy
+                            onClicked: window.accessChange([{ elem: modelData.id, target: window.accessBlocks[index - 1].id, after: false }])
+                            ToolTip.text: "Read earlier"
+                            ToolTip.visible: hovered
+                        }
+                        ToolButton {
+                            text: "▼"
+                            enabled: index < window.accessBlocks.length - 1 && !conv.editBusy
+                            onClicked: window.accessChange([{ elem: modelData.id, target: window.accessBlocks[index + 1].id, after: true }])
+                            ToolTip.text: "Read later"
+                            ToolTip.visible: hovered
+                        }
+                    }
+                }
+            }
+            Item { Layout.fillHeight: true; visible: window.access.tagged !== true }
+        }
+    }
+    Connections {
+        target: conv
+        function onEditCountChanged() { if (accessPanel.visible) conv.refreshAccess() }
+        function onRedoCountChanged() { if (accessPanel.visible) conv.refreshAccess() }
+        function onInputPathChanged() { if (accessPanel.visible) conv.refreshAccess() }
+    }
+
+    // What changed between two PDFs, page by page.
+    Popup {
+        id: comparePanel
+        parent: stage
+        x: stage.width - width - 12
+        y: 12
+        width: Math.min(stage.width - 24, 320)
+        height: Math.min(stage.height - 24, 480)
+        modal: false
+        closePolicy: Popup.CloseOnEscape
+        padding: 10
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 6
+            Label {
+                Layout.fillWidth: true
+                font.bold: true
+                wrapMode: Text.Wrap
+                text: !window.comparing ? "" : window.comparison.count === 0 ? "No changes from " + window.comparison.old : window.comparison.count + (window.comparison.count === 1 ? " change" : " changes") + " from " + window.comparison.old
+            }
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                Repeater {
+                    model: [["added", "added"], ["removed", "removed"], ["changed", "changed"], ["moved", "moved"], ["graphics", "pictures"]]
+                    delegate: Row {
+                        required property var modelData
+                        spacing: 3
+                        Rectangle { width: 10; height: 10; anchors.verticalCenter: parent.verticalCenter; color: window.compareColors[modelData[0]] }
+                        Label { text: modelData[1]; font.pointSize: 8; color: window.subtle }
+                    }
+                }
+            }
+            ListView {
+                id: compareList
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                model: window.compareRows
+                ScrollBar.vertical: ScrollBar {}
+                section.property: "section"
+                section.delegate: Label {
+                    required property string section
+                    text: section
+                    font.bold: true
+                    topPadding: 6
+                    bottomPadding: 2
+                }
+                delegate: ItemDelegate {
+                    required property var modelData
+                    width: ListView.view.width
+                    onClicked: if (modelData.page !== conv.previewPage) conv.showPage(modelData.page)
+                    contentItem: RowLayout {
+                        spacing: 6
+                        Rectangle { Layout.preferredWidth: 4; Layout.fillHeight: true; color: window.compareColors[modelData.change.kind] }
+                        Label {
+                            Layout.fillWidth: true
+                            text: window.changeText(modelData.change)
+                            wrapMode: Text.Wrap
+                            maximumLineCount: 3
+                            elide: Text.ElideRight
+                        }
+                    }
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Button { text: "Save list…"; enabled: window.comparing; onClicked: compareSaveDialog.open(); ToolTip.text: "The changes as text"; ToolTip.visible: hovered }
+                Button { text: "Save marked PDF…"; enabled: window.comparing && window.comparison.count > 0; onClicked: compareExportDialog.open(); ToolTip.text: "A copy of this file with each change marked as a comment"; ToolTip.visible: hovered }
+                Item { Layout.fillWidth: true }
+                Button { text: "Close"; onClicked: { comparePanel.close(); conv.clearComparison() } }
+            }
+        }
+    }
+    Connections {
+        target: conv
+        function onCompareJsonChanged() { if (window.comparing) comparePanel.open(); else comparePanel.close() }
+    }
+    FileDialog {
+        id: compareFileDialog
+        title: "Compare with (the older PDF)"
+        fileMode: FileDialog.OpenFile
+        nameFilters: ["PDF documents (*.pdf)"]
+        onAccepted: conv.compareWith(selectedFile)
+    }
+    FileDialog {
+        id: compareSaveDialog
+        title: "Save the list of changes as"
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: "txt"
+        nameFilters: ["Text files (*.txt)"]
+        onAccepted: conv.saveComparison(selectedFile)
+    }
+    FileDialog {
+        id: compareExportDialog
+        title: "Save a copy with the changes marked as"
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: "pdf"
+        nameFilters: ["PDF documents (*.pdf)"]
+        onAccepted: conv.exportComparison(selectedFile)
+    }
+
+    // The page's comments, by author.
+    Dialog {
+        id: commentsDialog
+        title: "Comments on page " + conv.previewPage
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 80, 520)
+        height: Math.min(window.height - 80, 520)
+        standardButtons: Dialog.Close
+        readonly property var authors: {
+            var a = []
+            for (var i = 0; i < window.topComments.length; i++) {
+                var n = window.topComments[i].author || "Unknown"
+                if (a.indexOf(n) < 0) a.push(n)
+            }
+            return ["Everyone"].concat(a)
+        }
+        readonly property var shown: window.topComments.filter(function (c) {
+            return commentAuthorFilter.currentIndex <= 0 || (c.author || "Unknown") === commentAuthorFilter.currentText
+        })
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 8
+            RowLayout {
+                Label { text: "From" }
+                ComboBox { id: commentAuthorFilter; model: commentsDialog.authors; Layout.fillWidth: true }
+            }
+            Label { visible: commentsDialog.shown.length === 0; text: "No comments"; color: window.subtle }
+            ListView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                model: commentsDialog.shown
+                ScrollBar.vertical: ScrollBar {}
+                delegate: ItemDelegate {
+                    required property var modelData
+                    width: ListView.view.width
+                    onClicked: { commentsDialog.close(); commentPopup.show(modelData) }
+                    contentItem: ColumnLayout {
+                        spacing: 2
+                        Label {
+                            text: "<b>" + window.kindName(modelData.kind) + "</b> — " + (modelData.author || "Unknown") + (modelData.date ? ", " + modelData.date : "") + (modelData.state ? "  [" + modelData.state.state + "]" : "")
+                            textFormat: Text.StyledText
+                        }
+                        Label { visible: !!modelData.text; text: modelData.text; elide: Text.ElideRight; Layout.fillWidth: true; color: window.subtle }
+                    }
+                }
+            }
+        }
+    }
+    FileDialog {
+        id: commentExportDialog
+        title: "Save the comments as"
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: "txt"
+        nameFilters: ["Text files (*.txt)"]
+        onAccepted: conv.exportComments(selectedFile)
+    }
+    Dialog {
+        id: authorDialog
+        title: "Your name on comments"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 80, 380)
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onOpened: { authorField.text = conv.commentAuthor; authorField.selectAll(); authorField.forceActiveFocus() }
+        onAccepted: { conv.commentAuthor = authorField.text.trim(); conv.saveSettings() }
+        TextField { id: authorField; anchors.left: parent.left; anchors.right: parent.right; onAccepted: authorDialog.accept() }
+    }
+
+    // Where a link goes: a page number, or a web or e-mail address.
+    Dialog {
+        id: linkDialog
+        // The link changed (its annotation index), or -1 for a new one over `box`.
+        property int annot: -1
+        property var box: null
+        property string current: ""
+        title: annot >= 0 ? "Change the link" : "Add a link"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 80, 460)
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onOpened: { linkField.text = current; linkField.selectAll(); linkField.forceActiveFocus() }
+        onAccepted: {
+            if (annot >= 0) conv.setLink(annot, linkField.text)
+            else if (box) conv.addLink(box.x, box.y, box.w, box.h, linkField.text)
+        }
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 8
+            TextField {
+                id: linkField
+                Layout.fillWidth: true
+                placeholderText: "example.com, name@example.com or a page number"
+                onAccepted: linkDialog.accept()
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                color: window.subtle
+                text: "A number goes to that page of this document (1 to " + conv.pageCount + "); an address opens in the browser or the mail program."
+            }
+            Button {
+                visible: linkDialog.annot >= 0
+                text: "Remove the link"
+                onClicked: { conv.setLink(linkDialog.annot, ""); linkDialog.close() }
+            }
+        }
+    }
+
     // Add new text where the page was clicked, or in a box drawn on it.
     Dialog {
         id: insertDialog
@@ -304,22 +1207,47 @@ ApplicationWindow {
         property real py: 0
         // Width of the text box (fraction of the page); 0 for a point.
         property real pw: 0
+        property real ph: 0
+        property int page: 0
+        // Boxes before this one that the text flows through (linked boxes).
+        property var frames: []
+        // Reopened after drawing a linked box: the text stays.
+        property bool keep: false
+        // A paragraph of the page the text replaces (its box is the first), or -1.
+        property int para: -1
         property string pickedColor: "#000000"
         title: pw > 0 ? "Add a text box" : "Add text"
         modal: true
         anchors.centerIn: parent
         width: Math.min(window.width - 80, 600)
         standardButtons: Dialog.Ok | Dialog.Cancel
-        onOpened: { insertField.text = ""; insertField.forceActiveFocus() }
+        onOpened: { if (!keep) insertField.text = ""; keep = false; insertField.forceActiveFocus() }
         function styleJson() {
             var fam = ["", "serif", "mono"][insertFamily.currentIndex]
             if (insertFamily.editText && insertFamily.find(insertFamily.editText) < 0) fam = insertFamily.editText
             var st = { family: fam, bold: insertBold.checked, italic: insertItalic.checked,
                        underline: insertUnderline.checked, strike: insertStrike.checked, color: pickedColor }
-            if (pw > 0) { st.width = pw; st.align = ["left", "center", "right"][insertAlign.currentIndex] }
+            if (pw > 0) { st.width = pw; st.align = ["left", "center", "right", "justify"][insertAlign.currentIndex] }
+            if (insertFeatures.features) st.features = insertFeatures.features
+            if (insertFeatures.smallCaps) st.smallCaps = true
+            if (insertTabs.text.trim()) st.tabs = insertTabs.text
+            // Tabs and no stops in a box: a right tab with dot leaders at its
+            // right edge, as in a list of contents or prices.
+            else if (pw > 0 && insertField.text.indexOf("\t") >= 0) st.tabs = Math.round(pw * (window.pageText.w || 612)) + "r."
             return JSON.stringify(st)
         }
-        onAccepted: conv.insertText(px, py, insertField.text, insertSize.value, styleJson())
+        onAccepted: {
+            var all = frames.concat([{ page: page, x: px, y: py, w: pw, h: ph }])
+            if (para >= 0)
+                conv.insertStory(JSON.stringify(all.slice(1)), insertField.text, insertSize.value, styleJson(), para)
+            else if (frames.length > 0)
+                conv.insertStory(JSON.stringify(all), insertField.text, insertSize.value, styleJson(), -1)
+            else
+                conv.insertText(px, py, insertField.text, insertSize.value, styleJson())
+            frames = []
+            para = -1
+        }
+        onRejected: { frames = []; para = -1 }
 
         ColumnLayout {
             anchors.fill: parent
@@ -335,9 +1263,16 @@ ApplicationWindow {
                     font.italic: insertItalic.checked
                     font.underline: insertUnderline.checked
                     font.strikeout: insertStrike.checked
+                    font.capitalization: insertFeatures.smallCaps ? Font.SmallCaps : Font.MixedCase
                     color: insertDialog.pickedColor
                     Keys.onReturnPressed: (event) => {
                         if (event.modifiers & Qt.ControlModifier) insertDialog.accept(); else event.accepted = false
+                    }
+                    // Tab types a tab (to the next tab stop); Ctrl+Tab leaves the field.
+                    Keys.onTabPressed: (event) => {
+                        if (event.modifiers & Qt.ControlModifier) { event.accepted = false; return }
+                        insertField.insert(insertField.cursorPosition, "\t")
+                        event.accepted = true
                     }
                 }
             }
@@ -362,10 +1297,25 @@ ApplicationWindow {
                 ToolButton { id: insertItalic; text: "I"; font.italic: true; checkable: true; ToolTip.text: "Italic"; ToolTip.visible: hovered }
                 ToolButton { id: insertUnderline; text: "U"; font.underline: true; checkable: true; ToolTip.text: "Underline"; ToolTip.visible: hovered }
                 ToolButton { id: insertStrike; text: "S"; font.strikeout: true; checkable: true; ToolTip.text: "Strike through"; ToolTip.visible: hovered }
+                FeaturesButton { id: insertFeatures }
                 ComboBox {
                     id: insertAlign
                     visible: insertDialog.pw > 0
-                    model: ["Left", "Centre", "Right"]
+                    model: ["Left", "Centre", "Right", "Justify"]
+                }
+                Button {
+                    visible: insertDialog.pw > 0 && insertDialog.ph > 0
+                    text: insertDialog.frames.length > 0 ? "Link another box (" + (insertDialog.frames.length + 1) + " linked)" : "Link another box…"
+                    onClicked: { insertDialog.keep = true; insertDialog.close(); window.startLinking(-1) }
+                    ToolTip.text: "Text that does not fit this box goes on in the next box you draw, on this page or another (like threaded text frames)"
+                    ToolTip.visible: hovered
+                }
+                TextField {
+                    id: insertTabs
+                    Layout.preferredWidth: 120
+                    placeholderText: "Tab stops"
+                    ToolTip.text: "Where Tab goes, in points from the left: 300r. is right-aligned at 300 pt with dot leaders; l, r, c, d (decimal point) set the alignment, a character after it the leader. In a box, tabs without stops go to a right tab with dots at its edge."
+                    ToolTip.visible: hovered || activeFocus
                 }
             }
             RowLayout {
@@ -445,6 +1395,101 @@ ApplicationWindow {
             anchors.fill: parent
             Label { text: "Pages (e.g. 1-3, 7):" }
             TextField { id: pagesField; Layout.fillWidth: true; onAccepted: extractDialog.accept() }
+        }
+    }
+    Dialog {
+        id: marksDialog
+        title: "Headers, footers and watermark"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 80, 560)
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        function spec() {
+            var s = {
+                header: [hLeft.text, hCentre.text, hRight.text],
+                footer: [fLeft.text, fCentre.text, fRight.text],
+                size: marksSize.value, margin: marksMargin.value,
+                pages: marksPages.text, first: marksFirst.value
+            }
+            if (batesOn.checked) {
+                // Bates numbers go bottom right unless placed elsewhere.
+                var all = s.header.concat(s.footer).join(" ")
+                if (all.indexOf("{bates}") < 0) {
+                    if (s.footer[2].trim().length === 0) s.footer[2] = "{bates}"
+                    else s.footer[2] += "  {bates}"
+                }
+                s.bates = { prefix: batesPrefix.text, suffix: batesSuffix.text, start: batesStart.value, digits: batesDigits.value }
+            }
+            if (wmText.text.trim().length > 0)
+                s.watermark = { text: wmText.text, size: wmSize.value, color: wmColor.currentValue, opacity: wmOpacity.value / 100, angle: wmAngle.value, behind: wmBehind.checked }
+            return JSON.stringify(s)
+        }
+        onAccepted: conv.addPageMarks(spec())
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 8
+            Label {
+                text: "Use {page}, {pages}, {bates}, {date} and {file} in the text."
+                opacity: 0.7
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            GridLayout {
+                columns: 4
+                Layout.fillWidth: true
+                Label { text: "" }
+                Label { text: "Left" }
+                Label { text: "Centre" }
+                Label { text: "Right" }
+                Label { text: "Header" }
+                TextField { id: hLeft; Layout.fillWidth: true }
+                TextField { id: hCentre; Layout.fillWidth: true }
+                TextField { id: hRight; Layout.fillWidth: true }
+                Label { text: "Footer" }
+                TextField { id: fLeft; Layout.fillWidth: true }
+                TextField { id: fCentre; Layout.fillWidth: true; placeholderText: "Page {page} of {pages}" }
+                TextField { id: fRight; Layout.fillWidth: true }
+            }
+            RowLayout {
+                Label { text: "Size" }
+                SpinBox { id: marksSize; from: 5; to: 36; value: 10; editable: true }
+                Label { text: "From the edge (pt)" }
+                SpinBox { id: marksMargin; from: 4; to: 144; value: 28; editable: true }
+            }
+            RowLayout {
+                Label { text: "Pages" }
+                TextField { id: marksPages; placeholderText: "all"; Layout.fillWidth: true }
+                Label { text: "First number" }
+                SpinBox { id: marksFirst; from: 1; to: 99999; value: 1; editable: true }
+            }
+            RowLayout {
+                CheckBox { id: batesOn; text: "Bates numbers"; ToolTip.visible: hovered; ToolTip.text: "Shown where you type {bates}, else bottom right" }
+                TextField { id: batesPrefix; placeholderText: "Prefix"; enabled: batesOn.checked; Layout.preferredWidth: 80 }
+                SpinBox { id: batesStart; from: 0; to: 999999999; value: 1; editable: true; enabled: batesOn.checked }
+                Label { text: "digits" }
+                SpinBox { id: batesDigits; from: 1; to: 12; value: 6; editable: true; enabled: batesOn.checked }
+                TextField { id: batesSuffix; placeholderText: "Suffix"; enabled: batesOn.checked; Layout.preferredWidth: 60 }
+            }
+            RowLayout {
+                Label { text: "Watermark" }
+                TextField { id: wmText; placeholderText: "e.g. DRAFT"; Layout.fillWidth: true }
+                ComboBox {
+                    id: wmColor
+                    textRole: "text"
+                    valueRole: "value"
+                    model: [{ text: "Grey", value: "#a0a0a0" }, { text: "Red", value: "#c00000" }, { text: "Blue", value: "#1f4e9c" }, { text: "Black", value: "#000000" }]
+                }
+            }
+            RowLayout {
+                enabled: wmText.text.trim().length > 0
+                Label { text: "Size" }
+                SpinBox { id: wmSize; from: 12; to: 300; value: 90; editable: true }
+                Label { text: "Angle" }
+                SpinBox { id: wmAngle; from: -90; to: 90; value: 45; editable: true }
+                Label { text: "Opacity %" }
+                SpinBox { id: wmOpacity; from: 5; to: 100; value: 30; editable: true }
+                CheckBox { id: wmBehind; text: "Behind text"; checked: true }
+            }
         }
     }
     FileDialog {
@@ -536,6 +1581,13 @@ ApplicationWindow {
                 }
             }
             RowLayout {
+                CheckBox {
+                    text: "Mark while typing"
+                    checked: window.spellAsYouType
+                    onToggled: window.spellAsYouType = checked
+                    ToolTip.text: "Underline unknown words in the text being edited; right-click one for suggestions"
+                    ToolTip.visible: hovered
+                }
                 CheckBox { id: matchCase; text: "Match case" }
                 CheckBox { id: wholeWord; text: "Whole words" }
                 CheckBox {
@@ -745,6 +1797,111 @@ ApplicationWindow {
                         }
                     }
 
+                    // The tags on this page, numbered in reading order.
+                    Item {
+                        id: accessOverlay
+                        visible: accessPanel.visible && preview.status === Image.Ready
+                        x: preview.x + (preview.width - preview.paintedWidth) / 2
+                        y: preview.y + (preview.height - preview.paintedHeight) / 2
+                        width: preview.paintedWidth
+                        height: preview.paintedHeight
+                        z: 31
+                        Repeater {
+                            model: window.accessBlocks
+                            delegate: Rectangle {
+                                required property var modelData
+                                readonly property color tint: window.accessColor(modelData.role)
+                                readonly property bool chosen: window.accessSel === modelData.id
+                                x: modelData.box[0] * accessOverlay.width - 2
+                                y: modelData.box[1] * accessOverlay.height - 2
+                                width: Math.max(4, modelData.box[2] * accessOverlay.width + 4)
+                                height: Math.max(4, modelData.box[3] * accessOverlay.height + 4)
+                                color: Qt.rgba(tint.r, tint.g, tint.b, chosen ? 0.25 : 0.08)
+                                border.color: tint
+                                border.width: chosen ? 2.5 : 1
+                                Rectangle {
+                                    x: -9; y: -9
+                                    width: 18; height: 18; radius: 9
+                                    color: parent.tint
+                                    Label { anchors.centerIn: parent; text: modelData.n; color: "white"; font.pixelSize: 9; font.bold: true }
+                                }
+                                MouseArea {
+                                    id: tagHover
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    onClicked: {
+                                        window.accessSel = modelData.id
+                                        accessList.positionViewAtIndex(modelData.n - 1, ListView.Contain)
+                                    }
+                                }
+                                ToolTip.visible: tagHover.containsMouse
+                                ToolTip.text: modelData.role + (modelData.alt ? " — " + modelData.alt : modelData.text ? " — " + modelData.text.substring(0, 80) : "")
+                                ToolTip.delay: 300
+                            }
+                        }
+                    }
+
+                    // The changes found by comparing, on this page.
+                    Item {
+                        id: compareOverlay
+                        visible: window.comparing && preview.status === Image.Ready
+                        x: preview.x + (preview.width - preview.paintedWidth) / 2
+                        y: preview.y + (preview.height - preview.paintedHeight) / 2
+                        width: preview.paintedWidth
+                        height: preview.paintedHeight
+                        z: 30
+                        Repeater {
+                            model: window.compareHere
+                            delegate: Item {
+                                id: change
+                                required property var modelData
+                                readonly property color tint: window.compareColors[modelData.kind] || "#888888"
+                                anchors.fill: parent
+                                // Where it was, for moved lines.
+                                Repeater {
+                                    model: change.modelData.kind === "moved" ? change.modelData.oldBoxes : []
+                                    delegate: Rectangle {
+                                        required property var modelData
+                                        x: modelData[0] * compareOverlay.width - 1
+                                        y: modelData[1] * compareOverlay.height - 1
+                                        width: modelData[2] * compareOverlay.width + 2
+                                        height: modelData[3] * compareOverlay.height + 2
+                                        color: "transparent"
+                                        border.color: change.tint
+                                        border.width: 1
+                                        opacity: 0.5
+                                    }
+                                }
+                                Repeater {
+                                    model: change.modelData.boxes
+                                    delegate: Rectangle {
+                                        required property var modelData
+                                        readonly property bool removed: change.modelData.kind === "removed"
+                                        readonly property bool whole: change.modelData.kind === "page added"
+                                        // Removed text: a bar where it was (before the next word).
+                                        x: modelData[0] * compareOverlay.width - (removed ? 3 : 1)
+                                        y: modelData[1] * compareOverlay.height - 1
+                                        width: removed ? 3 : modelData[2] * compareOverlay.width + 2
+                                        height: modelData[3] * compareOverlay.height + 2
+                                        color: whole ? "transparent" : Qt.rgba(change.tint.r, change.tint.g, change.tint.b, removed ? 1 : 0.22)
+                                        border.color: change.tint
+                                        border.width: whole ? 4 : 1
+                                        MouseArea {
+                                            id: changeHover
+                                            anchors.fill: parent
+                                            anchors.margins: removed ? -4 : 0
+                                            hoverEnabled: true
+                                            acceptedButtons: Qt.NoButton
+                                        }
+                                        ToolTip.visible: changeHover.containsMouse
+                                        ToolTip.text: window.changeText(change.modelData)
+                                        ToolTip.delay: 200
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Text runs (or paragraphs) that can be edited.
                     Item {
                         id: editOverlay
@@ -755,6 +1912,26 @@ ApplicationWindow {
                         height: preview.paintedHeight
                         enabled: !conv.busy
 
+                        Repeater {
+                            model: window.linkOutlines
+                            delegate: Rectangle {
+                                required property var modelData
+                                x: modelData.x * editOverlay.width
+                                y: modelData.y * editOverlay.height
+                                width: modelData.w * editOverlay.width
+                                height: modelData.h * editOverlay.height
+                                color: "transparent"
+                                border.color: window.accent
+                                border.width: 1.5
+                                z: 20
+                                Rectangle {
+                                    width: 16; height: 16; radius: 8
+                                    x: -8; y: -8
+                                    color: window.accent
+                                    Label { anchors.centerIn: parent; text: modelData.n; color: "white"; font.pixelSize: 10; font.bold: true }
+                                }
+                            }
+                        }
                         // A click on empty space adds text there; dragging
                         // draws a text box the text wraps in.
                         MouseArea {
@@ -779,6 +1956,15 @@ ApplicationWindow {
                                 }
                                 window.selection = []
                                 var box = b.width > 12
+                                if (window.linking) {
+                                    if (box && b.height > 6) window.linkBox(Qt.rect(b.x / width, b.y / height, b.width / width, b.height / height))
+                                    else { window.linking = false; window.linkPara = -1; conv.status = "No box linked" }
+                                    return
+                                }
+                                insertDialog.page = conv.previewPage - 1
+                                insertDialog.ph = box ? b.height / height : 0
+                                insertDialog.frames = []
+                                insertDialog.para = -1
                                 insertDialog.px = (box ? b.x : m.x) / width
                                 insertDialog.py = (box ? b.y : m.y) / height
                                 insertDialog.pw = box ? b.width / width : 0
@@ -865,6 +2051,10 @@ ApplicationWindow {
                                             return
                                         if (mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.MetaModifier)) {
                                             window.toggleSelected(box.index)
+                                            return
+                                        }
+                                        if (window.painting && window.copiedLook) {
+                                            window.applyLook(window.copiedLook, [box.index])
                                             return
                                         }
                                         window.selection = []
@@ -1001,6 +2191,119 @@ ApplicationWindow {
                         z: 16
                     }
 
+                    // Small capitals and OpenType features ("onum -liga ss01"), in a menu.
+                    component FeaturesButton: ToolButton {
+                        id: fbtn
+                        property string features: ""
+                        property bool smallCaps: false
+                        signal opening()
+                        signal edited()
+                        text: "ﬁ ▾"
+                        highlighted: smallCaps || features.length > 0
+                        ToolTip.text: "Small capitals and OpenType features: figures, ligatures, kerning, stylistic sets"
+                        ToolTip.visible: hovered && !fmenu.visible
+                        function has(t) { return (" " + features + " ").indexOf(" " + t + " ") >= 0 }
+                        // Turns tags on, or off when the first is on.
+                        function flip(tags) {
+                            var on = has(tags[0])
+                            var list = features.split(/\s+/).filter((s) => s.length > 0 && tags.indexOf(s) < 0)
+                            if (!on) list = list.concat(tags)
+                            features = list.join(" ")
+                            edited()
+                        }
+                        function mark(on) { return on ? "✓ " : "    " }
+                        onClicked: { opening(); fmenu.open() }
+                        Menu {
+                            id: fmenu
+                            y: fbtn.height
+                            MenuItem { text: fbtn.mark(fbtn.smallCaps) + "Small capitals"; onTriggered: { fbtn.smallCaps = !fbtn.smallCaps; fbtn.edited() } }
+                            MenuSeparator {}
+                            MenuItem { text: fbtn.mark(fbtn.has("onum")) + "Old-style figures"; onTriggered: fbtn.flip(["onum"]) }
+                            MenuItem { text: fbtn.mark(fbtn.has("tnum")) + "Tabular figures"; onTriggered: fbtn.flip(["tnum"]) }
+                            MenuItem { text: fbtn.mark(fbtn.has("frac")) + "Fractions"; onTriggered: fbtn.flip(["frac"]) }
+                            MenuItem { text: fbtn.mark(fbtn.has("-liga")) + "No ligatures"; onTriggered: fbtn.flip(["-liga", "-clig"]) }
+                            MenuItem { text: fbtn.mark(fbtn.has("dlig")) + "Rare ligatures"; onTriggered: fbtn.flip(["dlig"]) }
+                            MenuItem { text: fbtn.mark(fbtn.has("-kern")) + "No kerning"; onTriggered: fbtn.flip(["-kern"]) }
+                            MenuSeparator {}
+                            TextField {
+                                width: 220
+                                text: fbtn.features
+                                placeholderText: "Other features: ss01 salt=2 …"
+                                onEditingFinished: { if (text.trim() !== fbtn.features) { fbtn.features = text.trim(); fbtn.edited() } }
+                            }
+                        }
+                    }
+
+                    // Wavy red lines under the words of an editor (`parent`, a TextInput
+                    // or TextEdit) the dictionary does not know, checked a moment after
+                    // typing stops; right-click one for suggestions.
+                    component SpellMarks: Item {
+                        id: sm
+                        // The editor's plain text, in its own positions.
+                        property string plain: ""
+                        property bool active: true
+                        property var marks: []
+                        signal replaced()
+                        anchors.fill: parent
+                        onPlainChanged: spellTimer.restart()
+                        onActiveChanged: spellTimer.restart()
+                        Timer {
+                            id: spellTimer
+                            interval: 300
+                            onTriggered: sm.marks = sm.active && window.spellAsYouType && sm.plain.length > 0 ? JSON.parse(conv.spellMarks(sm.plain)) : []
+                        }
+                        Connections {
+                            target: window
+                            function onSpellAsYouTypeChanged() { spellTimer.restart() }
+                            function onSpellingLearnedChanged() { spellTimer.restart() }
+                        }
+                        function markAt(pos) {
+                            for (var i = 0; i < marks.length; i++)
+                                if (pos >= marks[i][0] && pos <= marks[i][1]) return marks[i]
+                            return null
+                        }
+                        function replace(m, word) {
+                            var t = sm.parent
+                            t.remove(m[0], m[1])
+                            t.insert(m[0], word)
+                            t.cursorPosition = m[0] + word.length
+                            sm.replaced()
+                        }
+                        Repeater {
+                            model: sm.marks
+                            delegate: Canvas {
+                                // Read the layout again when it changes (font, size, wrapping).
+                                readonly property rect a: { sm.parent.contentWidth; sm.parent.contentHeight; sm.parent.width; return sm.parent.positionToRectangle(modelData[0]) }
+                                readonly property rect b: { sm.parent.contentWidth; sm.parent.contentHeight; sm.parent.width; return sm.parent.positionToRectangle(modelData[1]) }
+                                visible: Math.abs(a.y - b.y) < 1 && Math.abs(b.x - a.x) > 1
+                                x: Math.min(a.x, b.x)
+                                y: a.y + a.height - 2
+                                width: Math.abs(b.x - a.x)
+                                height: 3
+                                onWidthChanged: requestPaint()
+                                onPaint: {
+                                    var c = getContext("2d")
+                                    c.reset()
+                                    c.strokeStyle = "#e0201b"
+                                    c.lineWidth = 1
+                                    c.beginPath()
+                                    c.moveTo(0, 2)
+                                    for (var px = 0; px <= width; px += 2) c.lineTo(px, px % 4 === 0 ? 2.5 : 0.5)
+                                    c.stroke()
+                                }
+                            }
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            acceptedButtons: Qt.RightButton
+                            onPressed: (mouse) => {
+                                var m = sm.markAt(sm.parent.positionAt(mouse.x, mouse.y))
+                                if (!m) { mouse.accepted = false; return }
+                                spellMenu.show(sm, m, mapToItem(Overlay.overlay, mouse.x, mouse.y))
+                            }
+                        }
+                    }
+
                     // A paragraph is edited in place too: its text, rewrapped at the
                     // paragraph's width, over the paragraph; the rest of the page
                     // shows the live preview (text moved down, flowed on).
@@ -1037,6 +2340,11 @@ ApplicationWindow {
                                 return al === "right" ? Text.AlignRight : al === "center" ? Text.AlignHCenter : al === "justify" ? Text.AlignJustify : Text.AlignLeft
                             }
                             onTextChanged: if (!editor.rendering) editor.syncPlain()
+                            SpellMarks {
+                                id: paraSpell
+                                plain: editor.plain
+                                active: inPlacePara.visible
+                            }
                             Keys.onEscapePressed: window.closeEditor(true)
                             Keys.onReturnPressed: (event) => {
                                 if (event.modifiers & Qt.ControlModifier) editor.apply(-1); else event.accepted = false
@@ -1083,12 +2391,18 @@ ApplicationWindow {
                             font.underline: underlineBtn.checked
                             font.strikeout: strikeBtn.checked
                             font.letterSpacing: runSpacing.value / 100 * Math.max(4, sizeBox.value * inPlace.k)
+                            font.capitalization: runFeatures.smallCaps ? Font.SmallCaps : Font.MixedCase
                             // Until the text changes the page shows it; then this draws it.
                             color: !inPlace.rendered && (editor.text() !== editor.item.text || editor.styleJson() !== "{}")
                                    ? (editor.pickedColor || editor.item.color || "#000000") : "transparent"
                             selectionColor: Qt.rgba(window.accent.r, window.accent.g, window.accent.b, 0.35)
                             selectedTextColor: color
                             onTextEdited: { lineField.text = text; editor.schedulePreview() }
+                            SpellMarks {
+                                plain: inPlaceInput.text
+                                active: inPlace.visible
+                                onReplaced: { lineField.text = inPlaceInput.text; editor.schedulePreview() }
+                            }
                             onAccepted: editor.apply(-1)
                             Keys.onEscapePressed: window.closeEditor(true)
                             Keys.onTabPressed: editor.apply(window.editIndex + 1 < window.textItems.length ? window.editIndex + 1 : -1)
@@ -1236,13 +2550,287 @@ ApplicationWindow {
                                     onReleased: pic.commit()
                                 }
                             }
+                            // Cropping: drag over the part to keep.
+                            MouseArea {
+                                id: cropArea
+                                visible: window.cropIndex === pic.index
+                                anchors.fill: parent
+                                z: 5
+                                cursorShape: Qt.CrossCursor
+                                property point start
+                                property rect keep: Qt.rect(0, 0, 0, 0)
+                                onPressed: (m) => { start = Qt.point(m.x, m.y); keep = Qt.rect(m.x, m.y, 0, 0) }
+                                onPositionChanged: (m) => {
+                                    if (!pressed) return
+                                    var x = Math.max(0, Math.min(width, m.x)), y = Math.max(0, Math.min(height, m.y))
+                                    keep = Qt.rect(Math.min(start.x, x), Math.min(start.y, y), Math.abs(x - start.x), Math.abs(y - start.y))
+                                }
+                                onReleased: {
+                                    var k = keep
+                                    keep = Qt.rect(0, 0, 0, 0)
+                                    window.cropIndex = -1
+                                    if (k.width < 4 || k.height < 4) { conv.status = "Not cropped"; return }
+                                    conv.changeImage(pic.index, JSON.stringify({ crop: [k.x / width, k.y / height, 1 - (k.x + k.width) / width, 1 - (k.y + k.height) / height] }))
+                                }
+                                Rectangle { anchors.fill: parent; color: Qt.rgba(0, 0, 0, 0.35) }
+                                Rectangle {
+                                    x: cropArea.keep.x; y: cropArea.keep.y
+                                    width: cropArea.keep.width; height: cropArea.keep.height
+                                    color: Qt.rgba(1, 1, 1, 0.35)
+                                    border.color: "#27ae60"; border.width: 2
+                                }
+                            }
                         }
                     }
                     Menu {
                         id: imageMenu
                         property int index: -1
                         MenuItem { text: "Replace picture…"; onTriggered: replacePictureDialog.open() }
+                        MenuItem { text: "Crop…"; onTriggered: { window.cropIndex = imageMenu.index; conv.status = "Drag over the part of the picture to keep — Esc cancels" } }
+                        MenuItem { text: "Turn right"; onTriggered: conv.changeImage(imageMenu.index, JSON.stringify({ rotate: 1 })) }
+                        MenuItem { text: "Turn left"; onTriggered: conv.changeImage(imageMenu.index, JSON.stringify({ rotate: -1 })) }
+                        MenuItem { text: "Mirror left to right"; onTriggered: conv.changeImage(imageMenu.index, JSON.stringify({ flip: "h" })) }
+                        MenuItem { text: "Mirror top to bottom"; onTriggered: conv.changeImage(imageMenu.index, JSON.stringify({ flip: "v" })) }
+                        Menu {
+                            title: "See-through"
+                            Repeater {
+                                model: [75, 50, 25]
+                                delegate: MenuItem {
+                                    required property int modelData
+                                    text: modelData + " % opaque"
+                                    onTriggered: conv.changeImage(imageMenu.index, JSON.stringify({ opacity: modelData / 100 }))
+                                }
+                            }
+                        }
+                        MenuSeparator {}
                         MenuItem { text: "Delete picture"; onTriggered: conv.deleteImage(imageMenu.index) }
+                    }
+
+                    // Links: a thin blue box, and a badge to change or remove the link.
+                    Repeater {
+                        model: conv.editMode && preview.status === Image.Ready ? window.links : []
+                        delegate: Rectangle {
+                            id: lnk
+                            required property var modelData
+                            x: editOverlay.x + modelData.x * editOverlay.width
+                            y: editOverlay.y + modelData.y * editOverlay.height
+                            width: modelData.w * editOverlay.width
+                            height: modelData.h * editOverlay.height
+                            z: 12
+                            color: "transparent"
+                            border.color: "#1565c0"
+                            border.width: 1
+                            Rectangle {
+                                width: 16; height: 16; radius: 8
+                                x: parent.width - 8; y: -8
+                                color: badge.containsMouse ? "#0d47a1" : "#1565c0"
+                                Text { anchors.centerIn: parent; text: "🔗"; font.pixelSize: 9; color: "white" }
+                                MouseArea {
+                                    id: badge
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: { linkDialog.annot = lnk.modelData.annot; linkDialog.box = null; linkDialog.current = lnk.modelData.kind === "page" ? lnk.modelData.label.replace("Page ", "") : lnk.modelData.label; linkDialog.open() }
+                                }
+                                ToolTip.text: lnk.modelData.label
+                                ToolTip.visible: badge.containsMouse
+                            }
+                        }
+                    }
+
+                    // Shapes: in shape mode, click one to change it, drag to move it.
+                    Repeater {
+                        model: conv.editMode && window.shapeMode && preview.status === Image.Ready ? window.shapes : []
+                        delegate: Rectangle {
+                            id: shp
+                            required property var modelData
+                            required property int index
+                            property real dx: 0
+                            property real dy: 0
+                            x: editOverlay.x + modelData.x * editOverlay.width - 2 + dx
+                            y: editOverlay.y + modelData.y * editOverlay.height - 2 + dy
+                            width: Math.max(6, modelData.w * editOverlay.width + 4)
+                            height: Math.max(6, modelData.h * editOverlay.height + 4)
+                            z: 14
+                            color: shpArea.containsMouse || shapePopup.index === index && shapePopup.visible ? Qt.rgba(0.48, 0.19, 0.63, 0.12) : "transparent"
+                            border.color: "#7b1fa2"
+                            border.width: shpArea.containsMouse ? 2 : 0.5
+                            MouseArea {
+                                id: shpArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.SizeAllCursor
+                                enabled: !conv.editBusy && window.drawShape === ""
+                                property point start
+                                property bool moved: false
+                                onPressed: (m) => { start = Qt.point(m.x, m.y); moved = false }
+                                onPositionChanged: (m) => {
+                                    if (!pressed) return
+                                    var ddx = m.x - start.x, ddy = m.y - start.y
+                                    if (!moved && Math.abs(ddx) + Math.abs(ddy) > 5) moved = true
+                                    if (moved) { shp.dx += ddx; shp.dy += ddy }
+                                }
+                                onReleased: {
+                                    if (moved) conv.changeShape(shp.index, JSON.stringify({ dx: shp.dx / editOverlay.width, dy: shp.dy / editOverlay.height }))
+                                }
+                                onClicked: (m) => {
+                                    if (moved) return
+                                    shapePopup.index = shp.index
+                                    shapePopup.shape = shp.modelData
+                                    var p = shp.mapToItem(Overlay.overlay, m.x, m.y)
+                                    shapePopup.x = p.x; shapePopup.y = p.y + 8
+                                    shapePopup.open()
+                                }
+                            }
+                        }
+                    }
+                    Popup {
+                        id: shapePopup
+                        parent: Overlay.overlay
+                        property int index: -1
+                        property var shape: ({})
+                        padding: 10
+                        function set(change) { conv.changeShape(index, JSON.stringify(change)); close() }
+                        component SwatchRow: Row {
+                            id: row
+                            property string current: ""
+                            signal picked(string c)
+                            spacing: 4
+                            Rectangle {
+                                width: 18; height: 18; radius: 9
+                                color: "white"; border.color: "#999999"; border.width: row.current === "" ? 3 : 1
+                                Text { anchors.centerIn: parent; text: "∅"; color: "#c00000"; font.pixelSize: 11 }
+                                MouseArea { anchors.fill: parent; onClicked: row.picked("none") }
+                            }
+                            Repeater {
+                                model: window.swatches.concat(["#ffffff", "#ffd966"])
+                                delegate: Rectangle {
+                                    required property string modelData
+                                    width: 18; height: 18; radius: 9
+                                    color: modelData
+                                    border.color: row.current === modelData ? window.accent : "#999999"
+                                    border.width: row.current === modelData ? 3 : 1
+                                    MouseArea { anchors.fill: parent; onClicked: row.picked(parent.modelData) }
+                                }
+                            }
+                        }
+                        ColumnLayout {
+                            spacing: 6
+                            Label { text: "Fill" }
+                            SwatchRow { current: shapePopup.shape.fill || ""; onPicked: (c) => shapePopup.set({ fill: c }) }
+                            Label { text: "Outline" }
+                            SwatchRow { current: shapePopup.shape.stroke || ""; onPicked: (c) => shapePopup.set({ stroke: c }) }
+                            RowLayout {
+                                Label { text: "Width" }
+                                SpinBox {
+                                    id: shapeWidthBox
+                                    from: 0; to: 40; editable: true
+                                    value: Math.round(shapePopup.shape.width || 1)
+                                    onValueModified: shapePopup.set({ width: value })
+                                }
+                                Label { text: "pt" }
+                            }
+                            Button { text: "Delete shape"; onClicked: shapePopup.set({ delete: true }) }
+                        }
+                    }
+
+                    // Comments: notes as a small sheet, marked text as a faint box; click to open.
+                    Repeater {
+                        model: conv.editMode && preview.status === Image.Ready ? window.topComments : []
+                        delegate: Rectangle {
+                            id: cm
+                            required property var modelData
+                            readonly property bool note: modelData.kind === "Note"
+                            readonly property int answers: window.comments.filter(function (r) { return r.replyTo === cm.modelData.annot }).length
+                            x: editOverlay.x + modelData.x * editOverlay.width
+                            y: editOverlay.y + modelData.y * editOverlay.height
+                            width: Math.max(6, modelData.w * editOverlay.width)
+                            height: Math.max(6, modelData.h * editOverlay.height)
+                            z: 13
+                            color: "transparent"
+                            border.color: cmArea.containsMouse ? "#ef6c00" : (note ? "transparent" : Qt.alpha("#ef6c00", 0.5))
+                            border.width: 1
+                            MouseArea {
+                                id: cmArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                acceptedButtons: cm.note ? Qt.LeftButton : Qt.NoButton
+                                onClicked: commentPopup.show(cm.modelData)
+                            }
+                            // Marked text keeps its lines clickable; the badge opens the comment.
+                            Rectangle {
+                                visible: !cm.note
+                                width: 16; height: 16; radius: 8
+                                x: parent.width - 8; y: -8
+                                color: cmBadge.containsMouse ? "#e65100" : "#ef6c00"
+                                Text { anchors.centerIn: parent; text: cm.answers > 0 ? String(cm.answers) : "✎"; font.pixelSize: 9; color: "white" }
+                                MouseArea { id: cmBadge; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: commentPopup.show(cm.modelData) }
+                            }
+                            ToolTip.text: (cm.modelData.author || "Unknown") + ": " + (cm.modelData.text || window.kindName(cm.modelData.kind))
+                            ToolTip.visible: cmArea.containsMouse || cmBadge.containsMouse
+                            ToolTip.delay: 300
+                        }
+                    }
+
+                    // Placing a note: click where it goes.
+                    MouseArea {
+                        visible: conv.editMode && window.noteMode && preview.status === Image.Ready
+                        x: editOverlay.x
+                        y: editOverlay.y
+                        width: editOverlay.width
+                        height: editOverlay.height
+                        z: 16
+                        cursorShape: Qt.CrossCursor
+                        enabled: !conv.editBusy
+                        onClicked: (m) => {
+                            window.noteMode = false
+                            noteDialog.px = m.x / width
+                            noteDialog.py = m.y / height
+                            noteDialog.open()
+                        }
+                    }
+
+                    // Drawing a new shape: drag where it goes (a line from where the drag starts).
+                    MouseArea {
+                        id: drawArea
+                        visible: conv.editMode && window.drawShape !== "" && preview.status === Image.Ready
+                        x: editOverlay.x
+                        y: editOverlay.y
+                        width: editOverlay.width
+                        height: editOverlay.height
+                        z: 16
+                        cursorShape: Qt.CrossCursor
+                        enabled: !conv.editBusy
+                        property point start
+                        property point end
+                        onPressed: (m) => { start = Qt.point(m.x, m.y); end = start }
+                        onPositionChanged: (m) => { if (pressed) end = Qt.point(m.x, m.y) }
+                        onReleased: {
+                            var lines = window.drawShape === "line" || window.drawShape === "arrow"
+                            var w = end.x - start.x, h = end.y - start.y
+                            if (Math.abs(w) + Math.abs(h) > 6) {
+                                var st = { stroke: window.shapeStroke, width: window.shapeWidth }
+                                if (window.shapeFill && !lines) st.fill = window.shapeFill
+                                if (lines)
+                                    conv.insertShape(window.drawShape, start.x / width, start.y / height, w / width, h / height, JSON.stringify(st))
+                                else
+                                    conv.insertShape(window.drawShape, Math.min(start.x, end.x) / width, Math.min(start.y, end.y) / height, Math.abs(w) / width, Math.abs(h) / height, JSON.stringify(st))
+                            }
+                            start = end = Qt.point(0, 0)
+                            window.drawShape = ""
+                        }
+                        Rectangle {
+                            visible: drawArea.pressed
+                            x: Math.min(drawArea.start.x, drawArea.end.x)
+                            y: Math.min(drawArea.start.y, drawArea.end.y)
+                            width: Math.abs(drawArea.end.x - drawArea.start.x)
+                            height: Math.abs(drawArea.end.y - drawArea.start.y)
+                            radius: window.drawShape === "ellipse" ? Math.min(width, height) / 2 : 0
+                            color: window.shapeFill ? Qt.alpha(window.shapeFill, 0.4) : "transparent"
+                            border.color: window.shapeStroke
+                            border.width: 1.5
+                        }
                     }
 
                     // Redaction: drag a box over what must go.
@@ -1339,6 +2927,8 @@ ApplicationWindow {
                             runFamily.currentIndex = 0
                             runSpacing.value = 0
                             runScale.value = 100
+                            runFeatures.features = ""
+                            runFeatures.smallCaps = false
                             sizeBox.value = Math.round(t.size || 11)
                             if (para) {
                                 var first = t.items && t.items.length > 0 ? window.textItems[t.items[0]] : null
@@ -1382,6 +2972,8 @@ ApplicationWindow {
                             if (runFamily.currentIndex > 0) st.family = runFamily.currentText
                             if (runSpacing.value !== 0) st.spacing = runSpacing.value / 100
                             if (runScale.value !== 100) st.scale = runScale.value / 100
+                            if (runFeatures.features) st.features = runFeatures.features
+                            if (runFeatures.smallCaps) st.smallCaps = true
                             if (sizeTouched) st.size = sizeBox.value
                             if (pickedColor.length > 0) st.color = pickedColor
                             return JSON.stringify(st)
@@ -1405,6 +2997,7 @@ ApplicationWindow {
                                 if (st.family) css.push("font-family:'" + st.family.replace(/'/g, "") + "'")
                                 if (st.script) css.push("vertical-align:" + st.script)
                                 if (st.spacing) css.push("letter-spacing:" + Math.round(st.spacing * 100) + "%")
+                                if (st.smallCaps) css.push("font-variant:small-caps")
                                 var seg = window.esc(plain.substring(i, j)).replace(/\n/g, "<br>")
                                 h += css.length ? "<span style=\"" + css.join(";") + "\">" + seg + "</span>" : seg
                                 i = j
@@ -1440,8 +3033,8 @@ ApplicationWindow {
                             var a = paraField.selectionStart, b = paraField.selectionEnd
                             return a === b ? [0, plain.length] : [a, b]
                         }
-                        function setStyle(key, value) {
-                            var r = range(), cs = charStyles.slice()
+                        function setStyle(key, value, at) {
+                            var r = at || range(), cs = charStyles.slice()
                             for (var i = r[0]; i < r[1]; i++) {
                                 var o = Object.assign({}, cs[i] || {})
                                 if (value === undefined || value === null) delete o[key]; else o[key] = value
@@ -1671,6 +3264,7 @@ ApplicationWindow {
                                     }
                                 }
                                 ToolButton { text: "…"; onClicked: { colorDialog.target = "run"; colorDialog.open() } ToolTip.text: "Other colour"; ToolTip.visible: hovered }
+                                FeaturesButton { id: runFeatures; onEdited: editor.schedulePreview() }
                             }
                             // Character formatting of the selection (or the whole paragraph).
                             Flow {
@@ -1715,6 +3309,19 @@ ApplicationWindow {
                                     }
                                 }
                                 ToolButton { text: "…"; onClicked: { colorDialog.target = "span"; colorDialog.open() } ToolTip.text: "Other colour"; ToolTip.visible: hovered }
+                                FeaturesButton {
+                                    property var span: [0, 0]
+                                    onOpening: {
+                                        span = editor.range()
+                                        var st = editor.styleOf(span[0])
+                                        features = st.features || ""
+                                        smallCaps = !!st.smallCaps
+                                    }
+                                    onEdited: {
+                                        editor.setStyle("features", features || undefined, span)
+                                        editor.setStyle("smallCaps", smallCaps || undefined, span)
+                                    }
+                                }
                                 ToolButton { text: "⌫"; onClicked: { var r = editor.range(); var cs = editor.charStyles.slice(); for (var i = r[0]; i < r[1]; i++) cs[i] = {}; editor.charStyles = cs; editor.rerender(); editor.schedulePreview() } ToolTip.text: "Clear the formatting of the selection"; ToolTip.visible: hovered }
                             }
                             // Paragraph formatting.
@@ -1869,8 +3476,8 @@ ApplicationWindow {
                     }
                 }
 
-                // Editing tools.
-                RowLayout {
+                // Editing tools (wrapping onto more rows when narrow).
+                Flow {
                     Layout.fillWidth: true
                     visible: conv.editMode && conv.pageCount > 0
                     spacing: 6
@@ -1890,7 +3497,9 @@ ApplicationWindow {
                         onClicked: { window.closeEditor(true); window.selection = []; window.paragraphMode = true }
                     }
                     Label {
-                        Layout.fillWidth: true
+                        width: Math.min(implicitWidth, 320)
+                        height: 32
+                        verticalAlignment: Text.AlignVCenter
                         elide: Text.ElideRight
                         color: window.subtle
                         text: window.selection.length > 0 ? window.selection.length + " selected"
@@ -1914,9 +3523,162 @@ ApplicationWindow {
                         ToolTip.visible: hovered
                     }
                     Button {
+                        text: "Shapes"
+                        checkable: true
+                        checked: window.shapeMode
+                        onToggled: { window.closeEditor(true); window.shapeMode = checked }
+                        ToolTip.text: "Show the lines, boxes and drawings of the page: click one to change its colours or width or delete it, drag it to move it"
+                        ToolTip.visible: hovered
+                    }
+                    Button {
+                        text: "Draw ▾"
+                        enabled: !conv.editBusy && !conv.busy
+                        onClicked: drawMenu.popup()
+                        Menu {
+                            id: drawMenu
+                            Repeater {
+                                model: [["rectangle", "Rectangle"], ["ellipse", "Ellipse"], ["line", "Line"], ["arrow", "Arrow"]]
+                                delegate: MenuItem {
+                                    required property var modelData
+                                    text: modelData[1]
+                                    onTriggered: { window.closeEditor(true); window.drawShape = modelData[0]; conv.status = "Drag on the page to draw the " + modelData[1].toLowerCase() + " — Esc cancels" }
+                                }
+                            }
+                            MenuSeparator {}
+                            Menu {
+                                title: "Fill"
+                                Repeater {
+                                    model: [["", "None"], ["#ffd966", "Yellow"], ["#dbe9f6", "Light blue"], ["#1f4e79", "Blue"], ["#c00000", "Red"], ["#2e7d32", "Green"], ["#000000", "Black"]]
+                                    delegate: MenuItem { required property var modelData; text: (window.shapeFill === modelData[0] ? "✓ " : "    ") + modelData[1]; onTriggered: window.shapeFill = modelData[0] }
+                                }
+                            }
+                            Menu {
+                                title: "Outline"
+                                Repeater {
+                                    model: [["#1f4e79", "Blue"], ["#000000", "Black"], ["#c00000", "Red"], ["#2e7d32", "Green"], ["#808080", "Grey"]]
+                                    delegate: MenuItem { required property var modelData; text: (window.shapeStroke === modelData[0] ? "✓ " : "    ") + modelData[1]; onTriggered: window.shapeStroke = modelData[0] }
+                                }
+                            }
+                            Menu {
+                                title: "Width"
+                                Repeater {
+                                    model: [0.75, 1.5, 3, 6]
+                                    delegate: MenuItem { required property real modelData; text: (window.shapeWidth === modelData ? "✓ " : "    ") + modelData + " pt"; onTriggered: window.shapeWidth = modelData }
+                                }
+                            }
+                        }
+                    }
+                    Button {
                         text: "Add picture…"
                         enabled: !conv.editBusy && !conv.busy
                         onClicked: pictureDialog.open()
+                    }
+                    Button {
+                        id: stylesButton
+                        text: window.painting ? "Painting look… (Esc)" : "Look ▾"
+                        highlighted: window.painting
+                        enabled: conv.editMode && !conv.editBusy
+                        onClicked: window.painting ? (window.painting = false) : stylesMenu.popup(stylesButton, 0, stylesButton.height)
+                        ToolTip.text: "Copy the look of text to other text, select text that looks alike, and keep looks as named styles"
+                        ToolTip.visible: hovered
+                        Menu {
+                            id: stylesMenu
+                            readonly property int target: window.editIndex >= 0 ? window.editIndex : window.selection.length > 0 ? window.selection[0] : -1
+                            MenuItem {
+                                text: "Copy look and paint (Ctrl+Shift+C)"
+                                enabled: stylesMenu.target >= 0
+                                onTriggered: window.copyLook()
+                            }
+                            MenuItem {
+                                text: "Paste look on the selection (Ctrl+Shift+V)"
+                                enabled: !!window.copiedLook && window.selection.length > 0
+                                onTriggered: window.applyLook(window.copiedLook, window.selection)
+                            }
+                            MenuItem {
+                                text: "Select text that looks like this"
+                                enabled: stylesMenu.target >= 0
+                                onTriggered: window.selectSimilar()
+                            }
+                            MenuSeparator {}
+                            MenuItem {
+                                text: window.copiedLook ? "Save “" + window.copiedLook.label + "” as a style…" : "Save the copied look as a style…"
+                                enabled: !!window.copiedLook
+                                onTriggered: { styleNameField.text = ""; styleNameDialog.open() }
+                            }
+                            Instantiator {
+                                model: window.savedStyles
+                                delegate: MenuItem {
+                                    text: "Apply " + modelData.name + "  (" + modelData.label + ")"
+                                    enabled: window.selection.length > 0 || window.editIndex >= 0
+                                    onTriggered: window.applyLook(modelData, window.selection.length > 0 ? window.selection : [window.editIndex])
+                                }
+                                onObjectAdded: (index, object) => stylesMenu.insertItem(5 + index, object)
+                                onObjectRemoved: (index, object) => stylesMenu.removeItem(object)
+                            }
+                            Menu {
+                                id: deleteStyleMenu
+                                title: "Delete a style"
+                                enabled: window.savedStyles.length > 0
+                                Instantiator {
+                                    model: window.savedStyles
+                                    delegate: MenuItem { text: modelData.name; onTriggered: window.deleteStyle(modelData.name) }
+                                    onObjectAdded: (index, object) => deleteStyleMenu.insertItem(index, object)
+                                    onObjectRemoved: (index, object) => deleteStyleMenu.removeItem(object)
+                                }
+                            }
+                        }
+                    }
+                    Button {
+                        text: "Link…"
+                        visible: window.selection.length > 0 || window.editIndex >= 0
+                        enabled: !conv.editBusy
+                        onClicked: {
+                            var b = window.selectionBox()
+                            if (!b) return
+                            window.closeEditor(true)
+                            linkDialog.annot = -1
+                            linkDialog.box = b
+                            linkDialog.current = ""
+                            linkDialog.open()
+                        }
+                        ToolTip.text: "Make the selected text a link to a page or a web or e-mail address"
+                        ToolTip.visible: hovered
+                    }
+                    Button {
+                        id: commentButton
+                        text: window.noteMode ? "Click for the note (Esc)" : "Comment ▾"
+                        highlighted: window.noteMode
+                        enabled: conv.editMode && !conv.editBusy && !conv.busy
+                        onClicked: window.noteMode ? (window.noteMode = false) : commentMenu.popup(commentButton, 0, commentButton.height)
+                        ToolTip.text: "Notes, highlights and other review comments"
+                        ToolTip.visible: hovered
+                        Menu {
+                            id: commentMenu
+                            readonly property bool hasText: window.selection.length > 0 || window.editIndex >= 0
+                            MenuItem { text: "Add a note"; onTriggered: { window.noteMode = true; conv.status = "Click where the note goes — Esc cancels" } }
+                            MenuSeparator {}
+                            MenuItem { text: "Highlight the selection"; enabled: commentMenu.hasText; onTriggered: window.markSelection("highlight") }
+                            MenuItem { text: "Underline the selection"; enabled: commentMenu.hasText; onTriggered: window.markSelection("underline") }
+                            MenuItem { text: "Strike out the selection"; enabled: commentMenu.hasText; onTriggered: window.markSelection("strikeout") }
+                            MenuItem { text: "Squiggle under the selection"; enabled: commentMenu.hasText; onTriggered: window.markSelection("squiggly") }
+                            MenuSeparator {}
+                            MenuItem { text: "Comments on this page (" + window.topComments.length + ")…"; onTriggered: commentsDialog.open() }
+                            MenuItem { text: "Save a summary of all comments…"; onTriggered: commentExportDialog.open() }
+                            MenuItem { text: "Your name: " + (conv.commentAuthor || "not set") + "…"; onTriggered: authorDialog.open() }
+                        }
+                    }
+                    Button {
+                        text: "Flow into a box…"
+                        visible: window.paragraphMode && (window.selection.length === 1 || window.editIndex >= 0)
+                        enabled: !conv.editBusy
+                        onClicked: {
+                            var i = window.editIndex >= 0 ? window.editIndex : window.selection[0]
+                            window.closeEditor(true)
+                            window.selection = []
+                            window.startLinking(i)
+                        }
+                        ToolTip.text: "Let the paragraph go on in a box you draw next, on this page or another: what does not fit its own place flows there"
+                        ToolTip.visible: hovered
                     }
                     Button {
                         text: "Join paragraphs"
@@ -1956,9 +3718,24 @@ ApplicationWindow {
                         onClicked: { window.closeEditor(false); conv.redoEdit() }
                     }
                     Button {
+                        id: historyButton
+                        text: "History"
+                        enabled: (conv.editCount > 0 || conv.redoCount > 0) && !conv.editBusy && !conv.busy
+                        onClicked: historyPopup.open()
+                        ToolTip.text: "Every edit of this file: go back to any of them"
+                        ToolTip.visible: hovered
+                    }
+                    Button {
                         text: "Save PDF…"
                         enabled: conv.editCount > 0 && !conv.editBusy
                         onClicked: savePdfDialog.open()
+                    }
+                    CheckBox {
+                        text: "Autosave"
+                        checked: conv.autoSave
+                        onToggled: { conv.autoSave = checked; conv.saveSettings() }
+                        ToolTip.text: "After each edit, write the PDF again where it was last saved"
+                        ToolTip.visible: hovered
                     }
                 }
                 Shortcut {
@@ -1998,8 +3775,12 @@ ApplicationWindow {
                 }
                 Shortcut {
                     sequence: "Esc"
-                    enabled: conv.editMode && window.editIndex < 0 && window.selection.length > 0
-                    onActivated: window.selection = []
+                    enabled: conv.editMode && window.editIndex < 0 && (window.selection.length > 0 || window.painting || window.linking || window.drawShape !== "" || window.cropIndex >= 0 || window.noteMode)
+                    onActivated: {
+                        window.selection = []; window.painting = false
+                        window.drawShape = ""; window.cropIndex = -1; window.noteMode = false
+                        if (window.linking) { window.linking = false; window.linkPara = -1; conv.status = "No box linked" }
+                    }
                 }
                 // Arrow keys move the selected lines by a point (Shift: ten).
                 Shortcut {
@@ -2148,8 +3929,34 @@ ApplicationWindow {
                                 MenuItem { text: "Insert PDF after…"; onTriggered: insertPdfDialog.open() }
                                 MenuItem { text: "Delete page"; enabled: conv.pageCount > 1; onTriggered: conv.pageOp("delete") }
                                 MenuSeparator {}
+                                MenuItem { text: "Headers, footers and watermark…"; onTriggered: marksDialog.open() }
+                                MenuSeparator {}
                                 MenuItem { text: "Save pages as PDF…"; onTriggered: extractDialog.open() }
                                 MenuItem { text: "Split into files…"; onTriggered: splitDialog.open() }
+                            }
+                        }
+                        Button {
+                            text: "Accessibility…"
+                            enabled: !conv.busy
+                            onClicked: accessPanel.visible ? accessPanel.close() : accessPanel.open()
+                            ToolTip.text: "Title, language, tags and reading order for screen readers; add tags to an untagged file"
+                            ToolTip.visible: hovered
+                        }
+                        Button {
+                            id: compareButton
+                            text: conv.compareBusy ? "Comparing…" : "Compare ▾"
+                            enabled: !conv.compareBusy && !conv.busy
+                            onClicked: compareMenu.open()
+                            ToolTip.text: "What changed: words, pictures and pages, against another PDF or the file as it was opened"
+                            ToolTip.visible: hovered
+                            Menu {
+                                id: compareMenu
+                                y: -implicitHeight
+                                MenuItem { text: "With the file as opened"; enabled: conv.editCount > 0 || conv.redoCount > 0; onTriggered: conv.compareWithOriginal() }
+                                MenuItem { text: "With another PDF…"; onTriggered: compareFileDialog.open() }
+                                MenuSeparator {}
+                                MenuItem { text: "Show the changes"; enabled: window.comparing; onTriggered: comparePanel.open() }
+                                MenuItem { text: "Clear the comparison"; enabled: window.comparing; onTriggered: conv.clearComparison() }
                             }
                         }
                     }
@@ -2272,6 +4079,14 @@ ApplicationWindow {
                                     else
                                         conv.clearQueue()
                                 }
+                            }
+                            Button {
+                                readonly property int count: window.recoverable.length
+                                visible: count > 0
+                                text: "Unsaved edits (" + count + ")…"
+                                onClicked: recoverDialog.open()
+                                ToolTip.text: "Files edited in earlier runs whose edits were not saved as PDFs"
+                                ToolTip.visible: hovered
                             }
                         }
                     }
@@ -2600,6 +4415,72 @@ ApplicationWindow {
 
     // Test hooks: PDF2WORD_SCREENSHOT=file.png saves the window and quits;
     // with PDF2WORD_AUTOCONVERT=1 the queue is converted first.
+    Dialog {
+        id: styleNameDialog
+        title: "Save as a style"
+        anchors.centerIn: parent
+        modal: true
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onAccepted: window.saveStyle(styleNameField.text.trim())
+        ColumnLayout {
+            Label { text: window.copiedLook ? window.copiedLook.label + (window.copiedLook.format ? ", " + window.copiedLook.format.align : "") : "" }
+            TextField { id: styleNameField; placeholderText: "Name, e.g. Heading"; Layout.preferredWidth: 280; onAccepted: styleNameDialog.accept() }
+        }
+    }
+    Shortcut { sequence: "Ctrl+Shift+C"; enabled: conv.editMode; onActivated: window.copyLook() }
+    Shortcut {
+        sequence: "Ctrl+Shift+V"
+        enabled: conv.editMode && !!window.copiedLook && window.selection.length > 0
+        onActivated: window.applyLook(window.copiedLook, window.selection)
+    }
+
+    // Suggestions for a word underlined by SpellMarks.
+    Popup {
+        id: spellMenu
+        property var marks: null
+        property var mark: null
+        property string word: ""
+        property var words: []
+        parent: Overlay.overlay
+        padding: 4
+        function show(marks, mark, at) {
+            spellMenu.marks = marks
+            spellMenu.mark = mark
+            word = marks.plain.substring(mark[0], mark[1])
+            words = JSON.parse(conv.spellSuggest(word))
+            x = Math.min(at.x, window.width - 220)
+            y = Math.min(at.y + 4, window.height - 40 - 30 * (words.length + 3))
+            open()
+        }
+        function pick(w) { close(); marks.replace(mark, w) }
+        function accept(remember) {
+            close()
+            conv.spellAccept(word, remember)
+            window.spellingLearned++
+        }
+        ColumnLayout {
+            spacing: 0
+            Repeater {
+                model: spellMenu.words
+                ItemDelegate {
+                    Layout.fillWidth: true
+                    text: modelData
+                    font.bold: true
+                    onClicked: spellMenu.pick(modelData)
+                }
+            }
+            Label {
+                visible: spellMenu.words.length === 0
+                text: "No suggestions"
+                color: "#6b7280"
+                padding: 8
+            }
+            MenuSeparator { Layout.fillWidth: true }
+            ItemDelegate { Layout.fillWidth: true; text: "Ignore “" + spellMenu.word + "”"; onClicked: spellMenu.accept(false) }
+            ItemDelegate { Layout.fillWidth: true; text: "Add to dictionary"; onClicked: spellMenu.accept(true) }
+        }
+    }
+
     function screenshot() {
         window.contentItem.parent.grabToImage(function(result) {
             result.saveToFile(conv.screenshotPath)
@@ -2702,6 +4583,80 @@ ApplicationWindow {
             editor.schedulePreview()
         }
     }
+    // "typo:text" types text with mistakes into a paragraph, takes the first
+    // suggestion for the first one and opens the suggestions for the next.
+    readonly property bool typoDemo: conv.editDemo.startsWith("typo:")
+    Timer {
+        running: window.typoDemo
+        interval: 4000
+        onTriggered: {
+            window.paragraphMode = true
+            var k = 0
+            for (var i = 0; i < window.paragraphs.length; i++)
+                if (window.paragraphs[i].lines > window.paragraphs[k].lines) k = i
+            window.openEditor(k)
+            paraField.insert(0, conv.editDemo.substring(5) + " ")
+        }
+    }
+    Timer {
+        running: window.typoDemo
+        interval: 6000
+        onTriggered: {
+            var sm = paraSpell
+            if (sm.marks.length > 0) {
+                var r = paraField.positionToRectangle(sm.marks[0][0] + 1)
+                spellMenu.show(sm, sm.marks[0], paraField.mapToItem(Overlay.overlay, r.x, r.y + r.height))
+            }
+        }
+    }
+    Timer {
+        running: window.typoDemo
+        interval: 8000
+        onTriggered: {
+            spellMenu.pick(spellMenu.words[0])
+            var sm = paraSpell
+            sm.marks = JSON.parse(conv.spellMarks(sm.plain))
+            if (sm.marks.length > 0) {
+                var r = paraField.positionToRectangle(sm.marks[0][0] + 1)
+                spellMenu.show(sm, sm.marks[0], paraField.mapToItem(Overlay.overlay, r.x, r.y + r.height))
+            }
+        }
+    }
+    // "look:" copies the look of the title line, saves it as a style and
+    // paints it on the first two lines that look like the first bullet.
+    readonly property bool lookDemo: conv.editDemo.startsWith("look:")
+    Timer {
+        running: window.lookDemo
+        interval: 4000
+        onTriggered: {
+            if (conv.editDemo === "look:p") {
+                // Paragraphs: the look of "1. Executive Summary" on "1.1 Key Points".
+                window.paragraphMode = true
+                var from = -1, to = -1
+                for (var j = 0; j < window.paragraphs.length; j++) {
+                    if (window.paragraphs[j].text.indexOf("1. Executive") === 0) from = j
+                    if (window.paragraphs[j].text.indexOf("1.1 Key") === 0) to = j
+                }
+                window.selection = [from]
+                window.copyLook()
+                window.applyLook(window.copiedLook, [to])
+                return
+            }
+            var k = 0
+            for (var i = 0; i < window.textItems.length; i++) if (window.textItems[i].size > window.textItems[k].size) k = i
+            window.selection = [k]
+            window.copyLook()
+            window.saveStyle("Title")
+            for (i = 0; i < window.textItems.length; i++) if (window.textItems[i].text.indexOf("Revenue grew") === 0) { window.selection = [i]; break }
+            window.selectSimilar()
+            window.applyLook(window.copiedLook, window.selection.slice(0, 2))
+        }
+    }
+    Timer {
+        running: window.lookDemo
+        interval: 8000
+        onTriggered: stylesMenu.popup(stylesButton, 0, stylesButton.height)
+    }
     // "clip:" copies two lines, pastes them lower down and nudges them right.
     readonly property bool clipDemo: conv.editDemo.startsWith("clip:")
     Timer {
@@ -2721,6 +4676,263 @@ ApplicationWindow {
     }
     // "rich:" formats part of the longest paragraph and centres it.
     readonly property bool richDemo: conv.editDemo.startsWith("rich:")
+    // The demos above; any other text is the plain replace-and-edit demo.
+    // "feat:features" sets the title in small capitals with the features
+    // and opens the features menu ("feat0:" leaves it closed).
+    readonly property bool featDemo: /^feat0?:/.test(conv.editDemo)
+    Timer {
+        running: window.featDemo
+        interval: 4000
+        onTriggered: {
+            var k = 0
+            for (var i = 0; i < window.textItems.length; i++)
+                if (window.textItems[i].text.indexOf("Quarterly Business") === 0) { k = i; break }
+            window.openEditor(k)
+            runFeatures.smallCaps = true
+            runFeatures.features = conv.editDemo.substring(conv.editDemo.indexOf(":") + 1)
+            editor.schedulePreview()
+        }
+    }
+    Timer {
+        running: window.featDemo
+        interval: 8000
+        onTriggered: if (conv.editDemo.startsWith("feat:")) runFeatures.clicked()
+    }
+    // "link:text" types text into a small box, links a second box and adds
+    // it ("link0:" stops with the dialog open after linking).
+    readonly property bool linkDemo: /^link0?:/.test(conv.editDemo)
+    Timer {
+        running: window.linkDemo
+        interval: 4000
+        onTriggered: {
+            insertDialog.page = conv.previewPage - 1
+            insertDialog.px = 0.08; insertDialog.py = 0.80; insertDialog.pw = 0.38; insertDialog.ph = 0.07
+            insertDialog.frames = []
+            insertDialog.open()
+            insertField.text = conv.editDemo.substring(conv.editDemo.indexOf(":") + 1)
+        }
+    }
+    Timer {
+        running: window.linkDemo
+        interval: 5500
+        onTriggered: { insertDialog.keep = true; insertDialog.close(); window.startLinking(-1) }
+    }
+    Timer {
+        running: window.linkDemo
+        interval: 6500
+        onTriggered: window.linkBox(Qt.rect(0.54, 0.80, 0.38, 0.1))
+    }
+    Timer {
+        running: window.linkDemo && conv.editDemo.startsWith("link:")
+        interval: 7500
+        onTriggered: insertDialog.accept()
+    }
+    // "linkp:" lets the longest paragraph flow on into a box drawn below.
+    Timer {
+        running: conv.editDemo === "linkp:"
+        interval: 4000
+        onTriggered: {
+            window.paragraphMode = true
+            var k = 0
+            for (var i = 0; i < window.paragraphs.length; i++)
+                if (window.paragraphs[i].lines > window.paragraphs[k].lines) k = i
+            window.startLinking(k)
+            window.linkBox(Qt.rect(0.1, 0.8, 0.8, 0.1))
+            insertField.text += " Added text that no longer fits the paragraph's own place goes on in the box drawn for it below, wrapped to that box's width."
+        }
+    }
+    Timer {
+        running: conv.editDemo === "linkp:"
+        interval: 6000
+        onTriggered: insertDialog.accept()
+    }
+    // "shape:" turns the picture, draws an arrow and an ellipse, shows the
+    // page's shapes and opens the popup of the widest.
+    readonly property bool shapeDemo: conv.editDemo === "shape:"
+    Timer {
+        running: window.shapeDemo
+        interval: 3500
+        onTriggered: {
+            conv.changeImage(0, JSON.stringify({ rotate: 1 }))
+        }
+    }
+    Timer {
+        running: window.shapeDemo
+        interval: 6000
+        onTriggered: conv.insertShape("arrow", 0.62, 0.86, -0.18, -0.06, JSON.stringify({ stroke: "#c00000", width: 2 }))
+    }
+    Timer {
+        running: window.shapeDemo
+        interval: 8000
+        onTriggered: conv.insertShape("ellipse", 0.66, 0.82, 0.22, 0.07, JSON.stringify({ stroke: "#1f4e79", fill: "#ffd966", width: 1.5 }))
+    }
+    Timer {
+        running: window.shapeDemo
+        interval: 10500
+        onTriggered: {
+            window.shapeMode = true
+            var k = -1
+            for (var i = 0; i < window.shapes.length; i++)
+                if (window.shapes[i].fill && (k < 0 || window.shapes[i].w > window.shapes[k].w)) k = i
+            if (k < 0) return
+            shapePopup.index = k
+            shapePopup.shape = window.shapes[k]
+            shapePopup.x = 300; shapePopup.y = 120
+            shapePopup.open()
+        }
+    }
+    // "link-add:target" links the "Visit our website" line to the target
+    // and opens the link's badge dialog.
+    Timer {
+        running: conv.editDemo.startsWith("link-add:")
+        interval: 4000
+        onTriggered: {
+            for (var i = 0; i < window.textItems.length; i++)
+                if (window.textItems[i].text.indexOf("Revenue grew") === 0) { window.selection = [i]; break }
+            var b = window.selectionBox()
+            conv.addLink(b.x, b.y, b.w, b.h, conv.editDemo.substring(9))
+        }
+    }
+    Timer {
+        running: conv.editDemo.startsWith("link-add:")
+        interval: 8000
+        onTriggered: {
+            var l = window.links[window.links.length - 1]
+            if (!l) return
+            linkDialog.annot = l.annot; linkDialog.box = null; linkDialog.current = l.label; linkDialog.open()
+        }
+    }
+    // "marks:WATERMARK" adds a page-number footer, a file-name header,
+    // Bates numbers and a watermark through the dialog.
+    Timer {
+        running: conv.editDemo.startsWith("marks:")
+        interval: 3500
+        onTriggered: {
+            marksDialog.open()
+            hLeft.text = "{file}"
+            fCentre.text = "Page {page} of {pages}"
+            batesOn.checked = true
+            batesPrefix.text = "ABC"
+            wmText.text = conv.editDemo.substring(6)
+            wmColor.currentIndex = 1
+        }
+    }
+    Timer {
+        running: conv.editDemo.startsWith("marks:")
+        interval: 5500
+        onTriggered: marksDialog.accept()
+    }
+    // "comment:TEXT" highlights the first heading, adds a note with TEXT,
+    // answers and accepts it, then opens it.
+    Timer {
+        running: conv.editDemo.startsWith("comment:")
+        interval: 3500
+        onTriggered: {
+            var k = 0
+            for (var i = 0; i < window.textItems.length; i++) if (window.textItems[i].text.indexOf("Executive") >= 0) k = i
+            window.selection = [k]
+            window.markSelection("highlight")
+        }
+    }
+    Timer {
+        running: conv.editDemo.startsWith("comment:")
+        interval: 6000
+        onTriggered: conv.addNote(0.82, 0.24, conv.editDemo.substring(8), "#ffd966")
+    }
+    Timer {
+        running: conv.editDemo.startsWith("comment:")
+        interval: 8500
+        onTriggered: {
+            var n = window.topComments.filter(function (c) { return c.kind === "Note" })[0]
+            if (n) conv.changeComment(n.annot, JSON.stringify({ reply: "Done — see the new figure." }))
+        }
+    }
+    Timer {
+        running: conv.editDemo.startsWith("comment:")
+        interval: 11000
+        onTriggered: {
+            var n = window.topComments.filter(function (c) { return c.kind === "Note" })[0]
+            if (n) conv.changeComment(n.annot, JSON.stringify({ state: "Accepted" }))
+        }
+    }
+    Timer {
+        running: conv.editDemo.startsWith("comment:")
+        interval: 13500
+        onTriggered: {
+            var n = window.topComments.filter(function (c) { return c.kind === "Note" })[0]
+            if (n) commentPopup.show(n)
+        }
+    }
+    // "autosave:FILE": a note, saved as FILE, autosave on, a second note
+    // (FILE then holds both).
+    Timer {
+        running: conv.editDemo.startsWith("autosave:")
+        interval: 3000
+        onTriggered: conv.addNote(0.80, 0.20, "Before saving", "#ffd966")
+    }
+    Timer {
+        running: conv.editDemo.startsWith("autosave:")
+        interval: 5000
+        onTriggered: { conv.saveEditedPdf("file://" + conv.editDemo.substring(9)); conv.autoSave = true }
+    }
+    Timer {
+        running: conv.editDemo.startsWith("autosave:")
+        interval: 7000
+        onTriggered: conv.addNote(0.80, 0.40, "Saved by itself", "#9fc5e8")
+    }
+    // "history": three edits, one undone, then the history panel.
+    Timer {
+        running: conv.editDemo === "history"
+        interval: 3000
+        onTriggered: conv.addNote(0.80, 0.20, "First note", "#ffd966")
+    }
+    Timer {
+        running: conv.editDemo === "history"
+        interval: 5000
+        onTriggered: { window.selection = [0]; window.markSelection("underline") }
+    }
+    Timer {
+        running: conv.editDemo === "history"
+        interval: 7000
+        onTriggered: conv.addNote(0.80, 0.40, "Second note", "#9fc5e8")
+    }
+    Timer {
+        running: conv.editDemo === "history"
+        interval: 9000
+        onTriggered: conv.undoEdit()
+    }
+    Timer {
+        running: conv.editDemo === "history"
+        interval: 10200
+        onTriggered: historyPopup.open()
+    }
+    // "access": tags the file, then gives its first picture alternative text.
+    Timer {
+        running: conv.editDemo === "access"
+        interval: 2500
+        onTriggered: accessPanel.open()
+    }
+    Timer {
+        running: conv.editDemo === "access"
+        interval: 4500
+        onTriggered: conv.autoTag("en-US")
+    }
+    Timer {
+        running: conv.editDemo === "access"
+        interval: 8500
+        onTriggered: {
+            var els = window.access.elements || []
+            for (var i = 0; i < els.length; i++)
+                if (els[i].role === "Figure") { window.accessChange([{ elem: els[i].id, alt: "Company logo" }]); window.accessSel = els[i].id; break }
+        }
+    }
+    // "compare:OLD": compares the file with OLD.
+    Timer {
+        running: conv.editDemo.startsWith("compare:")
+        interval: 3000
+        onTriggered: conv.compareWith(Qt.url("file://" + conv.editDemo.substring(8)))
+    }
+    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare):/.test(conv.editDemo)
     Timer {
         running: window.richDemo
         interval: 4000
@@ -2798,7 +5010,7 @@ ApplicationWindow {
         onTriggered: window.openEditor(window.textItems.length - 1)
     }
     Timer {
-        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo && !window.boxDemo && !window.narrowDemo && !window.richDemo && !window.clipDemo && !window.formDemo && !window.joinDemo && !window.spellDemo && !window.regexDemo && !window.inplaceDemo
+        running: conv.editDemo.length > 0 && !window.namedDemo
         interval: 4000
         onTriggered: conv.editRun(0, conv.editDemo, true, "{}")
     }
@@ -2816,7 +5028,7 @@ ApplicationWindow {
         }
     }
     Timer {
-        running: conv.editDemo.length > 0 && !window.paraDemo && !window.ocrDemo && !window.findDemo && !window.pageDemo && !window.boxDemo && !window.narrowDemo && !window.richDemo && !window.clipDemo && !window.formDemo && !window.joinDemo && !window.spellDemo && !window.regexDemo && !window.inplaceDemo
+        running: conv.editDemo.length > 0 && !window.namedDemo
         interval: 7500
         onTriggered: {
             if (window.textItems.length > 1) {
@@ -2830,7 +5042,7 @@ ApplicationWindow {
     }
     Timer {
         running: conv.screenshotPath.length > 0
-        interval: conv.editDemo.length > 0 ? 10500 : 6000
+        interval: conv.editDemo.startsWith("comment:") ? 15000 : conv.editDemo === "history" ? 11500 : conv.editDemo === "access" ? 13000 : conv.editDemo.length > 0 ? 10500 : 6000
         onTriggered: conv.autoConvert ? conv.convert() : window.screenshot()
     }
     Connections {

@@ -16,7 +16,10 @@
 //! Edits are saved as incremental updates (fast for big files); [`compact`]
 //! rewrites a file without its earlier revisions.
 
+mod access;
 mod annots;
+mod comments;
+mod compare;
 mod compose;
 mod conform;
 mod content;
@@ -24,14 +27,16 @@ mod flow;
 mod fontmatch;
 mod fonts;
 mod history;
+mod links;
 mod objects;
 mod quality;
+mod trials;
 mod tables;
 mod search;
 mod tags;
 mod typeset;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context};
@@ -42,12 +47,17 @@ use content::{apply, apply_vec, fmt, fmt_mat, invert, mul, neutralize, quote_pre
 use fonts::{deref, encode_in_font, fallback_pieces, fallback_text, installed_variant, is_rtl, needs_shaping, pieces_advance, resource_fonts, split_codes, Ctx, FontMeta, Piece};
 use objects::{group_lines, group_lines_of, group_paragraphs, group_runs, page_objects, run_geom, run_text, Line, PObj, PageObjects, Para, RunGeom, Src};
 
+pub use access::{accessibility, apply_access, auto_tag, AccessChange, AccessInfo, AccessIssue, AutoTagReport, Severity, StructElem, ROLES};
 pub use objects::{Align, ObjPath};
 pub use annots::{annotation_texts, AnnotItem, AnnotKind};
+pub use comments::{comment_summary, page_comments, CommentChange, CommentItem, CommentKind, MarkupKind, ReviewState};
+pub use compare::{compare_pdfs, mark_changes, Change, ChangeKind, Comparison, PageComparison};
 pub use conform::{document_status, DocumentStatus};
-pub use history::History;
+pub use history::{History, Step};
+pub use links::{page_links, LinkChange, LinkItem, LinkTarget};
 pub use quality::{check_edits, EditQuality, PageQuality};
-pub use search::{dictionaries, spell_check, Misspelling, SpellCheck, StyleFilter};
+pub use trials::{edit_trials, EditTrial};
+pub use search::{dictionaries, personal_words_path, spell_check, Misspelling, SpellCheck, Speller, StyleFilter};
 pub use tables::{TableCell, TableInfo};
 
 use crate::extract::PageTransform;
@@ -116,6 +126,8 @@ pub struct PageText {
     /// text): [`outlined_text`] can recognise them.
     pub outlined_shapes: usize,
     pub images: Vec<ImageItem>,
+    /// Lines, boxes and other drawn shapes ([`TextEdit::Shape`] changes one).
+    pub shapes: Vec<ShapeItem>,
     /// Data tables, with their cells ([`TextEdit::Cell`] edits a cell).
     pub tables: Vec<TableInfo>,
 }
@@ -131,6 +143,43 @@ pub struct ImageItem {
     pub h: f32,
 }
 
+/// A drawn shape on a page (a painted path).
+#[derive(Clone, Debug)]
+pub struct ShapeItem {
+    pub path: ObjPath,
+    /// Box as fractions of the displayed page (0..1, origin top-left).
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Fill and outline colours (`None`: not filled, no outline).
+    pub fill: Option<[u8; 3]>,
+    pub stroke: Option<[u8; 3]>,
+    /// Outline width in points.
+    pub line_width: f32,
+}
+
+/// A change to a shape. Colours: `Some(None)` removes the fill or outline.
+#[derive(Clone, Debug)]
+pub enum ShapeChange {
+    Delete,
+    /// Moves it by (`dx`, `dy`), fractions of the displayed page.
+    Move { dx: f32, dy: f32 },
+    Style { fill: Option<Option<[u8; 3]>>, stroke: Option<Option<[u8; 3]>>, line_width: Option<f32> },
+}
+
+/// A shape to draw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShapeKind {
+    #[default]
+    Rectangle,
+    Ellipse,
+    /// From the box's top-left corner to its bottom-right one.
+    Line,
+    /// A line with a head at the bottom-right end.
+    Arrow,
+}
+
 /// A change to a picture.
 #[derive(Clone, Debug)]
 pub enum ImageChange {
@@ -139,6 +188,16 @@ pub enum ImageChange {
     Place { x: f32, y: f32, w: f32, h: f32 },
     /// Shows another picture (PNG, JPEG …) in the same place.
     Replace { file: std::path::PathBuf },
+    /// Hides parts of the picture: shares of its shown width and height
+    /// cut off at the left, top, right and bottom.
+    Crop { left: f32, top: f32, right: f32, bottom: f32 },
+    /// Turns the picture a quarter turn clockwise (`quarters` times; negative
+    /// for anticlockwise) about its middle.
+    Rotate { quarters: i32 },
+    /// Mirrors the picture left to right (or top to bottom) in its place.
+    Flip { vertical: bool },
+    /// Makes the picture see-through (1 opaque, 0 invisible).
+    Opacity { value: f32 },
 }
 
 /// Style of newly added text.
@@ -154,8 +213,64 @@ pub struct NewTextStyle {
     /// inside it. `None`: one line per line of the text.
     pub width: Option<f32>,
     /// Alignment of the lines in the box (left by default; justified lines
-    /// are set flush left).
+    /// spread their words, but the last line of a paragraph is flush left).
     pub align: Option<Align>,
+    /// Tab stops for tab characters in the text (lines with tabs are not
+    /// wrapped). Without stops, tabs go to every half inch.
+    pub tabs: Vec<TabStop>,
+    /// OpenType features (see [`StyleChange::features`]).
+    pub features: String,
+    /// Small capitals: lowercase letters drawn as smaller capitals.
+    pub small_caps: bool,
+}
+
+/// How text after a tab is aligned on its stop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabKind {
+    #[default]
+    Left,
+    Right,
+    Center,
+    /// The decimal point (or the end of a number without one) on the stop.
+    Decimal,
+}
+
+/// A tab stop: `pos` points from the left of the text, with an optional
+/// leader character filling the gap before the text (".", "-", "_").
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TabStop {
+    pub pos: f32,
+    pub kind: TabKind,
+    pub leader: Option<char>,
+}
+
+impl TabStop {
+    /// Parses stops like "300r." (right-aligned at 300 pt, dot leaders),
+    /// "120", "200c", "250d_" separated by commas or spaces: the position in
+    /// points, then l/r/c/d for the alignment, then the leader character.
+    pub fn parse_list(s: &str) -> Vec<TabStop> {
+        let mut out: Vec<TabStop> = s
+            .split([',', ' ', ';'])
+            .filter_map(|t| {
+                let t = t.trim();
+                let num: String = t.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+                let num = num.trim_end_matches('.');
+                let pos: f32 = num.parse().ok()?;
+                let mut rest = t[num.len()..].chars().peekable();
+                let kind = match rest.peek().map(|c| c.to_ascii_lowercase()) {
+                    Some('r') => TabKind::Right,
+                    Some('c') => TabKind::Center,
+                    Some('d') => TabKind::Decimal,
+                    Some('l') => TabKind::Left,
+                    _ => return Some(TabStop { pos, kind: TabKind::Left, leader: rest.next() }),
+                };
+                rest.next();
+                Some(TabStop { pos, kind, leader: rest.next() })
+            })
+            .collect();
+        out.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+        out
+    }
 }
 
 /// Raised or lowered text.
@@ -184,6 +299,14 @@ pub struct StyleChange {
     pub letter_spacing: Option<f32>,
     /// Horizontal scale of the letters (1 = unchanged).
     pub scale: Option<f32>,
+    /// OpenType features, like "onum tnum -liga ss01 salt=2": a tag turns a
+    /// feature on, "-tag" off, "tag=n" picks alternate n. The text is set in
+    /// the installed font of its family, which has the features.
+    pub features: Option<String>,
+    /// Small capitals: lowercase letters drawn as smaller capitals.
+    pub small_caps: Option<bool>,
+    /// Size relative to the current one (1 = unchanged).
+    pub size_scale: Option<f32>,
 }
 
 impl StyleChange {
@@ -205,6 +328,12 @@ impl StyleChange {
             script: other.script.or(self.script),
             letter_spacing: other.letter_spacing.or(self.letter_spacing),
             scale: other.scale.or(self.scale),
+            features: other.features.clone().or_else(|| self.features.clone()),
+            small_caps: other.small_caps.or(self.small_caps),
+            size_scale: match (self.size_scale, other.size_scale) {
+                (Some(a), Some(b)) => Some(a * b),
+                (a, b) => b.or(a),
+            },
         }
     }
 }
@@ -289,6 +418,140 @@ pub enum TextEdit {
     /// the cell's box (fractions of the displayed page). With `fit` the text
     /// is made smaller when it would not fit the cell. A `\n` starts a new line.
     Cell { page: usize, x: f32, y: f32, w: f32, h: f32, objects: Vec<ObjPath>, text: String, fit: bool },
+    /// New text flowing through linked boxes: it wraps in the first, and
+    /// what does not fit goes on in the next (on any page), like threaded
+    /// text frames. Text left over after the last box is reported.
+    Story { frames: Vec<Frame>, text: String, size: f32, color: [u8; 3], style: NewTextStyle },
+    /// Changes a drawn shape ([`PageText::shapes`]).
+    Shape { page: usize, path: ObjPath, change: ShapeChange },
+    /// Draws a shape in a box (fractions of the displayed page; a line goes
+    /// from its top-left to its bottom-right corner, so `w` or `h` can be
+    /// negative). `line_width` in points.
+    InsertShape { page: usize, kind: ShapeKind, x: f32, y: f32, w: f32, h: f32, fill: Option<[u8; 3]>, stroke: Option<[u8; 3]>, line_width: f32 },
+    /// Adds, retargets or removes a link ([`page_links`]).
+    Link { page: usize, change: LinkChange },
+    /// Adds, answers, marks, recolours or removes a comment ([`page_comments`]).
+    Comment { page: usize, change: CommentChange },
+    /// Writes a header, footer or watermark ([`page_mark_edits`] makes them
+    /// for a whole document): one line of `text`, `margin` points from the
+    /// page's edges, turned `angle` degrees anticlockwise, see-through with
+    /// `opacity` < 1, behind the page's content or over it.
+    Stamp { page: usize, text: String, place: StampPlace, margin: f32, size: f32, color: [u8; 3], style: NewTextStyle, angle: f32, opacity: f32, behind: bool },
+}
+
+/// Where a stamp goes on the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StampPlace {
+    Header(Align),
+    Footer(Align),
+    /// The middle of the page (watermarks).
+    Center,
+}
+
+/// Headers, footers, page numbers, Bates numbers and a watermark for the
+/// pages of a document. Header and footer texts (left, centre, right) can
+/// hold `{page}`, `{pages}`, `{bates}`, `{date}` and `{file}`.
+#[derive(Clone, Debug, Default)]
+pub struct PageMarks {
+    pub header: [String; 3],
+    pub footer: [String; 3],
+    pub size: f32,
+    pub color: [u8; 3],
+    pub style: NewTextStyle,
+    /// Distance from the page's edges, in points.
+    pub margin: f32,
+    /// Pages to mark (from 0); empty for all.
+    pub pages: Vec<usize>,
+    /// The number `{page}` shows on the first marked page.
+    pub first_number: usize,
+    pub bates: Option<Bates>,
+    pub watermark: Option<Watermark>,
+    /// Replaces `{file}` (the document's name).
+    pub file_name: String,
+}
+
+/// Bates numbers: `prefix`, the number with at least `digits` digits
+/// (counting from `start` on the first marked page), `suffix`.
+#[derive(Clone, Debug, Default)]
+pub struct Bates {
+    pub prefix: String,
+    pub suffix: String,
+    pub start: u64,
+    pub digits: usize,
+}
+
+/// Big text across the middle of the page.
+#[derive(Clone, Debug)]
+pub struct Watermark {
+    pub text: String,
+    pub size: f32,
+    pub color: [u8; 3],
+    pub opacity: f32,
+    /// Degrees anticlockwise.
+    pub angle: f32,
+    /// Behind the page's content (else over it).
+    pub behind: bool,
+}
+
+/// The stamps that put `marks` on a document of `page_count` pages.
+pub fn page_mark_edits(page_count: usize, marks: &PageMarks) -> Vec<TextEdit> {
+    let pages: Vec<usize> = if marks.pages.is_empty() { (0..page_count).collect() } else { marks.pages.iter().copied().filter(|p| *p < page_count).collect() };
+    let date = chrono_free_date();
+    let mut out = Vec::new();
+    let size = if marks.size > 0.0 { marks.size } else { 10.0 };
+    let margin = if marks.margin > 0.0 { marks.margin } else { 28.0 };
+    for (k, page) in pages.iter().enumerate() {
+        let number = marks.first_number.max(1) + k;
+        let bates = marks.bates.as_ref().map(|b| format!("{}{:0width$}{}", b.prefix, b.start + k as u64, b.suffix, width = b.digits)).unwrap_or_default();
+        let fill = |t: &str| {
+            t.replace("{page}", &number.to_string())
+                .replace("{pages}", &(marks.first_number.max(1) + pages.len() - 1).to_string())
+                .replace("{bates}", &bates)
+                .replace("{date}", &date)
+                .replace("{file}", &marks.file_name)
+        };
+        let aligns = [Align::Left, Align::Center, Align::Right];
+        for (texts, header) in [(&marks.header, true), (&marks.footer, false)] {
+            for (t, align) in texts.iter().zip(aligns) {
+                if t.trim().is_empty() {
+                    continue;
+                }
+                let place = if header { StampPlace::Header(align) } else { StampPlace::Footer(align) };
+                out.push(TextEdit::Stamp { page: *page, text: fill(t), place, margin, size, color: marks.color, style: marks.style.clone(), angle: 0.0, opacity: 1.0, behind: false });
+            }
+        }
+        if let Some(w) = marks.watermark.as_ref().filter(|w| !w.text.trim().is_empty()) {
+            out.push(TextEdit::Stamp { page: *page, text: fill(&w.text), place: StampPlace::Center, margin, size: w.size, color: w.color, style: marks.style.clone(), angle: w.angle, opacity: w.opacity, behind: w.behind });
+        }
+    }
+    out
+}
+
+/// Today's date (year-month-day, UTC), without a date library.
+fn chrono_free_date() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    // Days since 1970-01-01 to a civil date (H. Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// A box on a page (fractions of the displayed page) that text flows through.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Frame {
+    pub page: usize,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 impl TextEdit {
@@ -306,7 +569,13 @@ impl TextEdit {
             | TextEdit::AnnotationText { page, .. }
             | TextEdit::StyledRun { page, .. }
             | TextEdit::Paragraph { page, .. }
-            | TextEdit::Cell { page, .. } => *page,
+            | TextEdit::Cell { page, .. }
+            | TextEdit::Shape { page, .. }
+            | TextEdit::InsertShape { page, .. }
+            | TextEdit::Link { page, .. }
+            | TextEdit::Comment { page, .. }
+            | TextEdit::Stamp { page, .. } => *page,
+            TextEdit::Story { frames, .. } => frames.first().map(|f| f.page).unwrap_or(0),
         }
     }
 }
@@ -459,6 +728,163 @@ pub fn text_items(input: &Path, password: Option<&str>, page: usize, pdfium_path
 /// Applies `edits` to `input` and writes the result to `output` (a different
 /// file) as an incremental update of the original.
 pub fn apply_edits(input: &Path, password: Option<&str>, edits: &[TextEdit], output: &Path, pdfium_path: Option<&Path>) -> anyhow::Result<EditReport> {
+    // Text followed by dot leaders is not condensed to keep its width:
+    // the leaders give way instead.
+    let mut edits = edits.to_vec();
+    let fitted: BTreeSet<usize> = edits.iter().filter(|e| matches!(e, TextEdit::Replace { fit: true, .. } | TextEdit::Restyle { fit: true, .. } | TextEdit::StyledRun { fit: true, .. })).map(TextEdit::page).collect();
+    for page in fitted {
+        let Ok((objs, _, _)) = object_boxes(input, password, page, pdfium_path) else { continue };
+        if !objs.iter().any(|o| is_leader(&o.text)) {
+            continue;
+        }
+        for e in edits.iter_mut().filter(|e| e.page() == page) {
+            let (TextEdit::Replace { objects, fit, .. } | TextEdit::Restyle { objects, fit, .. } | TextEdit::StyledRun { objects, fit, .. }) = e else { continue };
+            let mine: Vec<&ObjBox> = objs.iter().filter(|o| objects.contains(&o.path)).collect();
+            let Some(last) = mine.iter().max_by(|a, b| a.r.total_cmp(&b.r)) else { continue };
+            if objs.iter().any(|l| is_leader(&l.text) && !objects.contains(&l.path) && (l.base - last.base).abs() < 0.3 * last.size && l.l >= last.r - 1.0 && l.l - last.r < 3.0 * last.size) {
+                *fit = false;
+            }
+        }
+    }
+    let edits = edits.as_slice();
+    let report = apply_edits_once(input, password, edits, output, pdfium_path)?;
+    // Text that got longer runs into dot leaders after it: the leaders
+    // give way, redrawn in the room that is left.
+    let lines_edited: BTreeSet<usize> = edits
+        .iter()
+        .filter(|e| matches!(e, TextEdit::Replace { .. } | TextEdit::Restyle { .. } | TextEdit::StyledRun { .. }))
+        .map(TextEdit::page)
+        .collect();
+    let mut fixes = Vec::new();
+    for page in lines_edited {
+        fixes.extend(leader_fixes(input, output, password, page, pdfium_path).unwrap_or_default());
+    }
+    if fixes.is_empty() {
+        return Ok(report);
+    }
+    let tmp = output.with_extension("leaders.pdf");
+    std::fs::copy(output, &tmp)?;
+    let r = apply_edits_once(&tmp, password, &fixes, output, pdfium_path);
+    let _ = std::fs::remove_file(&tmp);
+    r?;
+    Ok(report)
+}
+
+/// Lowercase letters with small caps on become capitals drawn smaller.
+fn small_caps(chars: &mut [char], changes: &mut [StyleChange]) {
+    for (c, ch) in chars.iter_mut().zip(changes.iter_mut()) {
+        if ch.small_caps != Some(true) {
+            continue;
+        }
+        ch.small_caps = None;
+        let mut up = c.to_uppercase();
+        if let (true, Some(u), None) = (c.is_lowercase(), up.next(), up.next()) {
+            *c = u;
+            ch.size_scale = Some(ch.size_scale.unwrap_or(1.0) * SMALL_CAPS);
+        }
+    }
+}
+
+/// A part of new text: installed font, pieces, advance and size.
+type NewPart = (usize, Vec<Piece>, f64, f64);
+
+/// Size of synthetic small capitals relative to capitals.
+const SMALL_CAPS: f32 = 0.78;
+
+/// Whether a run is a leader: dots, dashes or rules between an entry and its
+/// page number or price.
+fn is_leader(text: &str) -> bool {
+    let t = text.trim();
+    t.chars().filter(|c| matches!(c, '.' | '·' | '…' | '-' | '_')).count() >= 4 && t.chars().all(|c| matches!(c, '.' | '·' | '…' | '-' | '_') || c.is_whitespace())
+}
+
+/// A text object's text and box on the displayed page (left, top, right,
+/// bottom), its baseline and size.
+struct ObjBox {
+    path: ObjPath,
+    text: String,
+    l: f64,
+    r: f64,
+    base: f64,
+    size: f64,
+    font: String,
+    serif: bool,
+    color: [u8; 3],
+}
+
+fn object_boxes(input: &Path, password: Option<&str>, page: usize, pdfium_path: Option<&Path>) -> anyhow::Result<(Vec<ObjBox>, f64, f64)> {
+    let pdfium = crate::load_pdfium(pdfium_path)?;
+    let doc = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
+    let p = doc.pages().get(page as i32).map_err(|e| anyhow!("page {}: {e}", page + 1))?;
+    let a = analyse(&p)?;
+    let out = a
+        .po
+        .objs
+        .iter()
+        .filter_map(|o| {
+            let text: String = o.seq.iter().filter(|(_, g)| !g).map(|(c, _)| *c).collect();
+            let (mut l, mut r) = (f64::MAX, f64::MIN);
+            for bx in o.boxes.iter().zip(&o.seq).filter(|(_, (_, g))| !g).map(|(b, _)| b) {
+                for (x, y) in [(bx[0], bx[1]), (bx[2], bx[3])] {
+                    let d = a.tf.point(x as f32, y as f32);
+                    l = l.min(d.0 as f64);
+                    r = r.max(d.0 as f64);
+                }
+            }
+            let o0 = apply(&o.to_page, o.origin.0, o.origin.1);
+            let base = a.tf.point(o0.0 as f32, o0.1 as f32).1 as f64;
+            (l < r).then(|| ObjBox { path: o.path.clone(), text, l, r, base, size: o.size as f64, font: o.font.clone(), serif: o.serif, color: o.color })
+        })
+        .collect();
+    Ok((out, a.tf.width() as f64, a.tf.height() as f64))
+}
+
+/// Edits that redraw the leaders of `page` that the text before them now
+/// overlaps (and did not before), in the room left before their end.
+fn leader_fixes(before: &Path, after: &Path, password: Option<&str>, page: usize, pdfium_path: Option<&Path>) -> anyhow::Result<Vec<TextEdit>> {
+    // The objects ending in a leader's room on its line.
+    let into = |objs: &[ObjBox], l: &ObjBox| -> Option<f64> {
+        objs.iter()
+            .filter(|p| !is_leader(&p.text) && (p.base - l.base).abs() < 0.3 * l.size && p.l < l.l && p.r > l.l - 0.2 * l.size)
+            .map(|p| p.r)
+            .reduce(f64::max)
+    };
+    let (objs, dw, dh) = object_boxes(after, password, page, pdfium_path)?;
+    let hit: Vec<(&ObjBox, f64)> = objs.iter().filter(|l| is_leader(&l.text)).filter_map(|l| into(&objs, l).map(|e| (l, e))).collect();
+    if hit.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (old, _, _) = object_boxes(before, password, page, pdfium_path)?;
+    let mut out = Vec::new();
+    for (l, edge) in hit {
+        if old.iter().any(|o| o.text == l.text && (o.l - l.l).abs() < 1.0 && (o.base - l.base).abs() < 1.0 && into(&old, o).is_some()) {
+            continue;
+        }
+        let start = edge + 0.3 * l.size;
+        // The leader's repeating unit (". " or "."), and its width.
+        let t = l.text.trim();
+        let unit = if t.contains(' ') { t.split_inclusive(' ').next().unwrap_or(t).to_string() } else { t.chars().next().map(String::from).unwrap_or_default() };
+        let units = (t.chars().count() as f64 / unit.chars().count().max(1) as f64).max(1.0);
+        let unit_w = (l.r - l.l) / units;
+        let n = ((l.r - start) / unit_w * 0.95).floor();
+        out.push(TextEdit::Delete { page, objects: vec![l.path.clone()] });
+        if n >= 2.0 {
+            let serif = l.serif || l.font.to_ascii_lowercase().contains("times");
+            out.push(TextEdit::Insert {
+                page,
+                x: ((l.r - n * unit_w) / dw) as f32,
+                y: ((l.base - 0.8 * l.size) / dh) as f32,
+                text: unit.repeat(n as usize).trim_end().to_string(),
+                size: l.size as f32,
+                color: l.color,
+                style: NewTextStyle { family: if serif { "serif".into() } else { String::new() }, ..Default::default() },
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn apply_edits_once(input: &Path, password: Option<&str>, edits: &[TextEdit], output: &Path, pdfium_path: Option<&Path>) -> anyhow::Result<EditReport> {
     let pdfium = crate::load_pdfium(pdfium_path)?;
     let bytes = std::fs::read(input).with_context(|| format!("could not read {}", input.display()))?;
     let pdoc = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
@@ -466,6 +892,14 @@ pub fn apply_edits(input: &Path, password: Option<&str>, edits: &[TextEdit], out
     let status = conform::status_of(&prev);
     let mut s = Session::new(&pdoc, prev.clone())?;
     s.pdfa1 = status.pdfa.as_deref().is_some_and(|p| p.starts_with("PDF/A-1"));
+    // Stories become text in each of their boxes.
+    let mut expanded = Vec::new();
+    for e in edits {
+        if let TextEdit::Story { frames, text, size, color, style } = e {
+            expanded.extend(s.story_edits(frames, text, *size, *color, style)?);
+        }
+    }
+    let edits: Vec<&TextEdit> = edits.iter().filter(|e| !matches!(e, TextEdit::Story { .. })).chain(expanded.iter()).collect();
     let mut by_page: BTreeMap<usize, Vec<&TextEdit>> = BTreeMap::new();
     for e in edits {
         if e.page() >= s.page_ids.len() {
@@ -1033,7 +1467,16 @@ impl Analysis {
                 ImageItem { path: im.path.clone(), x: (r.0 / pw) as f32, y: (r.1 / ph) as f32, w: ((r.2 - r.0) / pw) as f32, h: ((r.3 - r.1) / ph) as f32 }
             })
             .collect();
-        PageText { width: pw as f32, height: ph as f32, items, paragraphs, outlined_shapes: self.outline_shapes().len(), images, tables: Vec::new() }
+        let shapes = self
+            .po
+            .shapes
+            .iter()
+            .map(|sh| {
+                let r = disp_rect(&self.tf, sh.rect);
+                ShapeItem { path: sh.path.clone(), x: (r.0 / pw) as f32, y: (r.1 / ph) as f32, w: ((r.2 - r.0) / pw) as f32, h: ((r.3 - r.1) / ph) as f32, fill: sh.fill, stroke: sh.stroke, line_width: sh.width }
+            })
+            .collect();
+        PageText { width: pw as f32, height: ph as f32, items, paragraphs, outlined_shapes: self.outline_shapes().len(), images, shapes, tables: Vec::new() }
     }
 
     /// Letter-like outline shapes away from real text (display points: left, top, right, bottom).
@@ -1188,6 +1631,9 @@ struct CPlan {
     res_dirty: bool,
     splices: Vec<(usize, usize, Out)>,
     appended: Vec<Out>,
+    /// Headers, footers and watermarks: (behind the page's content, graphics
+    /// state set first, the text). Drawn as pagination artifacts.
+    stamps: Vec<(bool, String, Out)>,
     /// Tagged PDF: the page's content belongs to the logical structure.
     tagged: bool,
     /// Next free marked-content id; ids given to pieces of split sequences
@@ -1278,6 +1724,14 @@ fn xobject_names(doc: &lopdf::Document, res: &Dictionary, subtype: &[u8]) -> Has
 }
 
 impl<'a, 'b> Session<'a, 'b> {
+    /// `text` shaped in installed font `fb` with OpenType `features`.
+    fn featured_pieces(&mut self, fb: usize, text: &str, features: &str) -> Vec<Piece> {
+        self.ctx.features = fonts::parse_features(features);
+        let p = fallback_pieces(&mut self.ctx, fb, text);
+        self.ctx.features.clear();
+        p
+    }
+
     fn new(pdoc: &'a PdfDocument<'b>, doc: lopdf::Document) -> anyhow::Result<Self> {
         let page_ids: Vec<ObjectId> = doc.get_pages().into_values().collect();
         if page_ids.len() != pdoc.pages().len() as usize {
@@ -1360,6 +1814,7 @@ impl<'a, 'b> Session<'a, 'b> {
             res_dirty: false,
             splices: Vec::new(),
             appended: Vec::new(),
+            stamps: Vec::new(),
             tagged: false,
             next_mcid: 0,
             splits: Vec::new(),
@@ -1413,7 +1868,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 | TextEdit::Paragraph { objects, .. }
                 | TextEdit::StyledRun { objects, .. }
                 | TextEdit::Cell { objects, .. } => objects,
-                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } => &[],
+                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } | TextEdit::Story { .. } | TextEdit::Shape { .. } | TextEdit::InsertShape { .. } | TextEdit::Link { .. } | TextEdit::Comment { .. } | TextEdit::Stamp { .. } => &[],
             };
             for o in objects {
                 if !touched.insert(o.clone()) {
@@ -1451,6 +1906,15 @@ impl<'a, 'b> Session<'a, 'b> {
                 }
                 TextEdit::Image { path, change, .. } => self.image(&mut plan, &a, path, change)?,
                 TextEdit::InsertImage { x, y, w, h, file, .. } => self.insert_image(&mut plan, &a, [*x, *y, *w, *h], file)?,
+                // Made into text in each box before the pages are edited.
+                TextEdit::Story { .. } => {}
+                TextEdit::Shape { path, change, .. } => self.shape(&mut plan, &a, path, change)?,
+                TextEdit::InsertShape { kind, x, y, w, h, fill, stroke, line_width, .. } => self.insert_shape(&mut plan, &a, *kind, [*x, *y, *w, *h], *fill, *stroke, *line_width)?,
+                TextEdit::Link { change, .. } => links::apply(&mut self.doc, &self.page_ids, page, change)?,
+                TextEdit::Comment { change, .. } => comments::apply(&mut self.doc, &self.page_ids, page, change, self.pdfa1)?,
+                TextEdit::Stamp { text, place, margin, size, color, style, angle, opacity, behind, .. } => {
+                    self.stamp(&mut plan, &a, text, *place, *margin, *size, *color, style, *angle, *opacity, *behind)?
+                }
                 TextEdit::AnnotationText { annot, text, .. } => {
                     let page_id = self.page_ids[page];
                     annots::set_text(&mut self.doc, &mut self.ctx, page, page_id, *annot, text, &mut self.pending_aps)?
@@ -1730,44 +2194,117 @@ impl<'a, 'b> Session<'a, 'b> {
         let (dw, dh) = (a.tf.width() as f64, a.tf.height() as f64);
         let size = size as f64;
         let max = style.width.filter(|w| *w > 0.0).map(|w| w as f64 * dw);
-        let (family, serif, mono) = new_text_family(style);
         let page = plan.page;
-        let mut measure = |t: &str| -> anyhow::Result<f64> {
-            let (_, pieces) = fallback_text(&mut self.ctx, page, None, &family, "", style.bold, style.italic, serif, mono, t, None)?;
-            Ok(pieces_advance(&pieces, size, 0.0, 0.0, 1.0))
-        };
-        // Lines: those of the text, wrapped at word boundaries in a box.
+        let mut measure = |t: &str| -> anyhow::Result<f64> { Ok(self.new_text_parts(page, style, size, t)?.iter().map(|p| p.2).sum()) };
+        // Lines: those of the text, wrapped at word boundaries in a box. A
+        // line separator (U+2028) breaks a line inside a paragraph. Lines
+        // that end inside their paragraph are justified when asked.
         let mut lines: Vec<(String, f64)> = Vec::new();
+        let mut inner: Vec<bool> = Vec::new();
         for para in text.split('\n') {
             let para = para.trim_end_matches('\r');
-            let Some(max) = max else {
-                lines.push((para.to_string(), 0.0));
+            let mut pieces: Vec<&str> = para.split('\u{2028}').collect();
+            // A separator at the end: the paragraph goes on in another box.
+            let goes_on = pieces.len() > 1 && pieces.last() == Some(&"");
+            if goes_on {
+                pieces.pop();
+            }
+            for (pi, para) in pieces.iter().enumerate() {
+                let start = lines.len();
+                let Some(max) = max.filter(|_| !para.contains('\t')) else {
+                    lines.push((para.to_string(), 0.0));
+                    inner.push(pi + 1 < pieces.len() || goes_on);
+                    continue;
+                };
+                let mut line = String::new();
+                let mut width = 0.0;
+                for word in para.split_whitespace() {
+                    let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+                    let w = measure(&candidate)?;
+                    if w > max && !line.is_empty() {
+                        lines.push((std::mem::take(&mut line), width));
+                        width = measure(word)?;
+                        line = word.to_string();
+                    } else {
+                        line = candidate;
+                        width = w;
+                    }
+                }
+                lines.push((line, width));
+                let end = lines.len();
+                inner.extend((start..end).map(|i| i + 1 < end || pi + 1 < pieces.len() || goes_on));
+            }
+        }
+        // What to draw: (x from the box's left, line, text, leader).
+        let mut ops: Vec<(f64, usize, String, bool)> = Vec::new();
+        for (i, (line, w)) in lines.iter().enumerate() {
+            if line.contains('\t') {
+                // Pieces placed on the tab stops, leaders filling the gaps.
+                let mut cursor = 0.0;
+                let space = measure(" ")?.max(0.2 * size);
+                for (k, piece) in line.split('\t').enumerate() {
+                    let pw = if piece.is_empty() { 0.0 } else { measure(piece)? };
+                    let (start, leader) = if k == 0 {
+                        (0.0, None)
+                    } else {
+                        let stop = style.tabs.iter().find(|t| t.pos as f64 > cursor + 0.5).copied().unwrap_or_else(|| TabStop { pos: ((cursor / 36.0).floor() as f32 + 1.0) * 36.0, ..Default::default() });
+                        let at = stop.pos as f64;
+                        let start = match stop.kind {
+                            TabKind::Left => at,
+                            TabKind::Right => at - pw,
+                            TabKind::Center => at - pw / 2.0,
+                            TabKind::Decimal => {
+                                let point = piece.rfind(['.', ',']).filter(|p| piece[p + 1..].chars().all(|c| c.is_ascii_digit())).unwrap_or(piece.len());
+                                at - if point == 0 { 0.0 } else { measure(&piece[..point])? }
+                            }
+                        };
+                        (start.max(cursor + if cursor > 0.0 { space } else { 0.0 }), stop.leader)
+                    };
+                    if let Some(ch) = leader.filter(|c| !c.is_whitespace()) {
+                        // Leader characters on a grid, so they line up from line to line.
+                        let lw = measure(&ch.to_string())?.max(0.1 * size);
+                        let first = ((cursor + space) / lw).ceil();
+                        let n = ((start - space) / lw).floor() - first;
+                        if n >= 1.0 {
+                            ops.push((first * lw, i, std::iter::repeat_n(ch, n as usize).collect(), true));
+                        }
+                    }
+                    if !piece.is_empty() {
+                        ops.push((start, i, piece.to_string(), false));
+                    }
+                    cursor = start + pw;
+                }
                 continue;
-            };
-            let mut line = String::new();
-            let mut width = 0.0;
-            for word in para.split_whitespace() {
-                let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-                let w = measure(&candidate)?;
-                if w > max && !line.is_empty() {
-                    lines.push((std::mem::take(&mut line), width));
-                    width = measure(word)?;
-                    line = word.to_string();
-                } else {
-                    line = candidate;
-                    width = w;
+            }
+            if let (Some(Align::Justify), Some(m), true) = (style.align, max, inner[i]) {
+                // Words spread to fill the line.
+                let words: Vec<&str> = line.split(' ').filter(|w| !w.is_empty()).collect();
+                if words.len() > 1 {
+                    let widths = words.iter().map(|w| measure(w)).collect::<anyhow::Result<Vec<f64>>>()?;
+                    let gap = (m - widths.iter().sum::<f64>()) / (words.len() - 1) as f64;
+                    if gap > 0.0 && gap < 0.6 * size + 4.0 * (*w - widths.iter().sum::<f64>()) / (words.len() - 1) as f64 {
+                        let mut x = 0.0;
+                        for (word, ww) in words.iter().zip(&widths) {
+                            ops.push((x, i, word.to_string(), false));
+                            x += ww + gap;
+                        }
+                        continue;
+                    }
                 }
             }
-            lines.push((line, width));
-        }
-        let pitch = 1.2 * size;
-        for (i, (line, w)) in lines.iter().enumerate() {
             let shift = match (style.align, max) {
                 (Some(Align::Center), Some(m)) => ((m - w) / 2.0).max(0.0),
                 (Some(Align::Right), Some(m)) => (m - w).max(0.0),
                 _ => 0.0,
             };
-            self.draw_text(plan, a, x as f64 * dw + shift, y as f64 * dh + 0.8 * size + i as f64 * pitch, line, size, color, style, max)?;
+            ops.push((shift, i, line.clone(), false));
+        }
+        let pitch = 1.2 * size;
+        let plain = NewTextStyle { underline: false, strike: false, ..style.clone() };
+        for (dx, i, t, leader) in ops {
+            let baseline = y as f64 * dh + 0.8 * size + i as f64 * pitch;
+            let tabbed = lines[i].0.contains('\t');
+            self.draw_text(plan, a, x as f64 * dw + dx, baseline, &t, size, color, if leader { &plain } else { style }, if tabbed { None } else { max })?;
         }
         Ok(())
     }
@@ -1778,19 +2315,13 @@ impl<'a, 'b> Session<'a, 'b> {
         if text.trim().is_empty() {
             return Ok(());
         }
-        let (family, serif, mono) = new_text_family(style);
-        let (fb, pieces) = fallback_text(&mut self.ctx, plan.page, None, &family, "", style.bold, style.italic, serif, mono, text, None)?;
-        let used = self.ctx.fallbacks[fb].family.clone();
-        let generic = matches!(style.family.to_ascii_lowercase().as_str(), "" | "sans" | "sans-serif" | "serif" | "mono" | "monospace");
-        if !generic && !used.eq_ignore_ascii_case(&family) {
-            self.ctx.note(format!("Page {}: {family} is not installed; the new text uses {used}.", plan.page + 1));
-        }
+        let parts = self.new_text_parts(plan.page, style, size, text)?;
         let tf = &a.tf;
         let o = tf.to_user(px as f32, baseline as f32);
         let r = tf.to_user(px as f32 + 1.0, baseline as f32);
         let u = tf.to_user(px as f32, baseline as f32 - 1.0);
         let m: Mat = [(r.0 - o.0) as f64, (r.1 - o.1) as f64, (u.0 - o.0) as f64, (u.1 - o.1) as f64, o.0 as f64, o.1 as f64];
-        let width = pieces_advance(&pieces, size, 0.0, 0.0, 1.0);
+        let width: f64 = parts.iter().map(|p| p.2).sum();
         let tz = max_width.filter(|w| *w > 0.0 && width > *w * 1.01).map(|w| (w / width).max(0.5));
         let c = self.container(plan, &a.po, &[])?;
         let shown = width * tz.unwrap_or(1.0);
@@ -1801,9 +2332,192 @@ impl<'a, 'b> Session<'a, 'b> {
         if style.strike {
             deco.push(Deco { x0: 0.0, x1: shown, y: 0.28 * size, thick: 0.05 * size, color });
         }
-        let run = SegRun { font: Some(RunFont::Fallback(fb)), size, color: Some(color), tz, tm: Some(m), items: pieces.into_iter().map(Item::Piece).collect(), deco, ..Default::default() };
-        plan.containers[c].appended.push(Out::Block(Segment { prefix: String::new(), reset: false, runs: vec![run], resume: String::new(), moved: false }));
+        // Each part (small capitals are smaller) is set where the one before ends.
+        let mut runs = Vec::new();
+        let mut x = 0.0;
+        for (k, (fb, pieces, adv, sz)) in parts.into_iter().enumerate() {
+            let mut mk = m;
+            mk[4] += m[0] * x;
+            mk[5] += m[1] * x;
+            x += adv * tz.unwrap_or(1.0);
+            let deco = if k == 0 { std::mem::take(&mut deco) } else { Vec::new() };
+            runs.push(SegRun { font: Some(RunFont::Fallback(fb)), size: sz, color: Some(color), tz, tm: Some(mk), items: pieces.into_iter().map(Item::Piece).collect(), deco, ..Default::default() });
+        }
+        plan.containers[c].appended.push(Out::Block(Segment { prefix: String::new(), reset: false, runs, resume: String::new(), moved: false }));
         Ok(())
+    }
+
+    /// A header, footer or watermark: one line, placed, turned and faded.
+    #[allow(clippy::too_many_arguments)]
+    fn stamp(&mut self, plan: &mut PagePlan, a: &Analysis, text: &str, place: StampPlace, margin: f32, size: f32, color: [u8; 3], style: &NewTextStyle, angle: f32, opacity: f32, behind: bool) -> anyhow::Result<()> {
+        let text = text.replace(['\n', '\r'], " ");
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        let (dw, dh) = (a.tf.width() as f64, a.tf.height() as f64);
+        let (size, margin) = (size.max(1.0) as f64, margin.max(0.0) as f64);
+        let parts = self.new_text_parts(plan.page, style, size, &text)?;
+        let width: f64 = parts.iter().map(|p| p.2).sum();
+        // The anchor (display points), and where the line starts from it.
+        let (ax, ay, align) = match place {
+            StampPlace::Header(al) => (0.0, margin + 0.8 * size, al),
+            StampPlace::Footer(al) => (0.0, dh - margin, al),
+            StampPlace::Center => (dw / 2.0, dh / 2.0, Align::Center),
+        };
+        let ax = match (place, align) {
+            (StampPlace::Center, _) => ax,
+            (_, Align::Center) => dw / 2.0,
+            (_, Align::Right) => dw - margin,
+            _ => margin,
+        };
+        let s0 = match align {
+            Align::Center => -width / 2.0,
+            Align::Right => -width,
+            _ => 0.0,
+        };
+        // Watermarks sit with their middle on the anchor.
+        let t0 = if place == StampPlace::Center { -0.35 * size } else { 0.0 };
+        let th = (angle as f64).to_radians();
+        let (u, v) = ((th.cos(), -th.sin()), (-th.sin(), -th.cos()));
+        let user = |x: f64, y: f64| {
+            let p = a.tf.to_user(x as f32, y as f32);
+            (p.0 as f64, p.1 as f64)
+        };
+        let o = user(ax, ay);
+        let r = user(ax + u.0, ay + u.1);
+        let up = user(ax + v.0, ay + v.1);
+        let m: Mat = [r.0 - o.0, r.1 - o.1, up.0 - o.0, up.1 - o.1, o.0, o.1];
+        let mut runs = Vec::new();
+        let mut s = s0;
+        for (fb, pieces, adv, sz) in parts {
+            let mut mk = m;
+            mk[4] = o.0 + m[0] * s + m[2] * t0;
+            mk[5] = o.1 + m[1] * s + m[3] * t0;
+            s += adv;
+            runs.push(SegRun { font: Some(RunFont::Fallback(fb)), size: sz, color: Some(color), tm: Some(mk), items: pieces.into_iter().map(Item::Piece).collect(), ..Default::default() });
+        }
+        let c = self.container(plan, &a.po, &[])?;
+        let mut gs = String::new();
+        if opacity < 0.999 {
+            if self.pdfa1 {
+                bail!("PDF/A-1 files cannot have see-through watermarks");
+            }
+            let v = opacity.clamp(0.0, 1.0);
+            let id = self.doc.add_object(lopdf::dictionary! { "Type" => "ExtGState", "ca" => v, "CA" => v });
+            let name = plan.containers[c].resource_name(&self.doc, b"ExtGState", id);
+            gs = format!("{} gs ", write_name(&name));
+        }
+        plan.containers[c].stamps.push((behind, gs, Out::Block(Segment { prefix: String::new(), reset: false, runs, resume: String::new(), moved: false })));
+        Ok(())
+    }
+
+    /// A story's text in each of its boxes: lines wrapped at each box's
+    /// width, as many as fit its height, the rest in the next box.
+    fn story_edits(&mut self, frames: &[Frame], text: &str, size: f32, color: [u8; 3], style: &NewTextStyle) -> anyhow::Result<Vec<TextEdit>> {
+        let n = self.pdoc.pages().len() as usize;
+        let mut boxes = Vec::new();
+        for f in frames {
+            if f.page >= n {
+                bail!("page {} does not exist", f.page + 1);
+            }
+            let page = self.pdoc.pages().get(f.page as PdfPageIndex)?;
+            let tf = crate::extract::PageTransform::new(&page);
+            boxes.push((f.w as f64 * tf.width() as f64, f.h as f64 * tf.height() as f64));
+        }
+        let pt = size as f64;
+        let pitch = 1.2 * pt;
+        // Lines that fit a box: the first baseline is 0.8 em down, and
+        // descenders need a quarter em below the last.
+        let holds = |h: f64| if h < 1.05 * pt { 0 } else { ((h - 1.05 * pt) / pitch).floor() as usize + 1 };
+        let caps: Vec<usize> = boxes.iter().map(|b| holds(b.1)).collect();
+        let mut out: Vec<Vec<(String, bool)>> = vec![Vec::new(); frames.len()];
+        // The first box from `k` with room (`out.len()` when none has).
+        let room = |out: &[Vec<(String, bool)>], mut k: usize| {
+            while k < out.len() && out[k].len() >= caps[k] {
+                k += 1;
+            }
+            k
+        };
+        let mut over = 0usize;
+        // Lines with whether they end inside their paragraph.
+        let mut put = |out: &mut Vec<Vec<(String, bool)>>, line: String, inner: bool| {
+            let k = room(out, 0);
+            match out.get_mut(k) {
+                Some(v) => v.push((line, inner)),
+                None => over += 1,
+            }
+        };
+        let page0 = frames.first().map(|f| f.page).unwrap_or(0);
+        let width = |k: usize| boxes.get(k).or(boxes.last()).map(|b| b.0).unwrap_or(0.0);
+        for para in text.split('\n') {
+            let para = para.trim_end_matches('\r');
+            if para.contains('\t') || para.trim().is_empty() {
+                put(&mut out, para.to_string(), false);
+                continue;
+            }
+            let mut line = String::new();
+            for word in para.split_whitespace() {
+                let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+                let w: f64 = self.new_text_parts(page0, style, pt, &candidate)?.iter().map(|p| p.2).sum();
+                if w > width(room(&out, 0)) && !line.is_empty() {
+                    put(&mut out, std::mem::take(&mut line), true);
+                    line = word.to_string();
+                } else {
+                    line = candidate;
+                }
+            }
+            put(&mut out, line, false);
+        }
+        if over > 0 {
+            self.ctx.note(format!("{over} line{} of the text did not fit in its boxes: make them larger or link another box.", if over == 1 { "" } else { "s" }));
+        }
+        Ok(frames
+            .iter()
+            .zip(out)
+            .filter(|(_, lines)| !lines.is_empty())
+            .map(|(f, lines)| TextEdit::Insert {
+                page: f.page,
+                x: f.x,
+                y: f.y,
+                // Lines go on in their paragraph with a line separator.
+                text: lines.iter().enumerate().map(|(i, (l, inner))| format!("{l}{}", if *inner { "\u{2028}" } else if i + 1 == lines.len() { "" } else { "\n" })).collect(),
+                size,
+                color,
+                style: NewTextStyle { width: Some(f.w), ..style.clone() },
+            })
+            .collect())
+    }
+
+    /// New text in installed fonts: parts with their font, pieces, advance
+    /// and size (small capitals make parts of their own).
+    fn new_text_parts(&mut self, page: usize, style: &NewTextStyle, size: f64, text: &str) -> anyhow::Result<Vec<NewPart>> {
+        let (family, serif, mono) = new_text_family(style);
+        let mut chunks: Vec<(String, bool)> = Vec::new();
+        for ch in text.chars() {
+            let mut up = ch.to_uppercase();
+            let (c, small) = match (style.small_caps && ch.is_lowercase(), up.next(), up.next()) {
+                (true, Some(u), None) => (u, true),
+                _ => (ch, false),
+            };
+            match chunks.last_mut() {
+                Some((t, s)) if *s == small => t.push(c),
+                _ => chunks.push((c.to_string(), small)),
+            }
+        }
+        let mut out = Vec::new();
+        for (t, small) in chunks {
+            let (fb, _) = fallback_text(&mut self.ctx, page, None, &family, "", style.bold, style.italic, serif, mono, &t, None)?;
+            let used = self.ctx.fallbacks[fb].family.clone();
+            let generic = matches!(style.family.to_ascii_lowercase().as_str(), "" | "sans" | "sans-serif" | "serif" | "mono" | "monospace");
+            if out.is_empty() && !generic && !used.eq_ignore_ascii_case(&family) {
+                self.ctx.note(format!("Page {}: {family} is not installed; the new text uses {used}.", page + 1));
+            }
+            let pieces = self.featured_pieces(fb, &t, &style.features);
+            let sz = if small { size * SMALL_CAPS as f64 } else { size };
+            let adv = pieces_advance(&pieces, sz, 0.0, 0.0, 1.0);
+            out.push((fb, pieces, adv, sz));
+        }
+        Ok(out)
     }
 
     /// Permanently removes what lies in `region` (page space) and covers it.
@@ -2032,6 +2746,64 @@ impl<'a, 'b> Session<'a, 'b> {
                 let target = display_box_to_page(&a.tf, [*x, *y, *w, *h]);
                 placed(&rect_map(&m_page, img.rect, target), &original)?
             }
+            ImageChange::Crop { left, top, right, bottom } => {
+                let (l, t, r, b) = (left.clamp(0.0, 0.95) as f64, top.clamp(0.0, 0.95) as f64, right.clamp(0.0, 0.95) as f64, bottom.clamp(0.0, 0.95) as f64);
+                if l + r >= 0.98 || t + b >= 0.98 {
+                    bail!("that would crop the whole picture");
+                }
+                // The kept part, from the display back to the picture's own square.
+                let (x0, y0, x1, y1) = disp_rect(&a.tf, img.rect);
+                let (w, h) = (x1 - x0, y1 - y0);
+                let keep = [x0 + l * w, y0 + t * h, x1 - r * w, y1 - b * h];
+                let inv = invert(&m_page).ok_or_else(|| anyhow!("degenerate picture"))?;
+                let corners: Vec<(f64, f64)> = [(keep[0], keep[1]), (keep[2], keep[1]), (keep[0], keep[3]), (keep[2], keep[3])]
+                    .iter()
+                    .map(|(x, y)| {
+                        let u = a.tf.to_user(*x as f32, *y as f32);
+                        apply(&inv, u.0 as f64, u.1 as f64)
+                    })
+                    .collect();
+                let (u0, v0) = corners.iter().fold((f64::MAX, f64::MAX), |m, p| (m.0.min(p.0), m.1.min(p.1)));
+                let (u1, v1) = corners.iter().fold((f64::MIN, f64::MIN), |m, p| (m.0.max(p.0), m.1.max(p.1)));
+                format!("q {} {} {} {} re W n {original} Q", content::fmt(u0), content::fmt(v0), content::fmt(u1 - u0), content::fmt(v1 - v0))
+            }
+            ImageChange::Rotate { .. } | ImageChange::Flip { .. } => {
+                // Three corners of the picture on the display, turned or
+                // mirrored about its middle, then back to the page.
+                let pts = [apply(&m_page, 0.0, 0.0), apply(&m_page, 1.0, 0.0), apply(&m_page, 0.0, 1.0)];
+                let d: Vec<(f64, f64)> = pts.iter().map(|p| a.tf.point(p.0 as f32, p.1 as f32)).map(|(x, y)| (x as f64, y as f64)).collect();
+                let (x0, y0, x1, y1) = disp_rect(&a.tf, img.rect);
+                let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+                let moved: Vec<(f64, f64)> = d
+                    .iter()
+                    .map(|(x, y)| {
+                        let (dx, dy) = (x - cx, y - cy);
+                        match change {
+                            // Clockwise on the display (y down).
+                            ImageChange::Rotate { quarters } => match quarters.rem_euclid(4) {
+                                1 => (cx - dy, cy + dx),
+                                2 => (cx - dx, cy - dy),
+                                3 => (cx + dy, cy - dx),
+                                _ => (*x, *y),
+                            },
+                            ImageChange::Flip { vertical: true } => (*x, cy - dy),
+                            _ => (cx - dx, *y),
+                        }
+                    })
+                    .collect();
+                let q: Vec<(f64, f64)> = moved.iter().map(|(x, y)| a.tf.to_user(*x as f32, *y as f32)).map(|(x, y)| (x as f64, y as f64)).collect();
+                let target = [q[1].0 - q[0].0, q[1].1 - q[0].1, q[2].0 - q[0].0, q[2].1 - q[0].1, q[0].0, q[0].1];
+                placed(&target, &original)?
+            }
+            ImageChange::Opacity { value } => {
+                if self.pdfa1 {
+                    bail!("PDF/A-1 files cannot have see-through pictures");
+                }
+                let v = value.clamp(0.0, 1.0) as f64;
+                let gs = self.doc.add_object(lopdf::dictionary! { "Type" => "ExtGState", "ca" => v as f32, "CA" => v as f32 });
+                let name = plan.containers[c].resource_name(&self.doc, b"ExtGState", gs);
+                format!("q {} gs {original} Q", write_name(&name))
+            }
             ImageChange::Replace { file } => {
                 let (id, (iw, ih)) = add_image_file(&mut self.doc, file, self.pdfa1)?;
                 let name = plan.containers[c].resource_name(&self.doc, b"XObject", id);
@@ -2045,6 +2817,148 @@ impl<'a, 'b> Session<'a, 'b> {
             }
         };
         plan.containers[c].splices.push((op.start, op.end, Out::Parts(vec![Part::Raw(text)])));
+        Ok(())
+    }
+
+    /// Changes a drawn shape: its painting operator, colours and width, or
+    /// where it is.
+    fn shape(&mut self, plan: &mut PagePlan, a: &Analysis, path: &[usize], change: &ShapeChange) -> anyhow::Result<()> {
+        let sh = a.po.shapes.iter().find(|s| s.path == path).ok_or_else(|| anyhow!("shape not found"))?;
+        let container_path = path[..path.len() - 1].to_vec();
+        let to_page = a.po.container(&container_path).map(|i| i.to_page).unwrap_or(IDENTITY);
+        let c = self.container(plan, &a.po, &container_path)?;
+        let cp = &plan.containers[c];
+        // The painted path whose box is the shape's (PDFium's box takes the
+        // line width in).
+        let tol = 1.0 + sh.width as f64;
+        let paint = content::scan_paths(&cp.scan.ops, cp.matrix)
+            .into_iter()
+            .filter(|p| p.op != b"n")
+            .map(|p| {
+                let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+                for sp in &p.subpaths {
+                    let r = objects::transform_rect(&to_page, sp.2);
+                    b = [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])];
+                }
+                let d = (0..4).map(|i| (b[i] - sh.rect[i]).abs()).fold(0.0, f64::max);
+                (d, p)
+            })
+            .filter(|(d, _)| *d <= tol)
+            .min_by(|x, y| x.0.total_cmp(&y.0))
+            .map(|(_, p)| p)
+            .ok_or_else(|| anyhow!("the shape was not found in the page content"))?;
+        let start = paint.subpaths.first().map(|s| s.0).unwrap_or(paint.paint.0);
+        let body = String::from_utf8_lossy(&cp.content[start..paint.paint.0]).into_owned();
+        let op = String::from_utf8_lossy(&paint.op).into_owned();
+        let (filled, stroked) = (matches!(op.as_str(), "f" | "F" | "f*" | "B" | "B*" | "b" | "b*"), matches!(op.as_str(), "S" | "s" | "B" | "B*" | "b" | "b*"));
+        let even_odd = op.ends_with('*');
+        let closed = matches!(op.as_str(), "s" | "b" | "b*");
+        // Page space → the space the path is drawn in.
+        let to_local = invert(&mul(&paint.ctm, &to_page)).ok_or_else(|| anyhow!("degenerate shape"))?;
+        let text = match change {
+            ShapeChange::Delete => format!("{body}n"),
+            ShapeChange::Move { dx, dy } => {
+                if paint.clip {
+                    bail!("this shape also clips other drawing and cannot be moved");
+                }
+                let (px, py) = display_to_page_vec(&a.tf, *dx as f64 * a.tf.width() as f64, *dy as f64 * a.tf.height() as f64);
+                let (lx, ly) = (to_local[0] * px + to_local[2] * py, to_local[1] * px + to_local[3] * py);
+                format!("q 1 0 0 1 {} {} cm {body}{op} Q", content::fmt(lx), content::fmt(ly))
+            }
+            ShapeChange::Style { fill, stroke, line_width } => {
+                if paint.clip {
+                    bail!("this shape also clips other drawing and cannot be restyled");
+                }
+                let fill_on = fill.map(|f| f.is_some()).unwrap_or(filled);
+                let stroke_on = stroke.map(|s| s.is_some()).unwrap_or(stroked);
+                let new_op = match (fill_on, stroke_on) {
+                    (true, true) => match (closed, even_odd) {
+                        (true, true) => "b*",
+                        (true, false) => "b",
+                        (false, true) => "B*",
+                        (false, false) => "B",
+                    },
+                    (true, false) => if even_odd { "f*" } else { "f" },
+                    (false, true) => if closed { "s" } else { "S" },
+                    (false, false) => "n",
+                };
+                let mut set = String::new();
+                if let Some(Some(c)) = fill {
+                    set.push_str(&format!("{} {} {} rg ", content::fmt(c[0] as f64 / 255.0), content::fmt(c[1] as f64 / 255.0), content::fmt(c[2] as f64 / 255.0)));
+                }
+                if let Some(Some(c)) = stroke {
+                    set.push_str(&format!("{} {} {} RG ", content::fmt(c[0] as f64 / 255.0), content::fmt(c[1] as f64 / 255.0), content::fmt(c[2] as f64 / 255.0)));
+                }
+                if let Some(w) = line_width {
+                    // Points on the page → the path's own units.
+                    let k = (to_local[0] * to_local[3] - to_local[1] * to_local[2]).abs().sqrt();
+                    set.push_str(&format!("{} w ", content::fmt(*w as f64 * k)));
+                }
+                format!("q {set}{body}{new_op} Q")
+            }
+        };
+        plan.containers[c].splices.push((start, paint.paint.1, Out::Parts(vec![Part::Raw(text)])));
+        Ok(())
+    }
+
+    /// Draws a new shape in a box of the displayed page.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_shape(&mut self, plan: &mut PagePlan, a: &Analysis, kind: ShapeKind, bx: [f32; 4], fill: Option<[u8; 3]>, stroke: Option<[u8; 3]>, line_width: f32) -> anyhow::Result<()> {
+        let (dw, dh) = (a.tf.width() as f64, a.tf.height() as f64);
+        let (x0, y0) = (bx[0] as f64 * dw, bx[1] as f64 * dh);
+        let (x1, y1) = (x0 + bx[2] as f64 * dw, y0 + bx[3] as f64 * dh);
+        let pt = |x: f64, y: f64| {
+            let u = a.tf.to_user(x as f32, y as f32);
+            format!("{} {}", content::fmt(u.0 as f64), content::fmt(u.1 as f64))
+        };
+        let lines = matches!(kind, ShapeKind::Line | ShapeKind::Arrow);
+        let stroke = stroke.or(if lines || fill.is_none() { Some([0, 0, 0]) } else { None });
+        let fill = if lines { None } else { fill };
+        let rgb = |c: [u8; 3], op: &str| format!("{} {} {} {op} ", content::fmt(c[0] as f64 / 255.0), content::fmt(c[1] as f64 / 255.0), content::fmt(c[2] as f64 / 255.0));
+        let mut out = String::from("q ");
+        if let Some(c) = fill {
+            out.push_str(&rgb(c, "rg"));
+        }
+        if let Some(c) = stroke {
+            out.push_str(&rgb(c, "RG"));
+            out.push_str(&format!("{} w 1 J 1 j ", content::fmt(line_width.max(0.1) as f64)));
+        }
+        let paint = match (fill.is_some(), stroke.is_some()) {
+            (true, true) => "B",
+            (true, false) => "f",
+            _ => "S",
+        };
+        match kind {
+            ShapeKind::Rectangle => out.push_str(&format!("{} m {} l {} l {} l h {paint}", pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y1))),
+            ShapeKind::Ellipse => {
+                // Four Bézier quarters.
+                let (cx, cy, rx, ry) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, (x1 - x0).abs() / 2.0, (y1 - y0).abs() / 2.0);
+                let k = 0.552_284_75;
+                out.push_str(&format!("{} m ", pt(cx + rx, cy)));
+                out.push_str(&format!("{} {} {} c ", pt(cx + rx, cy + k * ry), pt(cx + k * rx, cy + ry), pt(cx, cy + ry)));
+                out.push_str(&format!("{} {} {} c ", pt(cx - k * rx, cy + ry), pt(cx - rx, cy + k * ry), pt(cx - rx, cy)));
+                out.push_str(&format!("{} {} {} c ", pt(cx - rx, cy - k * ry), pt(cx - k * rx, cy - ry), pt(cx, cy - ry)));
+                out.push_str(&format!("{} {} {} c h {paint}", pt(cx + k * rx, cy - ry), pt(cx + rx, cy - k * ry), pt(cx + rx, cy)));
+            }
+            ShapeKind::Line | ShapeKind::Arrow => {
+                out.push_str(&format!("{} m {} l S", pt(x0, y0), pt(x1, y1)));
+                if kind == ShapeKind::Arrow {
+                    // A head along the line, sized by its width (filled and
+                    // outlined, so it is not taken for a letter drawn as a shape).
+                    let (dx, dy) = (x1 - x0, y1 - y0);
+                    let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+                    let (ux, uy) = (dx / len, dy / len);
+                    let hl = (4.0 * line_width as f64 + 6.0).min(len * 0.5);
+                    let hw = hl * 0.45;
+                    let (bx_, by_) = (x1 - ux * hl, y1 - uy * hl);
+                    let c = stroke.unwrap_or([0, 0, 0]);
+                    out.push_str(&format!(" {}{} m {} l {} l h B", rgb(c, "rg"), pt(x1, y1), pt(bx_ - uy * hw, by_ + ux * hw), pt(bx_ + uy * hw, by_ - ux * hw)));
+                }
+            }
+        }
+        out.push_str(" Q\n");
+        let c = self.container(plan, &a.po, &[])?;
+        plan.containers[c].appended.push(Out::Parts(vec![Part::Raw(out)]));
         Ok(())
     }
 
@@ -2152,6 +3066,7 @@ impl<'a, 'b> Session<'a, 'b> {
             family,
             font_bold,
             font_italic,
+            features: String::new(),
         };
         // Parts of the text with one look each.
         let n = text.chars().count();
@@ -2161,7 +3076,8 @@ impl<'a, 'b> Session<'a, 'b> {
                 *c = c.merged(&sp.change);
             }
         }
-        let chars: Vec<char> = text.chars().collect();
+        let mut chars: Vec<char> = text.chars().collect();
+        small_caps(&mut chars, &mut per_char);
         let mut parts: Vec<(String, StyleChange)> = Vec::new();
         for (ch, c) in chars.iter().zip(per_char) {
             match parts.last_mut() {
@@ -2183,7 +3099,7 @@ impl<'a, 'b> Session<'a, 'b> {
         for (t, ch) in parts {
             let st = self.derive_style(plan, &base, &ch, &t);
             let (fb, pieces) = match st.forced {
-                Some(fb) => (Some(fb), fallback_pieces(&mut self.ctx, fb, &t)),
+                Some(fb) => (Some(fb), self.featured_pieces(fb, &t, &st.features)),
                 None => self.pieces_for(page, plan, c, &first, o, &t)?,
             };
             let tc = ch.letter_spacing.map(|l| l as f64 * st.size).or(multi.then_some(first.tc));
@@ -2291,6 +3207,23 @@ impl<'a, 'b> Session<'a, 'b> {
                 bail!("vertical text is edited by column (replace the text of each column)");
             }
         }
+        // A one-line paragraph (a heading) that gets longer wraps at the
+        // width of the text column it is in, not at its own width.
+        let mut opt = opt;
+        if para.lines.len() == 1 && opt.frame.is_none() && opt.format.right.is_none() && !objects::first_strong_rtl(&para.text) && opt.format.align.unwrap_or(para.align) == Align::Left {
+            let size = a.lines[para.lines[0]].size.max(1.0);
+            let dw = a.tf.width() as f64;
+            let column = a
+                .paras
+                .iter()
+                .filter(|p| p.lines.len() >= 2 && (p.left - para.left).abs() <= 3.0 * size)
+                .map(|p| p.right)
+                .reduce(f64::max)
+                .unwrap_or(dw - para.left);
+            if column > para.right {
+                opt.format.right = Some((column / dw) as f32);
+            }
+        }
         let mut w = self.layout_paragraph(plan, a, &a.lines, para, text, &opt)?;
         for r in &w.runs {
             for p in a.run_paths(*r) {
@@ -2334,6 +3267,16 @@ impl<'a, 'b> Session<'a, 'b> {
         let mut cands: Vec<usize> = (0..a.runs.len())
             .filter(|r| !own.contains(r) && a.geoms[*r].top >= para.bottom - 1.0 && overlaps(a.geoms[*r].left, a.geoms[*r].right))
             .collect();
+        // Whole lines move: a bullet under a narrow heading takes its text along.
+        for l in &a.lines {
+            if l.runs.iter().any(|r| cands.contains(r)) {
+                for r in &l.runs {
+                    if !own.contains(r) && !cands.contains(r) {
+                        cands.push(*r);
+                    }
+                }
+            }
+        }
         cands.sort_by(|x, y| a.geoms[*x].top.total_cmp(&a.geoms[*y].top));
         let obstacles: Vec<(f64, f64, f64, f64)> = a
             .po
@@ -2402,7 +3345,7 @@ impl<'a, 'b> Session<'a, 'b> {
             let mut order: Vec<usize> = (0..plan.containers.len()).collect();
             order.sort_by_key(|i| std::cmp::Reverse(plan.containers[*i].path.len()));
             for i in order {
-                let changed = !plan.containers[i].splices.is_empty() || !plan.containers[i].appended.is_empty();
+                let changed = !plan.containers[i].splices.is_empty() || !plan.containers[i].appended.is_empty() || !plan.containers[i].stamps.is_empty();
                 if !changed {
                     continue;
                 }
@@ -2633,8 +3576,20 @@ impl<'a, 'b> Session<'a, 'b> {
         splices.extend(extra);
         splices.sort_by_key(|s| s.0);
         let appended = std::mem::take(&mut cp.appended);
+        let stamps = std::mem::take(&mut cp.stamps);
         let mut out: Vec<u8> = Vec::with_capacity(cp.content.len() + 256);
-        let wrap = !appended.is_empty();
+        // Marks behind the page come first, each in its own graphics state.
+        let mut front = Vec::new();
+        for (behind, gs, o) in &stamps {
+            let text = self.render_out(cp, o)?;
+            let mark = format!("/Artifact <</Type /Pagination>> BDC q {gs}{text}Q EMC\n");
+            if *behind {
+                out.extend_from_slice(mark.as_bytes());
+            } else {
+                front.push(mark);
+            }
+        }
+        let wrap = !appended.is_empty() || !front.is_empty();
         let k = if wrap { 1 + (-cp.scan.min_depth).max(0) } else { 0 };
         for _ in 0..k {
             out.extend_from_slice(b"q\n");
@@ -2683,6 +3638,9 @@ impl<'a, 'b> Session<'a, 'b> {
                     _ => format!("/Artifact BMC {text} EMC\n"),
                 };
                 out.extend_from_slice(text.as_bytes());
+            }
+            for mark in &front {
+                out.extend_from_slice(mark.as_bytes());
             }
         }
         cp.content = content;

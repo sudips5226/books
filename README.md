@@ -201,7 +201,15 @@ several lines (or Ctrl+A for all) and press Delete to remove them, the arrow
 keys to move them by a point (with Shift by ten), or Ctrl+C / Ctrl+X to copy
 or cut them with their font, size, weight and colour: Ctrl+V pastes them
 where the pointer is, keeping their places relative to each other (text
-copied elsewhere is pasted as new text). Ctrl+F opens Find and replace. In **Paragraphs** mode click a
+copied elsewhere is pasted as new text). Ctrl+F opens Find and replace. **Look ▾** copies the look of a line or
+paragraph (font, size, weight, slant, colour; for paragraphs also the
+alignment and spacing) and paints it on each line or paragraph clicked
+next (Ctrl+Shift+C; Esc stops), pastes it on the selection (Ctrl+Shift+V),
+selects all text on the page that looks like the chosen text (to restyle
+every heading at once), and keeps looks as named styles that are applied
+from the same menu and remembered between sessions. A font that is not
+installed is replaced by one with the same letter widths (Liberation Sans
+for Arial). In **Paragraphs** mode click a
 paragraph to rewrite it on the page, in a rich-text editor laid over it at
 its own size and width: select words and make them
 bold, italic or underlined (Ctrl+B/I/U), struck through, raised or lowered,
@@ -212,7 +220,20 @@ smaller to fit); drag the
 handles on its sides to change the width it wraps in, or the one on top to
 move it. Click empty space to add text (several lines, any installed font,
 bold, italic, underline, strike-through, any colour), or drag a box there
-for a **text box** whose text wraps inside it, left, centred or right. **Recognise outlined text** appears on pages whose
+for a **text box** whose text wraps inside it, left, centred, right or
+justified. **Link another box…** in the text box dialog lets the text go on
+in the next box you draw, on this page or another, like threaded text
+frames (the boxes are numbered on the page while you make them); text that
+does not fit the last box is reported. In paragraph mode, **Flow into a
+box…** opens a paragraph's text in that dialog with its look: what no
+longer fits its own place goes on in the box you draw.
+Tab types a tab: it goes to the next **tab stop** (left, right, centred or
+on the decimal point, with dot or other leaders: "300r." is a right tab at
+300 pt with dots), so contents pages and price lists line up; in a box,
+tabs without stops go to its right edge with dot leaders. The **ﬁ ▾** menu
+of the line, paragraph and new-text editors sets **small capitals** and
+OpenType features: old-style or tabular figures, fractions, ligatures off or
+rare ones, kerning off, or any other tags ("ss01 salt=2"). **Recognise outlined text** appears on pages whose
 letters are drawn as shapes, and makes them editable too. Ctrl-click
 paragraphs and **Join paragraphs** rewraps them as one; select lines and
 **Make a paragraph** splits them off the paragraph they are in (or joins
@@ -224,6 +245,32 @@ whole words, as a regular expression, or only in bold, italic, a font or a
 size) to tick before replacing, and can give the replacement its own look
 (bold, italic, underlined, coloured); **Check spelling** lists the words the
 installed Hunspell dictionaries do not know, each with suggestions to click.
+While you type, in a line or a paragraph, unknown words get a wavy red
+underline: right-click one for suggestions (a swapped pair of letters, as in
+"teh", comes first), to ignore it for the session or to add it to your
+dictionary (kept in `words.txt` in the app's settings folder; **Mark while
+typing** in Find and replace turns the underlines off).
+Click a picture to replace, **crop** (drag over the part to keep), turn,
+mirror, fade or delete it; drag it to move it, its corner to resize it.
+**Shapes** shows the page's lines, boxes and drawings: click one to change
+its fill, outline colour or width or to delete it, drag it to move it.
+**Draw ▾** draws a rectangle, ellipse, line or arrow (choose its fill,
+outline and width in the same menu) where you drag.
+Links are outlined in blue with a 🔗 badge: click it to send the link
+elsewhere or remove it. Select lines or paragraphs and **Link…** makes them
+a link: type a page number, a web address (https:// is added) or an e-mail
+address.
+**Page ▾ → Headers, footers and watermark…** adds text at the left, centre
+or right of the top and bottom of every page (or of the pages listed), with
+`{page}`, `{pages}`, `{bates}`, `{date}` and `{file}` filled in, Bates numbers
+(prefix, start, digits, suffix; bottom right unless placed) and a big
+see-through watermark, behind the text or over it, at any angle.
+**Comment ▾** adds sticky notes (click where one goes) and highlights,
+underlines, strike-outs or squiggles over the selected lines. Comments show
+on the page; click a note or a badge to edit its text, answer it, mark it
+Accepted, Rejected, Completed or Cancelled, recolour or remove it. The menu
+also lists the page's comments by author, saves a summary of the whole
+document's comments as text, and sets the name comments are signed with.
 While a line is edited, characters its font lacks are named with the font
 that will show them. After each edit the page is compared with how it was, in the background so
 the next edit is not held up: if anything outside the edited text changed,
@@ -234,6 +281,33 @@ to the file, so long editing sessions take little disk space; they are
 restored when the file is opened again), and **Save PDF…** writes the
 corrected PDF. A file with edits shows ✎ in the list, and converting it uses the
 edited version.
+**History** lists every edit of the file by name and time; click one to go
+back (or forward) to it in one step. With **Autosave** on, each edit (and
+each undo) writes the PDF again where it was last saved, through a temporary
+file so a failed write leaves the saved PDF whole. If the program did not
+close properly, the next start offers to open the files whose edits were not
+saved as PDFs, with those edits, or to discard them; **Unsaved edits…** in
+the file list offers the same at any time.
+**Compare ▾** (next to Page ▾) compares the file with another PDF (the
+older version) or with itself as it was opened. A panel lists what changed,
+page by page — words added, removed or changed, lines that moved, pictures
+and drawings that changed, pages added or removed — and the changes are
+outlined on the page in colour (removed text as a red bar where it was);
+click a change to go to its page. The list can be saved as text, or a copy
+of the file saved with every change marked as a comment (changed text
+highlighted with what it was, the rest as notes).
+**Accessibility…** checks the file for screen readers. It lists the
+problems (not tagged, no title or language, pictures without alternative
+text, skipped heading levels, tables without headers, text left out of the
+tags, links not in the tags) and the tags of the current page in reading
+order. The tags are also drawn on the page as numbered, coloured boxes.
+Each tag's role can be changed (heading, paragraph, list item, figure,
+artifact…), pictures can be given alternative text, and tags can be moved
+up or down the reading order. The title and language are set at the top.
+An untagged file can be tagged with **Add tags**: headings by size,
+paragraphs, lists, tables with header rows, pictures and charts as
+figures, captions, links, and page numbers, running headers and decoration
+as artifacts. The page itself does not change.
 
 ### Editing the text of a PDF
 
@@ -264,6 +338,11 @@ start and end of the line are kept as they were too.
 * **Restyling** uses the installed bold/italic face of the family when there
   is one, else a synthetic bold (stroked outline) or slant. **Moving** text
   keeps its exact glyphs and spacing.
+* **Paragraphs** are found by layout: a heading in a different size, each
+  list item (after a bullet, "1.", "a)" …) and the lines of a paragraph are
+  told apart, and a superscript or subscript stays in its line. A heading
+  that gets longer wraps at the width of its text column, and text pushed
+  down moves line by line, bullets with their text.
 * **Paragraphs** are rebuilt line by line with their alignment (left, right,
   centred, justified), first-line indent and line spacing; unchanged words
   keep their fonts and colours, new words take the style of the word before.
@@ -289,9 +368,75 @@ start and end of the line are kept as they were too.
   narrowed, widened and moved, re-wrapping as they go. Single lines can be
   restyled the same way.
 * **Keep within the width** condenses longer text (down to half its width).
-  Otherwise text after the edit on the same line moves along.
+  Otherwise text after the edit on the same line moves along. Text followed
+  by **dot leaders** (a contents line, a price list) is not condensed: the
+  leaders give way, redrawn in the room left before the page number or
+  price, which stays where it was.
+* **Tab stops.** New text can contain tabs: `NewTextStyle::tabs` holds
+  `TabStop`s (left, right, centre, decimal, with an optional leader
+  character; `TabStop::parse_list("300r.")`), every half inch without them.
+* **Linked boxes.** `TextEdit::Story` sets new text through a list of
+  `Frame`s (page and box): lines wrap at each box's width, as many as fit
+  its height, and the rest go on in the next box, on any page. Lines left
+  over are reported in the edit's notes. A paragraph that goes on in the
+  next box stays justified there. The boxes are linked when the text is
+  set; editing it later edits each box's text on its own.
+* **OpenType features.** `StyleChange::features` and `NewTextStyle::features`
+  take a list like "onum tnum -liga ss01 salt=2" (a tag turns a feature on,
+  "-tag" off, "tag=n" picks an alternate). The text is shaped with them in the
+  installed font of its family (a PDF's embedded subset rarely has the
+  alternate glyphs). `small_caps` draws lowercase letters as capitals at
+  78 % of the size, which works in any font; `size_scale` makes text a
+  share of its size. Variable fonts are used at their default instance.
 * Text inside **form XObjects** is edited in a copy of the form used only at
   that place, so other pages using the same form keep it.
+* **Pictures and shapes.** `ImageChange` crops (`Crop`: a clip inside the
+  picture's own space), turns by quarter turns and mirrors about the
+  middle (`Rotate`, `Flip`, on the display, so rotated pages behave), and
+  fades (`Opacity`, an ExtGState; refused in PDF/A-1). `page_text()` lists
+  drawn shapes (`ShapeItem`: box, fill, outline, width), found again in the
+  content by their box; `TextEdit::Shape` deletes one (its path stays and
+  ends with `n`, so a clip it sets keeps working), moves it or changes its
+  colours, width and fill/outline (the painting operator is rewritten);
+  `TextEdit::InsertShape` draws rectangles, ellipses, lines and arrows.
+* **Links.** `page_links()` lists a page's links with their boxes and
+  targets (`LinkTarget::Uri`, or `Page` with the spot on it, from /Dest or
+  GoTo actions, named destinations included); `TextEdit::Link` adds one
+  over a box, sends one elsewhere or removes it (the text stays).
+* **Comments.** `page_comments()` lists notes, marked text, text boxes,
+  drawings and stamps with author, date, colour, the comment each answers and
+  its latest review state; `TextEdit::Comment` adds notes (with a pop-up) and
+  highlights, underlines, strike-outs and squiggles (with quad points and
+  appearances that follow turned pages), answers, sets review states,
+  changes text and colour, and removes a comment with its answers, states and
+  pop-up. `comment_summary()` writes them all out page by page.
+* **Undo history.** `History` keeps each version as the bytes its edit
+  appended; `commit_labelled` names the edit, `steps()` lists the versions
+  with their names and times, and `go_to(n)` jumps to any of them, rebuilding
+  the file once.
+* **Comparing.** `compare_pdfs()` pairs the pages of two PDFs (aligned by
+  their words, so added and removed pages are found), diffs each pair's
+  lines and then the words of the lines that differ, in reading order, with
+  words hyphenated at a line end joined and changes of spacing alone
+  ignored, reports lines that read the same but moved, and renders both
+  pages to find pictures and drawings that changed away from the text.
+  `Comparison::report()` writes it out; `mark_changes()` writes a copy of
+  the newer PDF with each change as a comment (underlines on PDF/A-1).
+* **Accessibility.** `accessibility()` reads the tag tree (with the text
+  and boxes of each tag, including marked content inside form XObjects) and
+  lists what a screen reader would trip over. `apply_access()` sets the
+  title (Info, XMP and DisplayDocTitle) and language, changes roles and
+  alternative text and moves tags. `auto_tag()` tags an untagged PDF by
+  marking its content and building the structure tree, parent tree, MCRs
+  and link OBJRs; the page renders exactly as before.
+* **Headers, footers and watermarks.** `page_mark_edits()` turns a
+  `PageMarks` (three header and three footer texts with `{page}`, `{pages}`,
+  `{bates}`, `{date}` and `{file}`, the pages, the first number, `Bates`
+  numbers and a `Watermark`) into `TextEdit::Stamp`s: text placed from the
+  page's edges as it is shown (rotated pages too) or across its middle at
+  an angle and opacity, behind the content or over it, and marked as a
+  pagination artifact so it stays out of the tag structure and the reading
+  order.
 * **Outlined text** (letters converted to vector shapes, common in print and
   design exports) is recognised with Tesseract; editing removes the shapes of
   those letters and writes real text in an installed font of the recognised
@@ -332,8 +477,11 @@ start and end of the line are kept as they were too.
   `~/Library/Spelling`, a `dictionaries` folder next to the program, or
   `PDF2WORD_DICTIONARIES`), skipping abbreviations, names in mixed case,
   numbers, addresses and the letters of formulas (a word touching raised or
-  lowered smaller text, like the "mc" of "E = mc²"), and returns matches with suggestions that
-  `replace_matches()` applies.
+  lowered smaller text, like the "mc" of "E = mc²"), and the user's own words
+  (`personal_words_path()`), and returns matches with suggestions that
+  `replace_matches()` applies. `Speller` checks text being typed: it keeps
+  the dictionaries loaded, returns the unknown words of a string, suggests
+  replacements, and ignores or learns words.
 * **Joining and splitting paragraphs.** A paragraph edit rewraps exactly
   the lines whose objects it is given: the objects of two paragraphs join
   them into one, the objects of some lines of a paragraph split those lines
@@ -369,6 +517,10 @@ pdf2word in.pdf --regex --replace '(\d{4})-(\d\d)-(\d\d)=$3/$2/$1'
 pdf2word form.pdf --fill name=Ada --fill agree=on   # fill in form fields
 pdf2word in.pdf --replace "Acme=Acme Ltd" --check   # …and verify nothing else changed
 pdf2word in.pdf --spell-check               # list unknown words with suggestions
+pdf2word --compare old.pdf new.pdf          # what changed, page by page
+pdf2word --compare old.pdf new.pdf -o marked.pdf   # …and a copy with the changes as comments
+pdf2word in.pdf --accessibility             # problems a screen reader would meet
+pdf2word in.pdf --auto-tag --title "Report" --doc-lang en-US   # tag it (in-tagged.pdf)
 ```
 
 Run `pdf2word --help` for all options. Content: `--no-images`, `--no-figures`,
@@ -383,7 +535,9 @@ text is corrected and a PDF is written instead (default `<input>-edited.pdf`);
 `--match-case` and `--whole-word` narrow the matches, `--regex` makes OLD a
 regular expression (NEW can use its groups as `$1`), `--check` compares the
 pages before and after each edit, and `--keep-history`
-writes an incremental update instead of a compacted file.
+writes an incremental update instead of a compacted file. `--auto-tag`
+tags an untagged PDF (default `<input>-tagged.pdf`); `--title` and
+`--doc-lang` set its title and language, with or without `--auto-tag`.
 
 ### Library
 
@@ -445,6 +599,31 @@ python3 tools/eval.py compare eval/report/results.json eval/baseline.json
 
 The CI runs it on every push and reports drops against `eval/baseline.json`
 (informational, since LibreOffice versions differ between machines).
+
+### Edit quality
+
+`pdf2word --edit-trials file.pdf…` tries a fixed set of everyday edits on
+each file, each on a copy: replace a word, lengthen a line, make it bold,
+move it, delete another, add text below the last line, add a footer,
+highlight the line (underline on PDF/A-1) and rewrite the longest paragraph.
+Each edit is scored with `check_edits` (the page is rendered before and after,
+and anything that changed outside the edited text lowers the score; text
+that moved is listed) and the edited page is read back to see that it says
+what the edit meant (word by word for right-to-left text). It prints one JSON
+line per edit; `edit_trials()` does the same from Rust.
+
+```sh
+python3 tools/eval.py edits --bin target/release/pdf2word   # eval/report/edits.md
+python3 tools/eval.py compare-edits eval/report/edits.json eval/edit-baseline.json
+```
+
+On the corpus and the fixtures 295 of 298 edits pass. The CI reports any
+edit that passed in `eval/edit-baseline.json` and no longer does. Known
+shortfalls: on `google-docs`, PDFium draws the footnotes' letters slightly
+differently once the same font has been drawn as synthetic bold (the file is
+unchanged there; Poppler renders it identically), and `arabic-rotated` has
+runs whose characters PDFium attributes to the wrong text objects, so
+rewriting them is not reliable.
 
 ## Limitations
 

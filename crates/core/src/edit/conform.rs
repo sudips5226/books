@@ -32,7 +32,7 @@ pub(crate) fn status_of(doc: &lopdf::Document) -> DocumentStatus {
 }
 
 /// The document's XMP metadata, as text.
-fn xmp(doc: &lopdf::Document) -> Option<String> {
+pub(super) fn xmp(doc: &lopdf::Document) -> Option<String> {
     let id = doc.catalog().ok()?.get(b"Metadata").ok()?.as_reference().ok()?;
     let s = doc.get_object(id).ok()?.as_stream().ok()?;
     let data = s.decompressed_content().unwrap_or_else(|_| s.content.clone());

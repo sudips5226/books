@@ -629,6 +629,10 @@ pub(crate) struct PathPaint {
     pub paint: (usize, usize),
     /// The path also sets the clipping path.
     pub clip: bool,
+    /// The painting operator ("f", "S", "B*" …).
+    pub op: Vec<u8>,
+    /// The transformation when it is painted (to the container's space).
+    pub ctm: Mat,
 }
 
 /// The painted paths of a content stream.
@@ -690,7 +694,7 @@ pub(crate) fn scan_paths(ops: &[Op], ctm0: Mat) -> Vec<PathPaint> {
             b"W" | b"W*" => clip = true,
             b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"n" => {
                 if !subs.is_empty() {
-                    out.push(PathPaint { subpaths: std::mem::take(&mut subs), paint: (op.start, op.end), clip: clip || op.name == b"n" });
+                    out.push(PathPaint { subpaths: std::mem::take(&mut subs), paint: (op.start, op.end), clip: clip || op.name == b"n", op: op.name.clone(), ctm });
                 }
                 clip = false;
             }

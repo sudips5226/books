@@ -149,6 +149,41 @@ struct Args {
     #[arg(long)]
     spell_check: bool,
 
+    /// Try a fixed set of edits (replace a word, lengthen a line, bold, move,
+    /// delete, insert, footer, highlight, rewrite a paragraph) on each input,
+    /// each on a copy, and print one JSON line per edit with its quality
+    /// score and whether the page reads as meant (nothing is converted).
+    /// The copies go in --output (a directory) or a temporary one.
+    #[arg(long)]
+    edit_trials: bool,
+
+    /// Compare this older PDF with the input (the newer one) and print what
+    /// changed, page by page: words added, removed or changed, pictures and
+    /// drawings that changed, pages added or removed. With --output (a .pdf)
+    /// also write a copy of the input with the changes marked as comments.
+    #[arg(long, value_name = "OLD")]
+    compare: Option<PathBuf>,
+
+    /// Check what screen readers get from each input: title, language, tags,
+    /// pictures without alternative text, skipped headings, untagged text
+    /// (nothing is converted).
+    #[arg(long)]
+    accessibility: bool,
+
+    /// Tag an untagged PDF for accessibility (paragraphs, headings, lists,
+    /// tables, pictures, links; headers, footers and drawings as artifacts)
+    /// and write it to --output (default `<input>-tagged.pdf`).
+    #[arg(long)]
+    auto_tag: bool,
+
+    /// With --auto-tag (or alone, writing a PDF): the document's title.
+    #[arg(long, value_name = "TEXT")]
+    title: Option<String>,
+
+    /// With --auto-tag (or alone, writing a PDF): the document's language, e.g. en-US.
+    #[arg(long, value_name = "LANG")]
+    doc_lang: Option<String>,
+
     /// With --replace/--fill: render each edited page before and after and
     /// report anything that changed outside the edited text (and text that
     /// moved), with a score; fails when the score is under 99.
@@ -343,6 +378,98 @@ fn check(before: &Path, after: &Path, pw: Option<&str>, edits: &[pdf2word_core::
     Ok(())
 }
 
+fn tag_pdf(args: &Args) -> anyhow::Result<()> {
+    use pdf2word_core::edit::{apply_access, auto_tag, AccessChange};
+    let [input] = args.inputs.as_slice() else { bail!("this works on one PDF at a time") };
+    let pw = args.password.as_deref();
+    let output = args.output.clone().unwrap_or_else(|| input.with_file_name(format!("{}-tagged.pdf", input.file_stem().unwrap_or_default().to_string_lossy())));
+    if output.extension().is_none_or(|e| !e.eq_ignore_ascii_case("pdf")) {
+        bail!("the output is a PDF file: {}", output.display());
+    }
+    let mut changes = Vec::new();
+    if let Some(t) = &args.title {
+        changes.push(AccessChange::Title(t.clone()));
+    }
+    if let Some(l) = &args.doc_lang {
+        changes.push(AccessChange::Language(l.clone()));
+    }
+    let mut source = input.clone();
+    if args.auto_tag {
+        let r = auto_tag(input, pw, args.doc_lang.as_deref(), &output, args.pdfium.as_deref())?;
+        if !args.quiet {
+            log::info!(
+                "Tagged {} paragraph(s), {} heading(s), {} list(s), {} table(s), {} picture(s), {} link(s); {} artifact(s){}",
+                r.paragraphs,
+                r.headings,
+                r.lists,
+                r.tables,
+                r.figures,
+                r.links,
+                r.artifacts,
+                if r.skipped > 0 { format!("; {} text run(s) left untagged", r.skipped) } else { String::new() }
+            );
+        }
+        source = output.clone();
+    }
+    if !changes.is_empty() {
+        let tmp = output.with_extension("access.pdf");
+        apply_access(&source, pw, &changes, &tmp)?;
+        std::fs::rename(&tmp, &output)?;
+    }
+    if !args.quiet {
+        log::info!("Written to {}", output.display());
+    }
+    Ok(())
+}
+
+fn compare(args: &Args, old: &Path) -> anyhow::Result<()> {
+    let [new] = args.inputs.as_slice() else { bail!("--compare takes one input (the newer PDF)") };
+    let pw = args.password.as_deref();
+    let cmp = pdf2word_core::edit::compare_pdfs(old, pw, new, pw, args.pdfium.as_deref())?;
+    print!("{}", cmp.report());
+    if let Some(out) = &args.output {
+        let n = pdf2word_core::edit::mark_changes(new, pw, &cmp, out, args.pdfium.as_deref())?;
+        if !args.quiet {
+            log::info!("{n} comment(s) written to {}", out.display());
+        }
+    }
+    Ok(())
+}
+
+fn edit_trials(args: &Args) -> anyhow::Result<()> {
+    let temp = std::env::temp_dir().join(format!("pdf2word-trials-{}", std::process::id()));
+    let work = args.output.clone().unwrap_or_else(|| temp.clone());
+    let mut failed = 0;
+    for input in &args.inputs {
+        let trials = match pdf2word_core::edit::edit_trials(input, args.password.as_deref(), &work, args.pdfium.as_deref()) {
+            Ok(t) => t,
+            Err(e) => {
+                println!("{}", serde_json::json!({ "file": input.display().to_string(), "error": format!("{e:#}") }));
+                failed += 1;
+                continue;
+            }
+        };
+        if trials.is_empty() {
+            println!("{}", serde_json::json!({ "file": input.display().to_string(), "skipped": "no page with enough plain text" }));
+        }
+        for t in &trials {
+            failed += usize::from(!t.passed());
+            println!(
+                "{}",
+                serde_json::json!({ "file": input.display().to_string(), "edit": t.name, "page": t.page + 1, "ok": t.ok, "error": t.error,
+                    "score": (t.score as f64 * 10.0).round() / 10.0, "text_ok": t.text_ok, "passed": t.passed(), "seconds": (t.seconds as f64 * 100.0).round() / 100.0, "notes": t.notes })
+            );
+        }
+    }
+    if args.output.is_none() {
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+    if !args.quiet {
+        log::info!("{failed} edit trial(s) fell short");
+    }
+    Ok(())
+}
+
 fn spell_check(args: &Args) -> anyhow::Result<()> {
     for input in &args.inputs {
         let report = pdf2word_core::edit::spell_check(input, args.password.as_deref(), None, &[], args.pdfium.as_deref())?;
@@ -377,6 +504,25 @@ fn run(args: Args) -> anyhow::Result<()> {
     let page_tools = args.merge || args.split.is_some() || args.extract_pages.is_some() || args.delete_pages.is_some() || !args.rotate.is_empty() || args.page_order.is_some();
     if args.spell_check {
         return spell_check(&args);
+    }
+    if args.edit_trials {
+        return edit_trials(&args);
+    }
+    if let Some(old) = &args.compare {
+        return compare(&args, old);
+    }
+    if args.accessibility {
+        for input in &args.inputs {
+            let info = pdf2word_core::edit::accessibility(input, args.password.as_deref(), args.pdfium.as_deref())?;
+            if args.inputs.len() > 1 {
+                println!("== {}", input.display());
+            }
+            print!("{}", info.report());
+        }
+        return Ok(());
+    }
+    if args.auto_tag || args.title.is_some() || args.doc_lang.is_some() {
+        return tag_pdf(&args);
     }
     if !args.replace.is_empty() || !args.fill.is_empty() || page_tools {
         return pdf_tools(&args);

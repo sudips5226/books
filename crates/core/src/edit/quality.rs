@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::anyhow;
 use pdfium_render::prelude::*;
 
-use super::{annotation_texts, page_text, ImageChange, ObjPath, PageText, TextEdit};
+use super::{annotation_texts, page_comments, page_text, CommentChange, ImageChange, ObjPath, PageText, ShapeChange, TextEdit};
 
 /// How well the edits of one page kept the rest of it.
 #[derive(Clone, Debug, Default)]
@@ -114,6 +114,34 @@ fn expected_areas(input: &Path, password: Option<&str>, page: usize, pt: &PageTe
             }
             TextEdit::Outlined { y, h, .. } => out.push([0.0, y - h * 0.3, 1.0, h * 1.6]),
             TextEdit::Redact { x, y, w, h, .. } | TextEdit::InsertImage { x, y, w, h, .. } => out.push([*x, *y, *w, *h]),
+            TextEdit::Story { frames, .. } => out.extend(frames.iter().filter(|f| f.page == page).map(|f| [f.x, f.y, f.w, f.h])),
+            TextEdit::Shape { path, change, .. } => {
+                if let Some(s) = pt.shapes.iter().find(|s| s.path == *path) {
+                    let r = [s.x - 0.01, s.y - 0.01, s.w + 0.02, s.h + 0.02];
+                    out.push(r);
+                    if let ShapeChange::Move { dx, dy } = change {
+                        out.push([r[0] + dx, r[1] + dy, r[2], r[3]]);
+                    }
+                }
+            }
+            // Links are not drawn.
+            TextEdit::Link { .. } => {}
+            TextEdit::Comment { change, .. } => match change {
+                CommentChange::Note { x, y, .. } => out.push([x - 0.01, y - 0.01, 30.0 / pt.width.max(1.0), 32.0 / pt.height.max(1.0)]),
+                CommentChange::Markup { boxes, .. } => out.extend(boxes.iter().map(|b| [b[0] - 0.005, b[1] - 0.005, b[2] + 0.01, b[3] + 0.01])),
+                CommentChange::Color { annot, .. } | CommentChange::Delete { annot } => {
+                    if let Some(c) = page_comments(input, password, Some(page)).ok().and_then(|v| v.into_iter().find(|c| c.annot == *annot)) {
+                        out.push([c.x - 0.005, c.y - 0.005, c.w + 0.01, c.h + 0.01]);
+                    }
+                }
+                // Answers, states and text are not drawn.
+                CommentChange::Reply { .. } | CommentChange::State { .. } | CommentChange::Text { .. } => {}
+            },
+            TextEdit::Stamp { .. } => out.push([0.0, 0.0, 1.0, 1.0]),
+            TextEdit::InsertShape { x, y, w, h, line_width, .. } => {
+                let m = 0.01 + line_width / pt.width.max(1.0) * 4.0;
+                out.push([x.min(x + w) - m, y.min(y + h) - m, w.abs() + 2.0 * m, h.abs() + 2.0 * m]);
+            }
             TextEdit::Image { path, change, .. } => {
                 if let Some(im) = pt.images.iter().find(|i| &i.path == path) {
                     out.push([im.x, im.y, im.w, im.h]);
@@ -160,7 +188,7 @@ fn inside(r: &Rect, x: f32, y: f32) -> bool {
 /// Grid width and height in cells, and the changed cells (x, y, pixels).
 type CellDiff = (u32, u32, Vec<(u32, u32, u32)>);
 
-fn diff(a: &image::RgbaImage, b: &image::RgbaImage, cell: u32) -> Option<CellDiff> {
+pub(super) fn diff(a: &image::RgbaImage, b: &image::RgbaImage, cell: u32) -> Option<CellDiff> {
     if a.dimensions() != b.dimensions() {
         return None;
     }
@@ -178,7 +206,7 @@ fn diff(a: &image::RgbaImage, b: &image::RgbaImage, cell: u32) -> Option<CellDif
 }
 
 /// Groups cells into boxes of touching cells (fractions of the page).
-fn boxes(cells: &[(u32, u32)], cw: u32, ch: u32) -> Vec<Rect> {
+pub(super) fn boxes(cells: &[(u32, u32)], cw: u32, ch: u32) -> Vec<Rect> {
     let set: HashSet<(u32, u32)> = cells.iter().copied().collect();
     let mut seen: HashSet<(u32, u32)> = HashSet::new();
     let mut out = Vec::new();
@@ -215,7 +243,14 @@ pub fn check_edits(before: &Path, after: &Path, password: Option<&str>, edits: &
     let db = pdfium.load_pdf_from_file(after, password).map_err(|e| anyhow!("could not open {}: {e}", after.display()))?;
     let mut by_page: std::collections::BTreeMap<usize, Vec<&TextEdit>> = std::collections::BTreeMap::new();
     for e in edits {
-        by_page.entry(e.page()).or_default().push(e);
+        match e {
+            TextEdit::Story { frames, .. } => {
+                for p in frames.iter().map(|f| f.page).collect::<BTreeSet<_>>() {
+                    by_page.entry(p).or_default().push(e);
+                }
+            }
+            _ => by_page.entry(e.page()).or_default().push(e),
+        }
     }
     let n = da.pages().len() as usize;
     let mut pages: BTreeSet<usize> = by_page.keys().copied().filter(|p| *p < n).collect();

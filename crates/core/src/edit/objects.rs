@@ -97,6 +97,19 @@ pub(crate) struct PageObjects {
     /// Filled paths that could be letters turned into outlines (page space).
     pub glyph_paths: Vec<[f64; 4]>,
     pub images: Vec<ImgObj>,
+    /// Painted paths that are not letters (lines, boxes, drawings).
+    pub shapes: Vec<ShapeObj>,
+}
+
+/// A painted path on the page.
+pub(crate) struct ShapeObj {
+    pub path: ObjPath,
+    /// Bounds on the page (page space: left, bottom, right, top).
+    pub rect: [f64; 4],
+    pub fill: Option<[u8; 3]>,
+    pub stroke: Option<[u8; 3]>,
+    /// Line width on the page (points).
+    pub width: f32,
 }
 
 impl PageObjects {
@@ -120,7 +133,7 @@ fn pdf_mat(m: &PdfMatrix) -> Mat {
 
 pub(crate) fn page_objects(page: &PdfPage) -> anyhow::Result<PageObjects> {
     let tp = page.text()?;
-    let mut out = PageObjects { objs: Vec::new(), containers: Vec::new(), obstacles: Vec::new(), glyph_paths: Vec::new(), images: Vec::new() };
+    let mut out = PageObjects { objs: Vec::new(), containers: Vec::new(), obstacles: Vec::new(), glyph_paths: Vec::new(), images: Vec::new(), shapes: Vec::new() };
     let mut forms = Vec::new();
     let mut images = Vec::new();
     for (index, object) in page.objects().iter().enumerate() {
@@ -133,6 +146,24 @@ pub(crate) fn page_objects(page: &PdfPage) -> anyhow::Result<PageObjects> {
 fn rect_of(object: &PdfPageObject) -> Option<[f64; 4]> {
     let r = object.bounds().ok()?.to_rect();
     Some([r.left().value as f64, r.bottom().value as f64, r.right().value as f64, r.top().value as f64])
+}
+
+/// The lam-alef ligature is one glyph that stands for lam then alef. When
+/// PDFium turns a run of Arabic drawn in display order into reading order
+/// it reverses the glyph's two letters as well, so a word like للانتقال
+/// reads لالنتقال; the pair (alef then lam, from one glyph) is put back.
+fn fix_lam_alef(seq: &mut [(char, bool)], boxes: &[[f64; 4]]) {
+    let alef = |c: char| matches!(c, '\u{627}' | '\u{622}' | '\u{623}' | '\u{625}');
+    let same = |a: &[f64; 4], b: &[f64; 4]| a != &[0.0; 4] && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01);
+    let mut i = 0;
+    while i + 1 < seq.len().min(boxes.len()) {
+        if alef(seq[i].0) && seq[i + 1].0 == '\u{644}' && same(&boxes[i], &boxes[i + 1]) {
+            seq.swap(i, i + 1);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
 }
 
 pub(crate) fn transform_rect(m: &Mat, r: [f64; 4]) -> [f64; 4] {
@@ -156,13 +187,21 @@ fn visit(tp: &PdfPageText, object: &PdfPageObject, path: ObjPath, to_page: Mat, 
                     if generated && (c == '\r' || c == '\n') {
                         continue;
                     }
-                    // PDFium reports TeX's hyphenation hyphen as U+0002.
-                    let c = if c == '\u{2}' { '-' } else { c };
+                    // PDFium reports TeX's hyphenation hyphen as U+0002;
+                    // other control characters are glyphs without a
+                    // character (often the space of a subset font).
+                    let c = match c {
+                        '\u{2}' => '-',
+                        '\t' => c,
+                        c if c.is_control() => ' ',
+                        c => c,
+                    };
                     seq.push((c, generated));
                     let b = ch.loose_bounds().ok().map(|r| [r.left().value as f64, r.bottom().value as f64, r.right().value as f64, r.top().value as f64]);
                     boxes.push(b.unwrap_or([0.0; 4]));
                 }
             }
+            fix_lam_alef(&mut seq, &boxes);
             let font = t.font();
             let name = font.name();
             let info = crate::fonts::analyse_font_name(&name);
@@ -227,6 +266,17 @@ fn visit(tp: &PdfPageText, object: &PdfPageObject, path: ObjPath, to_page: Mat, 
                     out.glyph_paths.push(r);
                 } else {
                     out.obstacles.push(r);
+                }
+                if filled || stroked {
+                    let rgb = |c: Option<PdfColor>| c.map(|c| [c.red(), c.green(), c.blue()]);
+                    let scale = (to_page[0] * to_page[0] + to_page[1] * to_page[1]).sqrt();
+                    out.shapes.push(ShapeObj {
+                        path,
+                        rect: r,
+                        fill: if filled { rgb(object.fill_color().ok()) } else { None },
+                        stroke: if stroked { rgb(object.stroke_color().ok()) } else { None },
+                        width: (object.stroke_width().map(|w| w.value).unwrap_or(1.0) as f64 * scale) as f32,
+                    });
                 }
             }
         }
@@ -438,10 +488,13 @@ pub(crate) fn group_lines_of(runs: &[usize], texts: &[String], geoms: &[RunGeom]
             let same_container = containers[*l.runs.last().unwrap()] == containers[i];
             // Side by side in either direction (right-to-left lines come right to left).
             let gap = (g.left - l.right).max(l.left - g.right);
+            // A smaller run raised or lowered against the line (a superscript,
+            // a subscript) is part of it, and so is the text after it.
+            let script = g.size < 0.85 * l.size && (g.baseline - l.baseline).abs() <= 0.6 * l.size && gap <= 0.3 * size;
             if same_container
                 && g.horizontal
                 && last.horizontal
-                && (g.baseline - l.baseline).abs() <= 0.3 * size
+                && ((g.baseline - l.baseline).abs() <= 0.3 * size || script)
                 && gap >= -0.5 * size
                 && gap <= 1.5 * size
             {
@@ -468,6 +521,8 @@ pub(crate) fn first_strong_rtl(text: &str) -> bool {
 
 /// Joins lines into paragraphs.
 pub(crate) fn group_paragraphs(lines: &[Line], geoms: &[RunGeom], containers: &[Vec<usize>], texts: &[String]) -> Vec<Para> {
+    // The size of most of a line's letters (not of a bullet or a superscript).
+    let text_size = |l: &Line| l.runs.iter().max_by_key(|r| texts[**r].chars().filter(|c| c.is_alphanumeric()).count()).map(|r| geoms[*r].size).unwrap_or(l.size);
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (i, l) in lines.iter().enumerate() {
         let horizontal = l.runs.iter().all(|r| geoms[*r].horizontal);
@@ -499,6 +554,8 @@ pub(crate) fn group_paragraphs(lines: &[Line], geoms: &[RunGeom], containers: &[
             if horizontal
                 && containers[l.runs[0]] == containers[first.runs[0]]
                 && (l.size - first.size).abs() <= 0.2 * size
+                && (text_size(l) - text_size(first)).abs() <= 0.12 * text_size(first).max(1.0)
+                && !starts_list_item(&l.text)
                 && pitch >= 0.8 * size
                 && pitch <= 2.0 * size
                 && (pitch - pitch0).abs() <= 0.25 * pitch0.max(1.0)
@@ -513,6 +570,28 @@ pub(crate) fn group_paragraphs(lines: &[Line], geoms: &[RunGeom], containers: &[
         groups.push(vec![i]);
     }
     groups.into_iter().map(|g| make_para(lines, g, geoms, texts)).filter(|p| !p.text.trim().is_empty()).collect()
+}
+
+/// Whether a line starts with a list marker: a bullet, or a number or
+/// letter followed by "." or ")" and a space ("1.", "b)", "(iv)").
+pub(crate) fn starts_list_item(text: &str) -> bool {
+    let t = text.trim_start();
+    let mut chars = t.chars();
+    let Some(c) = chars.next() else { return false };
+    if matches!(c, '•' | '◦' | '▪' | '▫' | '‣' | '⁃' | '●' | '○' | '■' | '□' | '➢' | '►' | '✓' | '–' | '·') {
+        return chars.next().is_none_or(char::is_whitespace);
+    }
+    // A hyphen or star is a marker before a capital ("- First"), not a
+    // dash in a sentence that wrapped ("- which was").
+    if matches!(c, '-' | '*') {
+        return chars.next().is_some_and(char::is_whitespace) && chars.find(|c| !c.is_whitespace()).is_some_and(|c| c.is_uppercase() || c.is_ascii_digit());
+    }
+    let t = t.strip_prefix('(').unwrap_or(t);
+    let label: String = t.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    let roman = !label.is_empty() && label.chars().all(|c| "ivxlc".contains(c));
+    let ok = !label.is_empty() && (label.chars().all(|c| c.is_ascii_digit()) && label.len() <= 3 || label.len() == 1 || roman);
+    let rest = &t[label.len()..];
+    ok && (rest.starts_with(". ") || rest.starts_with(") "))
 }
 
 /// Paragraphs of a tagged page: lines of the same block of the logical
@@ -637,4 +716,22 @@ pub(crate) fn make_para(lines: &[Line], g: Vec<usize>, geoms: &[RunGeom], texts:
         src.pop();
     }
     Para { lines: g, align, left, right, top, bottom, text, src, hyphens, role: None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lam_alef_from_one_glyph_reads_lam_then_alef() {
+        let b = [1.0, 2.0, 3.0, 4.0];
+        let o = [5.0, 2.0, 6.0, 4.0];
+        let mut seq: Vec<(char, bool)> = "\u{644}\u{627}\u{644}".chars().map(|c| (c, false)).collect();
+        fix_lam_alef(&mut seq, &[o, b, b]);
+        assert_eq!(seq.iter().map(|c| c.0).collect::<String>(), "\u{644}\u{644}\u{627}");
+        // Separate glyphs are left as they are.
+        let mut seq: Vec<(char, bool)> = "\u{627}\u{644}".chars().map(|c| (c, false)).collect();
+        fix_lam_alef(&mut seq, &[o, b]);
+        assert_eq!(seq.iter().map(|c| c.0).collect::<String>(), "\u{627}\u{644}");
+    }
 }

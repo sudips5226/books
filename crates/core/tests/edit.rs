@@ -1593,3 +1593,675 @@ fn spell_check_skips_formulas_with_raised_or_lowered_text() {
         "{words:?}"
     );
 }
+
+#[test]
+fn speller_flags_typed_words_and_learns_new_ones() {
+    use pdf2word_core::edit::Speller;
+    if pdf2word_core::edit::dictionaries().is_empty() {
+        return;
+    }
+    let words = tmp("personal-words.txt");
+    let _ = std::fs::remove_file(&words);
+    std::env::set_var("PDF2WORD_PERSONAL_WORDS", &words);
+    let mut sp = Speller::new();
+    let text = "We will recieve the Zorblat pakage on 3 May, see www.example.com.";
+    let found: Vec<String> = sp.unknown_words(text, "en").into_iter().map(|(s, e)| text.chars().skip(s).take(e - s).collect()).collect();
+    assert_eq!(found, ["recieve", "Zorblat", "pakage"]);
+    assert!(sp.suggest("recieve", "en").iter().any(|w| w == "receive"));
+    assert_eq!(sp.suggest("Teh", "en")[0], "The");
+    assert_eq!(sp.suggest("reveiw", "en")[0], "review");
+    sp.ignore("pakage");
+    sp.add_to_dictionary("Zorblat").unwrap();
+    assert_eq!(sp.unknown_words(text, "en"), [(8, 15)]);
+    // A new session knows the added word, not the ignored one.
+    let mut again = Speller::new();
+    assert_eq!(again.unknown_words(text, "en").len(), 2);
+    assert_eq!(std::fs::read_to_string(&words).unwrap().trim(), "Zorblat");
+}
+
+#[test]
+fn restyling_to_a_missing_family_uses_its_metric_clone() {
+    if !pdfium_available() || !std::path::Path::new("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf").exists() {
+        return;
+    }
+    let input = make_pdf("clone-family.pdf", LINES, 0);
+    let items = text_items(&input, None, 0, None).unwrap();
+    let hello = item(&items, "Hello world");
+    let out = tmp("clone-family-out.pdf");
+    let change = StyleChange { family: Some("Times New Roman".into()), ..Default::default() };
+    let report = apply_edits(&input, None, &[TextEdit::Restyle { page: 0, objects: hello.objects.clone(), text: None, change, fit: false }], &out, None).unwrap();
+    let after = text_items(&out, None, 0, None).unwrap();
+    let h = after.iter().find(|i| i.text.contains("Hello")).unwrap();
+    assert!(h.font.contains("Times") || h.font.contains("Serif") || h.font.contains("Tinos"), "{h:?} {:?}", report.notes);
+    assert!(!report.notes.iter().any(|n| n.contains("not installed")), "{:?}", report.notes);
+}
+
+#[test]
+fn superscripts_stay_in_their_line_and_list_items_are_paragraphs() {
+    if !pdfium_available() {
+        return;
+    }
+    let content = "BT /F1 16 Tf 72 720 Td (Key Points) Tj ET \
+                   BT /F1 12 Tf 72 700 Td (- First point of the list) Tj ET \
+                   BT /F1 12 Tf 72 684 Td (- Second point of the list) Tj ET \
+                   BT /F1 12 Tf 72 650 Td (Energy is E = mc) Tj ET BT /F1 8 Tf 163.5 655 Td (2) Tj ET \
+                   BT /F1 12 Tf 170 650 Td ( for more) Tj ET";
+    let input = make_pdf("script-line.pdf", content, 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let texts: Vec<&str> = pt.paragraphs.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(texts[0], "Key Points", "{texts:?}");
+    assert!(texts.iter().any(|t| t.starts_with("- First")) && texts.iter().any(|t| t.starts_with("- Second")), "{texts:?}");
+    let line = texts.iter().find(|t| t.starts_with("Energy")).unwrap();
+    assert!(line.contains("mc2") && line.ends_with("for more"), "one line with its superscript: {texts:?}");
+    // Editing the line keeps the superscript small and raised.
+    let out = tmp("script-line-out.pdf");
+    let (n, _) = find_replace(&input, None, "more", "less", FindOptions::default(), &out, None).unwrap();
+    assert_eq!(n, 1);
+    let after = text_items(&out, None, 0, None).unwrap();
+    let two = after.iter().find(|i| i.text == "2").expect("the superscript is still its own run");
+    let energy = after.iter().find(|i| i.text.starts_with("Energy")).unwrap();
+    assert!(two.size < 10.0 && two.baseline < energy.baseline, "{two:?} {energy:?}");
+    assert!(after.iter().any(|i| i.text.contains("for less")), "{after:?}");
+}
+
+#[test]
+fn a_heading_made_bigger_widens_to_its_column_and_pushes_whole_lines_down() {
+    if !pdfium_available() {
+        return;
+    }
+    let content = "BT /F1 12 Tf 72 720 Td (Key Points) Tj ET \
+                   BT /F1 12 Tf 72 700 Td (- ) Tj ET BT /F1 12 Tf 90 700 Td (Revenue grew by twelve percent this quarter.) Tj ET \
+                   BT /F1 12 Tf 72 670 Td (A body paragraph that is long enough to wrap over the) Tj ET \
+                   BT /F1 12 Tf 72 656 Td (width of the column, so that the column is known.) Tj ET";
+    let input = make_pdf("heading-grow.pdf", content, 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let head = pt.paragraphs.iter().find(|p| p.text == "Key Points").unwrap();
+    let objects: Vec<_> = head.items.iter().flat_map(|i| pt.items[*i].objects.clone()).collect();
+    let spans = vec![StyledSpan { start: 0, end: 10, change: StyleChange { size: Some(24.0), ..Default::default() } }];
+    let out = tmp("heading-grow-out.pdf");
+    apply_edits(&input, None, &[TextEdit::Paragraph { page: 0, objects, text: "Key Points".into(), fit: false, push_down: true, flow: false, spans, format: ParagraphFormat::default() }], &out, None).unwrap();
+    let after = text_items(&out, None, 0, None).unwrap();
+    let h = after.iter().find(|i| i.text.contains("Key")).unwrap();
+    assert!(h.text.contains("Key Points"), "one line: {after:?}");
+    let marker = after.iter().find(|i| i.text.trim() == "-").unwrap();
+    let rev = after.iter().find(|i| i.text.starts_with("Revenue")).unwrap();
+    assert!((marker.baseline - rev.baseline).abs() < 0.005, "the line moved together: {marker:?} {rev:?}");
+    assert!(rev.y > h.y + h.h, "below the bigger heading: {h:?} {rev:?}");
+}
+
+#[test]
+fn dot_leaders_give_way_to_longer_text() {
+    if !pdfium_available() {
+        return;
+    }
+    let content = "BT /F1 12 Tf 72 700 Td (Coffee) Tj ET BT /F1 12 Tf 140 700 Td (. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .) Tj ET BT /F1 12 Tf 400 700 Td (40.00) Tj ET";
+    let input = make_pdf("leaders.pdf", content, 0);
+    let out = tmp("leaders-out.pdf");
+    let (n, _) = find_replace(&input, None, "Coffee", "Iced coffee with cream", FindOptions::default(), &out, None).unwrap();
+    assert_eq!(n, 1);
+    let before = text_items(&input, None, 0, None).unwrap();
+    let after = text_items(&out, None, 0, None).unwrap();
+    let dots = |items: &[pdf2word_core::edit::TextItem]| items.iter().map(|i| i.text.matches('.').count()).sum::<usize>() - 1;
+    // The longer entry takes the room of the first leader dots, at full
+    // width (not condensed); the price stays.
+    let entry = after.iter().find(|i| i.text.starts_with("Iced")).unwrap();
+    assert!(entry.w > 0.15, "not condensed: {entry:?}");
+    assert!(dots(&after) < dots(&before) - 5 && dots(&after) > 10, "{} → {after:?}", dots(&before));
+    let right = |items: &[pdf2word_core::edit::TextItem]| items.iter().find(|i| i.text.ends_with("40.00")).map(|i| i.x + i.w).unwrap();
+    assert!((right(&after) - right(&before)).abs() < 0.002, "the price stays: {after:?}");
+    let lead = after.iter().find(|i| i.text.starts_with(". .")).unwrap_or_else(|| panic!("{after:?}"));
+    assert!(lead.x >= entry.x + entry.w, "{entry:?} {lead:?}");
+}
+
+#[test]
+fn tabs_in_new_text_go_to_their_stops_with_leaders() {
+    use pdf2word_core::edit::{TabKind, TabStop};
+    if !pdfium_available() {
+        return;
+    }
+    assert_eq!(TabStop::parse_list("300r., 120 200d_"), vec![
+        TabStop { pos: 120.0, kind: TabKind::Left, leader: None },
+        TabStop { pos: 200.0, kind: TabKind::Decimal, leader: Some('_') },
+        TabStop { pos: 300.0, kind: TabKind::Right, leader: Some('.') },
+    ]);
+    let input = make_pdf("tabs.pdf", "", 0);
+    let out = tmp("tabs-out.pdf");
+    let style = NewTextStyle { tabs: TabStop::parse_list("300r."), ..Default::default() };
+    let edit = TextEdit::Insert { page: 0, x: 0.1, y: 0.1, text: "Coffee\t4.50\nIced tea with lemon\t12.00".into(), size: 12.0, color: [0, 0, 0], style };
+    apply_edits(&input, None, &[edit], &out, None).unwrap();
+    let pt = page_text(&out, None, 0, None).unwrap();
+    let w = pt.width;
+    // Each line reads as one run: entry, leaders, price.
+    let line = |t: &str| pt.items.iter().find(|i| i.text.ends_with(t)).unwrap_or_else(|| panic!("{t} in {:?}", pt.items.iter().map(|i| &i.text).collect::<Vec<_>>()));
+    let (a, b) = (line("4.50"), line("12.00"));
+    let right = 0.1 * w + 300.0;
+    assert!(((a.x + a.w) * w - right).abs() < 2.0 && ((b.x + b.w) * w - right).abs() < 2.0, "right edges on the stop: {a:?} {b:?}");
+    assert!(a.text.contains("....") && b.text.contains("...."), "dot leaders on both lines");
+}
+
+#[test]
+fn opentype_features_and_small_caps() {
+    if !pdfium_available() {
+        return;
+    }
+    // Kerning off makes "AVAV" wider; small capitals are capitals, smaller.
+    let input = make_pdf("feat.pdf", "", 0);
+    let out = tmp("feat-out.pdf");
+    let ins = |y: f32, text: &str, style: NewTextStyle| TextEdit::Insert { page: 0, x: 0.1, y, text: text.into(), size: 20.0, color: [0, 0, 0], style };
+    let edits = [
+        ins(0.1, "AVAVAVAV", NewTextStyle::default()),
+        ins(0.2, "WAVAWAVA", NewTextStyle { features: "-kern".into(), ..Default::default() }),
+        ins(0.3, "Small Caps", NewTextStyle { small_caps: true, ..Default::default() }),
+        ins(0.4, "SMALL CAPS", NewTextStyle::default()),
+    ];
+    apply_edits(&input, None, &edits, &out, None).unwrap();
+    let items = text_items(&out, None, 0, None).unwrap();
+    let find = |t: &str| items.iter().find(|i| i.text.replace(' ', "") == t.replace(' ', "")).unwrap_or_else(|| panic!("{t} in {:?}", items.iter().map(|i| &i.text).collect::<Vec<_>>()));
+    let (kerned, plain) = (find("AVAVAVAV"), find("WAVAWAVA"));
+    assert!(plain.w > kerned.w * 1.01, "kerning off: {} vs {}", plain.w, kerned.w);
+    let caps = items.iter().filter(|i| i.y > 0.28 && i.y < 0.36).map(|i| i.text.clone()).collect::<String>();
+    assert_eq!(caps.replace(' ', ""), "SMALLCAPS");
+    let small_w: f32 = items.iter().filter(|i| i.y > 0.28 && i.y < 0.36).map(|i| i.w).sum();
+    let full = find("SMALL CAPS");
+    assert!(small_w < full.w * 0.95, "small caps are smaller: {small_w} vs {}", full.w);
+
+    // A run restyled with small caps.
+    let input = make_pdf("feat2.pdf", LINES, 0);
+    let items = text_items(&input, None, 0, None).unwrap();
+    let hello = item(&items, "Hello world");
+    let out = tmp("feat2-out.pdf");
+    let change = StyleChange { small_caps: Some(true), ..Default::default() };
+    apply_edits(&input, None, &[TextEdit::Restyle { page: 0, objects: hello.objects.clone(), text: None, change, fit: false }], &out, None).unwrap();
+    let text = page_text(&out, None, 0, None).unwrap().items.iter().map(|i| i.text.replace(' ', "")).collect::<String>();
+    assert!(text.contains("HELLOWORLD"), "{text}");
+}
+
+/// A copy of `path` with its page twice.
+fn two_pages(path: &Path, name: &str) -> PathBuf {
+    let mut doc = Document::load(path).unwrap();
+    let pages_id = doc.catalog().unwrap().get(b"Pages").unwrap().as_reference().unwrap();
+    let first = *doc.get_pages().get(&1).unwrap();
+    let copy = doc.get_object(first).unwrap().clone();
+    let second = doc.add_object(copy);
+    let pages = doc.get_object_mut(pages_id).unwrap().as_dict_mut().unwrap();
+    pages.set("Kids", vec![first.into(), second.into()]);
+    pages.set("Count", 2);
+    let out = tmp(name);
+    doc.save(&out).unwrap();
+    out
+}
+
+#[test]
+fn stories_flow_through_linked_boxes_across_pages() {
+    use pdf2word_core::edit::Frame;
+    if !pdfium_available() {
+        return;
+    }
+    let input = two_pages(&make_pdf("story1.pdf", "", 0), "story.pdf");
+    let out = tmp("story-out.pdf");
+    let words: Vec<String> = (1..=70).map(|i| format!("word{i}")).collect();
+    let text = words.join(" ");
+    let frames = vec![Frame { page: 0, x: 0.1, y: 0.1, w: 0.3, h: 0.1 }, Frame { page: 1, x: 0.5, y: 0.5, w: 0.4, h: 0.4 }];
+    let story = |frames: Vec<Frame>| TextEdit::Story { frames, text: text.clone(), size: 12.0, color: [0, 0, 0], style: NewTextStyle::default() };
+    let report = apply_edits(&input, None, &[story(frames.clone())], &out, None).unwrap();
+    assert!(report.notes.iter().all(|n| !n.contains("did not fit")), "{:?}", report.notes);
+    let got = |page: usize| -> Vec<TextItem> { text_items(&out, None, page, None).unwrap() };
+    let (p0, p1) = (got(0), got(1));
+    // Each box holds its lines; together they read as the text.
+    for (items, f) in [(&p0, frames[0]), (&p1, frames[1])] {
+        assert!(!items.is_empty());
+        for i in items.iter() {
+            assert!(i.x >= f.x - 0.005 && i.x + i.w <= f.x + f.w + 0.005 && i.y >= f.y - 0.005 && i.y + i.h <= f.y + f.h + 0.005, "{i:?} outside {f:?}");
+        }
+    }
+    let joined = |items: &[TextItem]| items.iter().map(|i| i.text.trim().to_string()).collect::<Vec<_>>().join(" ");
+    assert_eq!(format!("{} {}", joined(&p0), joined(&p1)), text);
+    assert_eq!(p0.len(), 5, "five lines fit the first box");
+
+    // Justified: the lines of the first box (all inside the paragraph) reach its right edge.
+    let justified = TextEdit::Story { frames: frames.clone(), text: text.clone(), size: 12.0, color: [0, 0, 0], style: NewTextStyle { align: Some(pdf2word_core::edit::Align::Justify), ..Default::default() } };
+    apply_edits(&input, None, &[justified], &out, None).unwrap();
+    let p0 = got(0);
+    let mut rights: std::collections::BTreeMap<i32, f32> = std::collections::BTreeMap::new();
+    for i in &p0 {
+        let r = rights.entry((i.y * 1000.0) as i32).or_insert(0.0);
+        *r = r.max(i.x + i.w);
+    }
+    assert_eq!(rights.len(), 5);
+    for r in rights.values() {
+        assert!((r - (frames[0].x + frames[0].w)).abs() < 0.01, "justified line ends at {r}");
+    }
+
+    // Boxes too small: what is left over is reported.
+    let small = vec![Frame { page: 0, x: 0.1, y: 0.1, w: 0.3, h: 0.05 }];
+    let report = apply_edits(&input, None, &[story(small)], &out, None).unwrap();
+    assert!(report.notes.iter().any(|n| n.contains("did not fit")), "{:?}", report.notes);
+}
+
+/// The page's pixel at (fx, fy), fractions of the displayed page.
+fn page_pixel(path: &Path, fx: f32, fy: f32) -> [u8; 3] {
+    use pdfium_render::prelude::PdfRenderConfig;
+    let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+    let doc = pdfium.load_pdf_from_file(path, None).unwrap();
+    let page = doc.pages().get(0).unwrap();
+    let img = page.render_with_config(&PdfRenderConfig::new().set_target_width(612)).unwrap().as_image().unwrap().to_rgb8();
+    let x = ((img.width() as f32 * fx) as u32).min(img.width() - 1);
+    let y = ((img.height() as f32 * fy) as u32).min(img.height() - 1);
+    img.get_pixel(x, y).0
+}
+
+#[test]
+fn pictures_are_cropped_turned_mirrored_and_faded() {
+    if !pdfium_available() {
+        return;
+    }
+    // A red picture on a blank page, 0.2 by 0.1 of the page at (0.4, 0.4).
+    let png = tmp("red2.png");
+    image::RgbImage::from_pixel(8, 8, image::Rgb([255, 0, 0])).save(&png).unwrap();
+    let input = tmp("pics2.pdf");
+    apply_edits(&make_pdf("pics2-blank.pdf", "", 0), None, &[TextEdit::InsertImage { page: 0, x: 0.4, y: 0.4, w: 0.2, h: 0.1, file: png }], &input, None).unwrap();
+    let im = page_text(&input, None, 0, None).unwrap().images[0].clone();
+    let edit = |change: ImageChange, name: &str| {
+        let out = tmp(name);
+        apply_edits(&input, None, &[TextEdit::Image { page: 0, path: im.path.clone(), change }], &out, None).unwrap();
+        out
+    };
+    assert_eq!(page_pixel(&input, 0.42, 0.45), [255, 0, 0]);
+
+    // Crop: the left half is gone, the right half stays.
+    let out = edit(ImageChange::Crop { left: 0.5, top: 0.0, right: 0.0, bottom: 0.0 }, "pics2-crop.pdf");
+    assert_eq!(page_pixel(&out, 0.42, 0.45), [255, 255, 255]);
+    assert_eq!(page_pixel(&out, 0.55, 0.45), [255, 0, 0]);
+
+    // A quarter turn about the middle: 0.2 wide becomes 0.2·612 tall.
+    let out = edit(ImageChange::Rotate { quarters: 1 }, "pics2-rot.pdf");
+    let r = &page_text(&out, None, 0, None).unwrap().images[0];
+    assert!((r.w * 612.0 - im.h * 792.0).abs() < 1.0 && (r.h * 792.0 - im.w * 612.0).abs() < 1.0, "{r:?} from {im:?}");
+    assert!(((r.x + r.w / 2.0) - (im.x + im.w / 2.0)).abs() < 0.002 && ((r.y + r.h / 2.0) - (im.y + im.h / 2.0)).abs() < 0.002);
+
+    // Mirrored: same box.
+    let out = edit(ImageChange::Flip { vertical: false }, "pics2-flip.pdf");
+    let r = &page_text(&out, None, 0, None).unwrap().images[0];
+    assert!((r.x - im.x).abs() < 0.002 && (r.w - im.w).abs() < 0.002, "{r:?}");
+    assert!(page_content(&out).contains("cm"), "drawn through a new matrix");
+
+    // Half see-through: red over white is pink.
+    let out = edit(ImageChange::Opacity { value: 0.5 }, "pics2-fade.pdf");
+    let p = page_pixel(&out, 0.5, 0.45);
+    assert!(p[0] > 240 && (110..150).contains(&p[1]), "{p:?}");
+}
+
+#[test]
+fn shapes_are_listed_restyled_moved_deleted_and_drawn() {
+    use pdf2word_core::edit::{ShapeChange, ShapeKind};
+    if !pdfium_available() {
+        return;
+    }
+    // A red line and a blue box.
+    let input = make_pdf("shapes.pdf", "1 0 0 RG 2 w 100 600 m 300 600 l S 0 0 1 rg 100 300 200 100 re f", 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    assert_eq!(pt.shapes.len(), 2, "{:?}", pt.shapes);
+    let line = pt.shapes.iter().find(|s| s.stroke == Some([255, 0, 0])).unwrap().clone();
+    let bx = pt.shapes.iter().find(|s| s.fill == Some([0, 0, 255])).unwrap().clone();
+    assert!((line.line_width - 2.0).abs() < 0.1, "{line:?}");
+    let inside = (bx.x + bx.w / 2.0, bx.y + bx.h / 2.0);
+    assert_eq!(page_pixel(&input, inside.0, inside.1), [0, 0, 255]);
+
+    // Box: green with a black outline, then moved.
+    let out = tmp("shapes-style.pdf");
+    let style = ShapeChange::Style { fill: Some(Some([0, 160, 0])), stroke: Some(Some([0, 0, 0])), line_width: Some(3.0) };
+    apply_edits(&input, None, &[TextEdit::Shape { page: 0, path: bx.path.clone(), change: style }], &out, None).unwrap();
+    assert_eq!(page_pixel(&out, inside.0, inside.1), [0, 160, 0]);
+    let after = page_text(&out, None, 0, None).unwrap();
+    let s = after.shapes.iter().find(|s| s.fill == Some([0, 160, 0])).unwrap();
+    assert_eq!(s.stroke, Some([0, 0, 0]));
+    // The line kept its look.
+    assert!(after.shapes.iter().any(|s| s.stroke == Some([255, 0, 0])));
+
+    let out = tmp("shapes-move.pdf");
+    let edits = [
+        TextEdit::Shape { page: 0, path: bx.path.clone(), change: ShapeChange::Move { dx: 0.3, dy: 0.0 } },
+        TextEdit::Shape { page: 0, path: line.path.clone(), change: ShapeChange::Delete },
+    ];
+    apply_edits(&input, None, &edits, &out, None).unwrap();
+    let after = page_text(&out, None, 0, None).unwrap();
+    assert_eq!(after.shapes.len(), 1);
+    assert!((after.shapes[0].x - bx.x - 0.3).abs() < 0.003, "{:?}", after.shapes[0]);
+    assert_eq!(page_pixel(&out, inside.0, inside.1), [255, 255, 255]);
+
+    // New shapes.
+    let out = tmp("shapes-new.pdf");
+    let shape = |kind, y: f32| TextEdit::InsertShape { page: 0, kind, x: 0.1, y, w: 0.2, h: 0.1, fill: Some([200, 0, 0]), stroke: None, line_width: 2.0 };
+    apply_edits(&input, None, &[shape(ShapeKind::Rectangle, 0.05), shape(ShapeKind::Ellipse, 0.2), shape(ShapeKind::Arrow, 0.6)], &out, None).unwrap();
+    let after = page_text(&out, None, 0, None).unwrap();
+    assert!(after.shapes.len() >= 5, "{:?}", after.shapes);
+    assert_eq!(page_pixel(&out, 0.2, 0.1), [200, 0, 0]);
+    assert_eq!(page_pixel(&out, 0.2, 0.25), [200, 0, 0]);
+    assert_eq!(page_pixel(&out, 0.11, 0.21), [255, 255, 255], "outside the ellipse");
+}
+
+#[test]
+fn links_are_added_sent_elsewhere_and_removed() {
+    use pdf2word_core::edit::{page_links, LinkChange, LinkTarget};
+    if !pdfium_available() {
+        return;
+    }
+    let input = two_pages(&make_pdf("links1.pdf", LINES, 0), "links.pdf");
+    assert!(page_links(&input, None, 0).unwrap().is_empty());
+    let hello = item(&text_items(&input, None, 0, None).unwrap(), "Hello world").clone();
+    let out = tmp("links-out.pdf");
+    let add = |target| TextEdit::Link { page: 0, change: LinkChange::Add { x: hello.x, y: hello.y, w: hello.w, h: hello.h, target } };
+    let edits = [add(LinkTarget::Uri("https://example.com/".into())), add(LinkTarget::Page { page: 1, y: Some(0.25) })];
+    apply_edits(&input, None, &edits, &out, None).unwrap();
+    let links = page_links(&out, None, 0).unwrap();
+    assert_eq!(links.len(), 2);
+    assert!((links[0].x - hello.x).abs() < 0.002 && (links[0].w - hello.w).abs() < 0.002 && (links[0].y - hello.y).abs() < 0.002, "{:?} {hello:?}", links[0]);
+    assert_eq!(links[0].target, LinkTarget::Uri("https://example.com/".into()));
+    match &links[1].target {
+        LinkTarget::Page { page: 1, y: Some(y) } => assert!((y - 0.25).abs() < 0.002, "{y}"),
+        t => panic!("{t:?}"),
+    }
+    // PDFium sees the web link too.
+    {
+        let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+        let doc = pdfium.load_pdf_from_file(&out, None).unwrap();
+        let page = doc.pages().get(0).unwrap();
+        let uris: Vec<String> = page.links().iter().filter_map(|l| l.action().and_then(|a| a.as_uri_action().and_then(|u| u.uri().ok()))).collect();
+        assert_eq!(uris, vec!["https://example.com/".to_string()]);
+    }
+
+    // Sent elsewhere, then the first removed.
+    let out2 = tmp("links-out2.pdf");
+    let edits = [TextEdit::Link { page: 0, change: LinkChange::Target { annot: links[1].annot, target: LinkTarget::Uri("mailto:someone@example.com".into()) } }];
+    apply_edits(&out, None, &edits, &out2, None).unwrap();
+    let out3 = tmp("links-out3.pdf");
+    apply_edits(&out2, None, &[TextEdit::Link { page: 0, change: LinkChange::Delete { annot: links[0].annot } }], &out3, None).unwrap();
+    let left = page_links(&out3, None, 0).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].target, LinkTarget::Uri("mailto:someone@example.com".into()));
+}
+
+#[test]
+fn page_numbers_bates_numbers_and_watermarks() {
+    use pdf2word_core::edit::{page_mark_edits, Bates, PageMarks, Watermark};
+    if !pdfium_available() {
+        return;
+    }
+    let input = two_pages(&make_pdf("marks1.pdf", LINES, 0), "marks.pdf");
+    let marks = PageMarks {
+        footer: ["".into(), "Page {page} of {pages}".into(), "".into()],
+        header: ["{file}".into(), "".into(), "{bates}".into()],
+        size: 10.0,
+        margin: 36.0,
+        bates: Some(Bates { prefix: "ABC".into(), suffix: String::new(), start: 7, digits: 6 }),
+        watermark: Some(Watermark { text: "DRAFT".into(), size: 90.0, color: [200, 0, 0], opacity: 0.3, angle: 45.0, behind: true }),
+        file_name: "report.pdf".into(),
+        ..Default::default()
+    };
+    let edits = page_mark_edits(2, &marks);
+    assert_eq!(edits.len(), 8);
+    let out = tmp("marks-out.pdf");
+    apply_edits(&input, None, &edits, &out, None).unwrap();
+    for (page, number, bates) in [(0, "Page 1 of 2", "ABC000007"), (1, "Page 2 of 2", "ABC000008")] {
+        let items = text_items(&out, None, page, None).unwrap();
+        let find = |t: &str| items.iter().find(|i| i.text.trim() == t).unwrap_or_else(|| panic!("{t} on page {page}: {:?}", texts(&items))).clone();
+        let footer = find(number);
+        assert!(((footer.x + footer.w / 2.0) - 0.5).abs() < 0.01 && ((footer.y + footer.h) - (1.0 - 36.0 / 792.0)).abs() < 0.01, "{footer:?}");
+        let b = find(bates);
+        assert!(((b.x + b.w) - (1.0 - 36.0 / 612.0)).abs() < 0.005 && b.y < 0.07, "{b:?}");
+        find("report.pdf");
+        // The page's own text is still there.
+        find("Hello world");
+    }
+    // The watermark is behind, see-through and marked as an artifact.
+    let content = page_content(&out);
+    assert!(content.trim_start().starts_with("/Artifact <</Type /Pagination>> BDC"), "{content}");
+    let p = page_pixel(&out, 0.5, 0.5);
+    assert!(p[0] > 230 && p[1] > 150 && p[1] < 235, "a light red: {p:?}");
+
+    // On a page shown turned, the footer is at the bottom of what is shown.
+    let turned = make_pdf("marks-rot.pdf", LINES, 90);
+    let marks = PageMarks { footer: ["".into(), "".into(), "Page {page}".into()], margin: 36.0, ..Default::default() };
+    let out = tmp("marks-rot-out.pdf");
+    apply_edits(&turned, None, &page_mark_edits(1, &marks), &out, None).unwrap();
+    let items = text_items(&out, None, 0, None).unwrap();
+    let f = items.iter().find(|i| i.text.trim() == "Page 1").unwrap_or_else(|| panic!("{:?}", texts(&items)));
+    assert!(((f.x + f.w) - (1.0 - 36.0 / 792.0)).abs() < 0.01 && ((f.y + f.h) - (1.0 - 36.0 / 612.0)).abs() < 0.01 && f.w > f.h, "{f:?}");
+}
+
+#[test]
+fn comments_are_added_answered_marked_summarised_and_removed() {
+    use pdf2word_core::edit::{comment_summary, page_comments, CommentChange, CommentKind, MarkupKind, ReviewState};
+    if !pdfium_available() {
+        return;
+    }
+    let input = make_pdf("comments.pdf", LINES, 0);
+    let items = text_items(&input, None, 0, None).unwrap();
+    let hello = items.iter().find(|i| i.text.contains("Hello")).unwrap().clone();
+    let second = items.iter().find(|i| i.text.contains("Second")).unwrap().clone();
+    let c = |change| TextEdit::Comment { page: 0, change };
+    let step1 = tmp("comments-1.pdf");
+    apply_edits(
+        &input,
+        None,
+        &[
+            c(CommentChange::Note { x: 0.6, y: 0.1, text: "Check this figure".into(), author: "Ann".into(), color: [255, 220, 0] }),
+            c(CommentChange::Markup { kind: MarkupKind::Highlight, boxes: vec![[hello.x, hello.y, hello.w, hello.h]], text: "Nice".into(), author: "Bob".into(), color: [255, 230, 0] }),
+            c(CommentChange::Markup { kind: MarkupKind::StrikeOut, boxes: vec![[second.x, second.y, second.w, second.h]], text: String::new(), author: "Bob".into(), color: [220, 0, 0] }),
+        ],
+        &step1,
+        None,
+    )
+    .unwrap();
+    let list = page_comments(&step1, None, Some(0)).unwrap();
+    assert_eq!(list.len(), 3, "{list:?}");
+    let note = list.iter().find(|c| c.kind == CommentKind::Note).unwrap();
+    assert_eq!((note.author.as_str(), note.text.as_str()), ("Ann", "Check this figure"));
+    assert!((note.x - 0.6).abs() < 0.002 && (note.y - 0.1).abs() < 0.002, "{note:?}");
+    assert!(!note.modified.is_empty());
+    let hl = list.iter().find(|c| c.kind == CommentKind::Highlight).unwrap();
+    assert!((hl.x - hello.x).abs() < 0.01 && (hl.y - hello.y).abs() < 0.01, "{hl:?} {hello:?}");
+    // The highlight shows under the words; the text is still there.
+    let yellow = (0..20).map(|k| page_pixel(&step1, hello.x + hello.w * (k as f32 + 0.5) / 20.0, hello.y + hello.h * 0.15)).filter(|p| p[0] > 200 && p[1] > 180 && p[2] < 120).count();
+    assert!(yellow > 5, "{yellow} yellow samples");
+    assert!(text_items(&step1, None, 0, None).unwrap().iter().any(|i| i.text.contains("Hello")));
+    // The strike-out is drawn through the middle of the line.
+    let red = (0..20).map(|k| page_pixel(&step1, second.x + second.w * (k as f32 + 0.5) / 20.0, second.y + second.h * 0.55)).filter(|p| p[0] > 150 && p[1] < 100).count();
+    assert!(red > 0, "the line is struck out");
+
+    let (note_i, hl_i) = (note.annot, hl.annot);
+    let step2 = tmp("comments-2.pdf");
+    apply_edits(
+        &step1,
+        None,
+        &[
+            c(CommentChange::Reply { annot: note_i, text: "Fixed in the next draft".into(), author: "Cal".into() }),
+            c(CommentChange::State { annot: note_i, state: ReviewState::Accepted, author: "Ann".into() }),
+            c(CommentChange::Text { annot: hl_i, text: "Very nice".into() }),
+            c(CommentChange::Color { annot: hl_i, color: [120, 220, 255] }),
+        ],
+        &step2,
+        None,
+    )
+    .unwrap();
+    let list = page_comments(&step2, None, Some(0)).unwrap();
+    let note = list.iter().find(|c| c.annot == note_i).unwrap();
+    assert_eq!(note.state, Some((ReviewState::Accepted, "Ann".into())));
+    let reply = list.iter().find(|c| c.reply_to == Some(note_i)).unwrap();
+    assert_eq!((reply.author.as_str(), reply.text.as_str()), ("Cal", "Fixed in the next draft"));
+    let hl = list.iter().find(|c| c.annot == hl_i).unwrap();
+    assert_eq!((hl.text.as_str(), hl.color), ("Very nice", Some([120, 220, 255])));
+    let blue = (0..20).map(|k| page_pixel(&step2, hello.x + hello.w * (k as f32 + 0.5) / 20.0, hello.y + hello.h * 0.15)).filter(|p| p[2] > 200 && p[0] < 180).count();
+    assert!(blue > 5, "the highlight is recoloured");
+
+    let summary = comment_summary(&step2, None).unwrap();
+    for want in ["3 comments", "Page 1", "Note — Ann", "[Accepted by Ann]", "Check this figure", "↳ Cal", "Fixed in the next draft", "Highlight — Bob", "Very nice", "Strike-out — Bob"] {
+        assert!(summary.contains(want), "{want} in:\n{summary}");
+    }
+
+    // Removing the note takes its answer, state and pop-up with it.
+    let step3 = tmp("comments-3.pdf");
+    apply_edits(&step2, None, &[c(CommentChange::Delete { annot: note_i })], &step3, None).unwrap();
+    let list = page_comments(&step3, None, Some(0)).unwrap();
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert!(list.iter().all(|c| c.kind != CommentKind::Note && c.reply_to.is_none()));
+    let doc = lopdf::Document::load(&step3).unwrap();
+    let page = doc.get_pages().into_values().next().unwrap();
+    let annots = doc.get_dictionary(page).unwrap().get(b"Annots").unwrap().as_array().unwrap().len();
+    assert_eq!(annots, 2, "no pop-up is left behind");
+}
+
+#[test]
+fn markup_follows_text_on_turned_pages() {
+    use pdf2word_core::edit::{page_comments, CommentChange, MarkupKind};
+    if !pdfium_available() {
+        return;
+    }
+    let input = make_pdf("comments-rot.pdf", LINES, 90);
+    let items = text_items(&input, None, 0, None).unwrap();
+    let hello = items.iter().find(|i| i.text.contains("Hello")).unwrap().clone();
+    let out = tmp("comments-rot-out.pdf");
+    let change = CommentChange::Markup { kind: MarkupKind::Underline, boxes: vec![[hello.x, hello.y, hello.w, hello.h]], text: String::new(), author: String::new(), color: [0, 0, 255] };
+    apply_edits(&input, None, &[TextEdit::Comment { page: 0, change }], &out, None).unwrap();
+    let c = &page_comments(&out, None, Some(0)).unwrap()[0];
+    assert!((c.x - hello.x).abs() < 0.01 && (c.y - hello.y).abs() < 0.01 && (c.w - hello.w).abs() < 0.01, "{c:?} {hello:?}");
+    // The underline runs along the bottom of the words as they are shown.
+    let blue = (0..20).map(|k| page_pixel(&out, hello.x + hello.w * (k as f32 + 0.5) / 20.0, hello.y + hello.h * 0.92)).filter(|p| p[2] > 150 && p[0] < 120).count();
+    assert!(blue > 10, "{blue} blue samples");
+}
+
+#[test]
+fn edit_trials_pass_on_fixtures() {
+    if !pdfium_available() {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for name in ["report.pdf", "twocol.pdf", "rtl-office.pdf", "rotated.pdf"] {
+        let work = tmp(&format!("trials-{name}"));
+        let trials = pdf2word_core::edit::edit_trials(&dir.join(name), None, &work, None).unwrap();
+        assert!(trials.len() >= 8, "{name}: {} trials", trials.len());
+        for t in &trials {
+            assert!(t.passed(), "{name} {}: score {} text_ok {} {} {:?}", t.name, t.score, t.text_ok, t.error, t.notes);
+        }
+    }
+}
+
+#[test]
+fn comparing_finds_changed_words_pictures_and_pages() {
+    use pdf2word_core::edit::{compare_pdfs, mark_changes, page_comments, ChangeKind, CommentKind, ShapeKind};
+    use pdf2word_core::pages::{apply_page_ops, PageOp};
+    if !pdfium_available() {
+        return;
+    }
+    let old = fixture("report.pdf");
+    let pt = page_text(&old, None, 0, None).unwrap();
+    let line = pt.items.iter().filter(|i| i.text.split_whitespace().count() >= 4).max_by_key(|i| i.text.len()).unwrap().clone();
+    let word = line.text.split_whitespace().filter(|w| w.len() >= 4 && w.chars().all(char::is_alphabetic)).max_by_key(|w| w.len()).unwrap().to_string();
+    let edited = tmp("cmp-edited.pdf");
+    let edits = vec![
+        TextEdit::Replace { page: 0, objects: line.objects.clone(), text: line.text.replacen(&word, "zebra", 1), fit: true },
+        TextEdit::InsertShape { page: 0, kind: ShapeKind::Rectangle, x: 0.7, y: 0.9, w: 0.1, h: 0.04, fill: Some([200, 0, 0]), stroke: None, line_width: 1.0 },
+    ];
+    apply_edits(&old, None, &edits, &edited, None).unwrap();
+    let new = tmp("cmp-new.pdf");
+    apply_page_ops(&edited, None, &[PageOp::InsertBlank { at: 1 }], &new).unwrap();
+
+    // The same file: nothing.
+    let same = compare_pdfs(&old, None, &old, None, None).unwrap();
+    assert_eq!(same.change_count(), 0, "{}", same.report());
+
+    let cmp = compare_pdfs(&old, None, &new, None, None).unwrap();
+    assert_eq!(cmp.new_pages, cmp.old_pages + 1);
+    let first = &cmp.pages[0];
+    assert_eq!((first.old_page, first.new_page), (Some(0), Some(0)));
+    let replaced: Vec<_> = first.changes.iter().filter(|c| c.kind == ChangeKind::Replaced).collect();
+    assert_eq!(replaced.len(), 1, "{}", cmp.report());
+    assert_eq!((replaced[0].old_text.as_str(), replaced[0].new_text.as_str()), (word.as_str(), "zebra"));
+    // Its box is on the edited line.
+    let b = replaced[0].new_boxes[0];
+    assert!(b[1] < line.y + line.h && b[1] + b[3] > line.y, "{b:?} {line:?}");
+    let pictures: Vec<_> = first.changes.iter().filter(|c| c.kind == ChangeKind::Graphics).collect();
+    assert_eq!(pictures.len(), 1, "{}", cmp.report());
+    let g = pictures[0].new_boxes[0];
+    assert!(g[0] < 0.72 && g[0] + g[2] > 0.78 && g[1] < 0.92 && g[1] + g[3] > 0.92, "{g:?}");
+    assert_eq!(first.changes.len(), 2, "{}", cmp.report());
+    // The blank page is new, and the rest pair up without changes.
+    assert!(cmp.pages.iter().any(|p| p.old_page.is_none() && p.new_page == Some(1) && p.changes[0].kind == ChangeKind::PageAdded), "{}", cmp.report());
+    assert_eq!(cmp.change_count(), 3, "{}", cmp.report());
+    assert!(cmp.report().contains("→ “zebra”"), "{}", cmp.report());
+
+    // Marked up as comments in a copy of the newer file.
+    let marked = tmp("cmp-marked.pdf");
+    assert_eq!(mark_changes(&new, None, &cmp, &marked, None).unwrap(), 3);
+    let comments = page_comments(&marked, None, Some(0)).unwrap();
+    assert!(comments.iter().any(|c| c.kind == CommentKind::Highlight && c.text == format!("Was: {word}")), "{comments:?}");
+    assert!(comments.iter().any(|c| c.kind == CommentKind::Note && c.text.contains("picture")), "{comments:?}");
+    assert!(page_comments(&marked, None, Some(1)).unwrap().iter().any(|c| c.text == "This page is new"));
+    // Removed pages are found the other way round.
+    let back = compare_pdfs(&new, None, &old, None, None).unwrap();
+    assert!(back.pages.iter().any(|p| p.new_page.is_none() && p.changes[0].kind == ChangeKind::PageRemoved), "{}", back.report());
+}
+
+#[test]
+fn untagged_pdfs_are_tagged_and_tags_edited() {
+    use pdf2word_core::edit::{accessibility, apply_access, auto_tag, AccessChange, Severity};
+    if !pdfium_available() {
+        return;
+    }
+    let input = fixture("report.pdf");
+    let before = accessibility(&input, None, None).unwrap();
+    assert!(!before.tagged && before.elements.is_empty());
+    assert!(before.issues.iter().any(|i| i.severity == Severity::Error && i.message.contains("not tagged")));
+
+    let tagged = tmp("access-tagged.pdf");
+    let r = auto_tag(&input, None, Some("en-GB"), &tagged, None).unwrap();
+    assert!(r.paragraphs > 5 && r.headings >= 2 && r.tables == 1 && r.figures == 2 && r.lists >= 1, "{r:?}");
+    let info = accessibility(&tagged, None, None).unwrap();
+    assert!(info.tagged);
+    assert_eq!(info.lang, "en-GB");
+    // All the text is in the tags, in reading order, and nothing moved.
+    assert!(!info.issues.iter().any(|i| i.message.contains("not in the tags")), "{}", info.report());
+    let blocks: Vec<_> = info.elements.iter().filter(|e| e.block).collect();
+    let title = blocks.iter().position(|e| e.text.contains("Quarterly Business Report")).unwrap();
+    let summary = blocks.iter().position(|e| e.text.contains("Executive Summary")).unwrap();
+    assert!(title < summary);
+    assert!(blocks[title].role.starts_with('H') && blocks[summary].role.starts_with('H'), "{:?} {:?}", blocks[title].role, blocks[summary].role);
+    assert!(info.elements.iter().any(|e| e.role == "TH" && !e.text.is_empty()), "header cells");
+    assert!(info.elements.iter().any(|e| e.role == "LBody" && e.text.contains("Revenue grew")));
+    assert!(info.elements.iter().any(|e| e.role == "Caption" && e.text.starts_with("Figure 1")));
+    // The logo, and the chart on page 2 (its labels with it).
+    let chart = info.elements.iter().find(|e| e.role == "Figure" && e.page() == Some(1)).unwrap();
+    assert!(chart.text.contains("Q1") && chart.text.contains("40"), "{}", chart.text);
+    assert!(!info.elements.iter().any(|e| e.role == "P" && e.text == "Q1"));
+    let figure = info.elements.iter().find(|e| e.role == "Figure").unwrap();
+    assert!(!figure.boxes.is_empty());
+    assert!(info.issues.iter().any(|i| i.elem == Some(figure.id) && i.message.contains("alternative text")));
+    // Footer text and page numbers are artifacts, not tags.
+    assert!(!info.elements.iter().any(|e| e.text.contains("Confidential")), "{}", info.report());
+    let page = page_text(&tagged, None, 0, None).unwrap();
+    let orig = page_text(&input, None, 0, None).unwrap();
+    assert_eq!(texts(&page.items), texts(&orig.items));
+
+    // Alt text, a role, the reading order, title and language.
+    let p = info.elements.iter().find(|e| e.block && e.role == "P" && e.page() == Some(0)).unwrap();
+    let next = blocks.iter().skip_while(|e| e.id != p.id).nth(1).unwrap();
+    let edited = tmp("access-edited.pdf");
+    let changes = vec![
+        AccessChange::Alt { elem: figure.id, text: "Company logo".into() },
+        AccessChange::Role { elem: p.id, role: "BlockQuote".into() },
+        AccessChange::Move { elem: p.id, target: next.id, after: true },
+        AccessChange::Title("Quarterly report, third quarter".into()),
+        AccessChange::Language("de-DE".into()),
+    ];
+    apply_access(&tagged, None, &changes, &edited).unwrap();
+    let after = accessibility(&edited, None, None).unwrap();
+    assert_eq!(after.title, "Quarterly report, third quarter");
+    assert_eq!(after.lang, "de-DE");
+    assert!(after.display_title);
+    assert!(after.elements.iter().any(|e| e.role == "Figure" && e.alt.as_deref() == Some("Company logo")));
+    assert_eq!(after.issues.iter().filter(|i| i.message.contains("alternative text")).count(), 1, "only the chart: {}", after.report());
+    let b: Vec<_> = after.elements.iter().filter(|e| e.block).collect();
+    let moved = b.iter().position(|e| e.role == "BlockQuote" && e.text == p.text).expect("the paragraph keeps its text");
+    assert_eq!(b[moved - 1].text, next.text, "moved after the next block");
+    assert!(auto_tag(&tagged, None, None, &tmp("again.pdf"), None).is_err(), "already tagged");
+}

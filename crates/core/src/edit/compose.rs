@@ -35,6 +35,8 @@ pub(super) struct PStyle {
     pub family: String,
     pub font_bold: bool,
     pub font_italic: bool,
+    /// OpenType features for an installed font ("" for none).
+    pub features: String,
 }
 
 /// A shaped part of a word in one style.
@@ -77,7 +79,7 @@ impl Session<'_, '_> {
         }
         let s = &styles[st];
         let (fb, pieces) = match s.forced {
-            Some(fb) => (Some(fb), fallback_pieces(&mut self.ctx, fb, text)),
+            Some(fb) => (Some(fb), self.featured_pieces(fb, text, &s.features.clone())),
             None => {
                 let sh = plan.containers[c].scan.shows[s.show].clone();
                 let pobj = s.obj.clone();
@@ -97,7 +99,12 @@ impl Session<'_, '_> {
         let cur_italic = base.font_italic || base.skew;
         let want_bold = change.bold.unwrap_or(cur_bold);
         let want_italic = change.italic.unwrap_or(cur_italic);
-        let family = change.family.clone().filter(|f| !f.trim().is_empty()).unwrap_or_else(|| base.family.clone());
+        let family = change
+            .family
+            .clone()
+            .filter(|f| !f.trim().is_empty())
+            .map(|f| if f.eq_ignore_ascii_case(&base.family) { f } else { super::fonts::installed_family_name(&f).unwrap_or(f) })
+            .unwrap_or_else(|| base.family.clone());
         let other_family = !family.eq_ignore_ascii_case(&base.family);
         if other_family || want_bold != cur_bold || want_italic != cur_italic {
             s.stroke = false;
@@ -144,6 +151,24 @@ impl Session<'_, '_> {
             let k = size as f64 / base.display_size.max(0.1);
             s.size *= k;
             s.display_size = size as f64;
+        }
+        if let Some(k) = change.size_scale {
+            let k = (k as f64).clamp(0.1, 10.0);
+            s.size *= k;
+            s.display_size *= k;
+        }
+        if let Some(f) = &change.features {
+            s.features = f.trim().to_string();
+            if !s.features.is_empty() && s.forced.is_none() {
+                // Features come from the installed font of the family.
+                match installed_variant(&s.family, s.font_bold, s.font_italic, text.trim()) {
+                    Some(f) => {
+                        let family = s.family.clone();
+                        s.forced = Some(self.ctx.fallback(&family, f));
+                    }
+                    None => self.ctx.note(format!("Page {}: {} is not installed, so its OpenType features cannot be used.", plan.page + 1, s.family)),
+                }
+            }
         }
         match change.script {
             Some(Script::Super) => {
@@ -308,6 +333,7 @@ impl Session<'_, '_> {
                 family,
                 font_bold,
                 font_italic,
+                features: String::new(),
             });
         }
         let max_size = styles.iter().map(|s| s.size).fold(0.0f64, f64::max).max(0.1);
@@ -325,7 +351,7 @@ impl Session<'_, '_> {
             old_styles.push(st);
         }
         let old: Vec<char> = para.text.chars().collect();
-        let new: Vec<char> = text.chars().collect();
+        let mut new: Vec<char> = text.chars().collect();
         let mut p = 0;
         while p < old.len() && p < new.len() && old[p] == new[p] {
             p += 1;
@@ -357,6 +383,7 @@ impl Session<'_, '_> {
                     *ch = ch.merged(&sp.change);
                 }
             }
+            super::small_caps(&mut new, &mut changes);
             let mut groups: BTreeMap<(usize, String), (StyleChange, String)> = BTreeMap::new();
             for i in 0..new.len() {
                 if changes[i].is_empty() {

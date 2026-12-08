@@ -28,6 +28,9 @@ fn main() {
     }
 
     if let Some(app) = app.as_mut() {
-        std::process::exit(app.exec());
+        let code = app.exec();
+        // A clean exit: the next run need not offer to recover edits.
+        converter::release_run_lock();
+        std::process::exit(code);
     }
 }
