@@ -2042,7 +2042,7 @@ impl qobject::Converter {
                 json!({
                     "i": i, "text": t.text, "x": t.x, "y": t.y, "w": t.w, "h": t.h,
                     "font": t.font, "size": (t.size as f64 * 10.0).round() / 10.0, "bold": t.bold, "italic": t.italic,
-                    "color": hex(t.color), "invisible": t.invisible, "rtl": t.rtl, "outlined": t.outlined, "scan": t.scan.is_some(),
+                    "color": hex(t.color), "invisible": t.invisible, "rtl": t.rtl, "vertical": t.vertical, "outlined": t.outlined, "scan": t.scan.is_some(),
                     "paragraph": if t.outlined { -1 } else { t.paragraph as i64 },
                     "serif": t.font.to_ascii_lowercase().contains("serif") && !t.font.to_ascii_lowercase().contains("sans")
                         || ["times", "roman", "cmr", "georgia", "garamond", "cambria"].iter().any(|k| t.font.to_ascii_lowercase().contains(k)),
@@ -2409,8 +2409,14 @@ impl qobject::Converter {
         let Some(p) = usize::try_from(index).ok().and_then(|i| pt.paragraphs.get(i)) else { return Vec::new() };
         let text = text.to_string();
         let extra: Value = serde_json::from_str(&extra.to_string()).unwrap_or(Value::Null);
-        let format = extra.get("format").map(parse_format).unwrap_or_default();
-        let spans = extra.get("spans").map(parse_spans).unwrap_or_default();
+        let mut format = extra.get("format").map(parse_format).unwrap_or_default();
+        let mut spans = extra.get("spans").map(parse_spans).unwrap_or_default();
+        // A paragraph of vertical writing has one look and its own layout:
+        // only its text changes here (its size and colour change by column).
+        if p.items.iter().filter_map(|i| pt.items.get(*i)).any(|i| i.vertical) {
+            format = Default::default();
+            spans.clear();
+        }
         if text == p.text && spans.is_empty() && format == Default::default() {
             return Vec::new();
         }

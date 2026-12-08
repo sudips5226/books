@@ -511,6 +511,7 @@ pub fn scanned_text(input: &Path, password: Option<&str>, page: usize, language:
             italic: style.italic,
             color,
             invisible: false,
+            vertical: false,
             paragraph: usize::MAX,
             baseline: at.y,
             outlined: true,

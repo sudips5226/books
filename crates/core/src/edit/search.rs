@@ -469,6 +469,11 @@ fn skip_word(w: &str, text: &[char], s: usize, e: usize) -> bool {
     if letters < 2 || w.chars().any(|c| c.is_ascii_digit()) {
         return true;
     }
+    // Chinese, Japanese and Korean are written without spaces between
+    // words: a run of them is not a word a dictionary could check.
+    if w.chars().any(super::objects::is_cjk) {
+        return true;
+    }
     if w.chars().skip(1).any(|c| c.is_uppercase()) {
         return true;
     }
@@ -620,6 +625,10 @@ mod tests {
             assert!(skipped.iter().any(|x| x == s), "{s} not skipped: {skipped:?}");
         }
         assert!(!skipped.iter().any(|x| x == "recieve"));
+        // A run of Japanese is not checked as a word.
+        let text = "春になると桜が咲く";
+        let chars: Vec<char> = text.chars().collect();
+        assert!(words(text).iter().all(|(s, e, w)| skip_word(w, &chars, *s, *e)));
     }
 
     #[test]

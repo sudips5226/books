@@ -76,6 +76,45 @@ use crate::extract::PageTransform;
 // Public API
 // ---------------------------------------------------------------------------
 
+/// Splits text into columns of vertical writing of at most `per` letters
+/// (a `\n` starts a new column). A closing mark, a small kana or a
+/// prolonged-sound mark does not start a column: it hangs at the end of the
+/// one before; an opening bracket does not end a column: it moves on to the
+/// next.
+pub fn vertical_columns(text: &str, per: usize) -> Vec<String> {
+    let no_start = |c: char| "、。，．,.・：；？！?!ー）〕］｝〉》」』】〙〗ゝゞぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶ々…‥".contains(c);
+    let no_end = |c: char| "（〔［｛〈《「『【〘〖".contains(c);
+    let mut out = Vec::new();
+    for para in text.split('\n') {
+        let chars: Vec<char> = para.chars().collect();
+        let mut i = 0;
+        if chars.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        while i < chars.len() {
+            let mut end = (i + per.max(1)).min(chars.len());
+            // Hang closing marks on this column (at most two).
+            let mut hang = 0;
+            while end < chars.len() && no_start(chars[end]) && hang < 2 {
+                end += 1;
+                hang += 1;
+            }
+            // An opening bracket at the end goes on to the next column.
+            while end < chars.len() && end > i + 1 && no_end(chars[end - 1]) {
+                end -= 1;
+            }
+            out.push(chars[i..end].iter().collect());
+            i = end;
+        }
+    }
+    // Columns left empty at the end (a trailing new line) are dropped.
+    while out.last().is_some_and(|c: &String| c.is_empty()) {
+        out.pop();
+    }
+    out
+}
+
 /// A run of text on a page (same font, one line) that can be edited as a whole.
 #[derive(Clone, Debug)]
 pub struct TextItem {
@@ -98,6 +137,10 @@ pub struct TextItem {
     pub invisible: bool,
     /// Right-to-left text.
     pub rtl: bool,
+    /// A column of vertical writing (CJK text written down the page): its
+    /// text reads top to bottom, and the columns of its paragraph go from
+    /// right to left.
+    pub vertical: bool,
     /// Index of the paragraph (in [`PageText::paragraphs`]).
     pub paragraph: usize,
     /// Baseline of the first line (fraction of the displayed page height).
@@ -752,6 +795,7 @@ pub fn outlined_text(input: &Path, password: Option<&str>, page: usize, language
             color: [style.color.0, style.color.1, style.color.2],
             invisible: false,
             rtl: objects::first_strong_rtl(&ws.iter().map(|w| w.text.as_str()).collect::<String>()),
+            vertical: false,
             paragraph: usize::MAX,
             baseline: baseline / ph as f32,
             outlined: true,
@@ -1493,6 +1537,7 @@ impl Analysis {
                 color: first.color,
                 invisible: first.invisible,
                 rtl: text.chars().find(|c| c.is_alphabetic()).is_some_and(is_rtl),
+                vertical: geo.vertical,
                 paragraph: self.para_of_run(r).unwrap_or(0),
                 baseline: (geo.baseline / ph) as f32,
                 outlined: false,
@@ -3755,6 +3800,112 @@ impl<'a, 'b> Session<'a, 'b> {
         (vp, (d1.1 - d0.1) as f64)
     }
 
+    /// Rewrites a paragraph of vertical writing: the text is set down
+    /// columns as long as the paragraph's longest, from its first column
+    /// leftwards at the paragraph's column pitch, breaking where Japanese
+    /// and Chinese typesetting allow (a closing mark or small kana does not
+    /// start a column, an opening bracket does not end one). A `\n` starts a
+    /// new column. With `fit` the text is set smaller when it would need more
+    /// columns than the paragraph has.
+    fn paragraph_vertical(&mut self, plan: &mut PagePlan, a: &Analysis, para: &objects::Para, text: &str, opt: &Wrap, touched: &mut HashSet<ObjPath>) -> anyhow::Result<()> {
+        if !opt.spans.is_empty() || opt.format != ParagraphFormat::default() || opt.frame.is_some() {
+            bail!("vertical text has one look per paragraph: change its size and colour (Restyle), not parts of it or its layout");
+        }
+        let page = plan.page;
+        // The columns, right to left: their objects and first operators.
+        let mut columns: Vec<Vec<ObjPath>> = Vec::new();
+        for l in &para.lines {
+            columns.push(a.lines[*l].runs.iter().flat_map(|r| a.run_paths(*r)).collect());
+        }
+        let all: Vec<ObjPath> = columns.iter().flatten().cloned().collect();
+        let (c, shows) = self.shows_of(plan, a, &all)?;
+        let mut heads = Vec::new();
+        for col in &columns {
+            let (_, s) = self.shows_of(plan, a, col)?;
+            heads.push(plan.containers[c].scan.shows[s[0]].clone());
+        }
+        let first = heads[0].clone();
+        if heads.iter().any(|h| h.ctm.iter().zip(&first.ctm).any(|(x, y)| (x - y).abs() > 1e-6) || !h.vertical) {
+            bail!("the columns of this paragraph are not drawn alike; edit them one by one");
+        }
+        for p in &all {
+            touched.insert(p.clone());
+        }
+        let o = a.po.find(&objects_path(&plan.containers[c], shows[0])).cloned().ok_or_else(|| anyhow!("text object not found"))?;
+        let meta = plan.containers[c].fonts.get(&content::decode_name(&first.font)).cloned();
+        let body: String = text.chars().filter(|c| *c != '\n').collect();
+        if let Some(m) = meta.as_ref().filter(|m| m.embedded) {
+            self.learn_for(&m.key.clone(), &body);
+        }
+        let vadv = meta.as_ref().map(|m| m.vadvance).unwrap_or(1.0);
+        // The paragraph's own font when it has every letter, else an installed one set vertically.
+        let own = meta.as_ref().is_some_and(|m| encode_in_font(&mut self.ctx, &self.doc, m, &body).is_some());
+        let (fb, adv) = if own {
+            (None, vadv)
+        } else {
+            let (family, base, bold, italic) = meta.as_ref().map(|m| (m.family.clone(), m.base.clone(), m.bold, m.italic)).unwrap_or_else(|| ("MS Gothic".into(), String::new(), o.bold_flag, o.italic_flag));
+            let probe: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+            let (used, font) = fonts::fallback_font(&family, &base, bold, italic, o.serif, o.mono, &probe, None).ok_or_else(|| anyhow!("no installed font can show “{text}”"))?;
+            self.ctx.note_substitution(page, if base.is_empty() { &family } else { &base }, &used);
+            (Some(self.ctx.fallback_in(&used, font, true)), 1.0)
+        };
+        // Column geometry in the text space of the first column: its length
+        // (the longest column's), the step to the next column, and where the
+        // columns after the first start (level with the second column, as a
+        // first column may be indented).
+        let inv = invert(&first.tm()).ok_or_else(|| anyhow!("the text cannot be measured"))?;
+        let at = |h: &content::Show| {
+            let t = h.tm();
+            apply(&inv, t[4], t[5])
+        };
+        let cell = vadv * first.size + first.tc;
+        let longest = columns
+            .iter()
+            .map(|col| col.iter().filter_map(|p| a.po.find(p)).map(|o| o.text().chars().filter(|c| !c.is_whitespace()).count()).sum::<usize>())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let length = longest as f64 * cell;
+        let (step, top) = if heads.len() >= 2 {
+            let p = at(&heads[1]);
+            (p.0, p.1)
+        } else {
+            (-1.6 * first.size, 0.0)
+        };
+        let lay = |size: f64| -> Vec<String> {
+            let per = ((length + 1e-6) / (adv * size + first.tc * size / first.size)).floor().max(1.0) as usize;
+            vertical_columns(text, per)
+        };
+        let mut size = first.size;
+        let mut cols = lay(size);
+        if opt.fit && cols.len() > columns.len() {
+            // Smaller letters, and columns closer together, until they fit.
+            while cols.len() > columns.len() && size > 0.3 * first.size {
+                size *= 0.97;
+                cols = lay(size);
+            }
+        } else if cols.len() > columns.len() {
+            self.ctx.note(format!("Page {}: the vertical paragraph now takes {} columns instead of {} and may overlap what is to its left.", page + 1, cols.len(), columns.len()));
+        }
+        let k = size / first.size;
+        let font = fb.map(RunFont::Fallback).or_else(|| ((size - first.size).abs() > 1e-9).then(|| RunFont::Res(first.font.clone())));
+        let mut runs = Vec::new();
+        for (i, col) in cols.iter().enumerate() {
+            let pieces = match (fb, meta.as_ref()) {
+                (None, Some(m)) => encode_in_font(&mut self.ctx, &self.doc, m, col).ok_or_else(|| anyhow!("the font cannot show “{col}”"))?,
+                (Some(f), _) => fonts::fallback_pieces(&mut self.ctx, f, col),
+                (None, None) => bail!("the paragraph's font is not known"),
+            };
+            let (u, v) = if i == 0 { (0.0, 0.0) } else { (step * k * i as f64, top) };
+            let tm = mul(&translate(u, v), &first.tm());
+            runs.push(SegRun { font: if i == 0 { font.clone() } else { None }, size, tm: Some(tm), items: pieces.into_iter().map(Item::Piece).collect(), base_rise: first.rise, ..Default::default() });
+        }
+        if runs.is_empty() {
+            return self.delete(plan, a, &all);
+        }
+        self.place_segment(plan, c, &shows, Segment { prefix: quote_prefix(&first, false), reset: false, runs, resume: resume(&first), moved: false })
+    }
+
     fn paragraph(&mut self, plan: &mut PagePlan, a: &Analysis, objects: &[ObjPath], text: &str, opt: Wrap, touched: &mut HashSet<ObjPath>) -> anyhow::Result<()> {
         if objects.is_empty() {
             bail!("no text objects given");
@@ -3762,7 +3913,7 @@ impl<'a, 'b> Session<'a, 'b> {
         let para = &a.para_of_objects(objects)?;
         if let Ok((c, shows)) = self.shows_of(plan, a, objects) {
             if shows.iter().any(|k| plan.containers[c].scan.shows[*k].vertical) {
-                bail!("vertical text is edited by column (replace the text of each column)");
+                return self.paragraph_vertical(plan, a, para, text, &opt, touched);
             }
         }
         // A one-line paragraph (a heading) that gets longer wraps at the

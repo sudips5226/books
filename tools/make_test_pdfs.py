@@ -848,6 +848,132 @@ def rtl_lists(path):
     c.save()
 
 
+def vertical(path):
+    """Japanese written vertically: a page of two paragraphs set down
+    columns from the right (IPA Gothic, Identity-V, punctuation in its
+    vertical forms) under a heading written across. The font is a subset
+    embedded with the vertical forms it has."""
+    try:
+        from fontTools import subset
+        from fontTools.ttLib import TTFont
+    except ImportError:
+        print("fonttools not installed; skipping vertical.pdf")
+        return
+    import io
+    import zlib
+    font_path = "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf"
+    if not os.path.exists(font_path):
+        print("IPA Gothic not installed; skipping vertical.pdf")
+        return
+    heading = "川沿いの四季"
+    paragraphs = [
+        "\u3000春になると、川沿いの桜が一斉に咲き始める。朝早く散歩に出ると、花びらが水面に浮かび、ゆっくりと下流へ流れていく。町の人々はその景色を楽しみに、毎年この季節を待っている。",
+        "\u3000夏には祭りがあり、夜遅くまで太鼓の音が聞こえる。子どもたちは浴衣を着て、屋台の明かりの間を走り回る。",
+    ]
+    per, size, pitch = 26, 14, 24
+    no_start = "、。」）ー"
+
+    def columns(text):
+        out, i = [], 0
+        while i < len(text):
+            end = min(i + per, len(text))
+            while end < len(text) and text[end] in no_start:
+                end += 1
+            out.append(text[i:end])
+            i = end
+        return out
+
+    used = set(heading + "".join(paragraphs))
+    opts = subset.Options()
+    opts.layout_features = ["vert", "vrt2"]
+    opts.name_IDs = ["*"]
+    opts.notdef_outline = True
+    sub = subset.Subsetter(opts)
+    font = TTFont(font_path)
+    sub.populate(unicodes=[ord(c) for c in used])
+    sub.subset(font)
+    cmap = font.getBestCmap()
+    vert = {}
+    gsub = font["GSUB"].table if "GSUB" in font else None
+    if gsub:
+        for rec in gsub.FeatureList.FeatureRecord:
+            if rec.FeatureTag in ("vert", "vrt2"):
+                for li in rec.Feature.LookupListIndex:
+                    for st in gsub.LookupList.Lookup[li].SubTable:
+                        vert.update(getattr(st, "mapping", {}) or {})
+    gid = font.getGlyphID
+    buf = io.BytesIO()
+    font.save(buf)
+    data = buf.getvalue()
+    upem = font["head"].unitsPerEm
+    hmtx = font["hmtx"]
+
+    def codes(text, vertical):
+        out, uni = "", {}
+        for c in text:
+            name = cmap[ord(c)]
+            if vertical:
+                name = vert.get(name, name)
+            g = gid(name)
+            uni[g] = c
+            out += "%04X" % g
+        return out, uni
+
+    content, tounicode = [], {}
+    w, h = 595, 842
+    t, u = codes(heading, False)
+    tounicode.update(u)
+    content.append("BT /FH 20 Tf 72 780 Td <%s> Tj ET" % t)
+    x, top = w - 72 - size / 2, 720
+    for para in paragraphs:
+        for col in columns(para):
+            t, u = codes(col, True)
+            tounicode.update(u)
+            content.append("BT /FV %d Tf %.2f %d Td <%s> Tj ET" % (size, x, top, t))
+            x -= pitch
+    stream = "\n".join(content).encode()
+    widths = " ".join("%d [%d]" % (g, round(hmtx[font.getGlyphOrder()[g]][0] * 1000 / upem)) for g in sorted(tounicode))
+    cmap_text = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /U def 1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
+    cmap_text += "%d beginbfchar\n" % len(tounicode)
+    cmap_text += "".join("<%04X> <%04X>\n" % (g, ord(c)) for g, c in sorted(tounicode.items()))
+    cmap_text += "endbfchar endcmap CMapName currentdict /CMap defineresource pop end end"
+    objs = []
+
+    def add(body):
+        objs.append(body)
+        return len(objs)
+
+    def stream_obj(raw, extra=""):
+        z = zlib.compress(raw)
+        return b"<< /Length %d /Filter /FlateDecode %s >>\nstream\n" % (len(z), extra.encode()) + z + b"\nendstream"
+
+    ff = add(stream_obj(data, "/Length1 %d" % len(data)))
+    fd = add(b"<< /Type /FontDescriptor /FontName /AAAAAA+IPAGothic /Flags 4 /FontBBox [0 -141 1000 880] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80 /FontFile2 %d 0 R >>" % ff)
+    cid = add(b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /AAAAAA+IPAGothic /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor %d 0 R /CIDToGIDMap /Identity /DW 1000 /W [%s] >>" % (fd, widths.encode()))
+    tu = add(stream_obj(cmap_text.encode()))
+    fv = add(b"<< /Type /Font /Subtype /Type0 /BaseFont /AAAAAA+IPAGothic /Encoding /Identity-V /DescendantFonts [%d 0 R] /ToUnicode %d 0 R >>" % (cid, tu))
+    fh = add(b"<< /Type /Font /Subtype /Type0 /BaseFont /AAAAAA+IPAGothic /Encoding /Identity-H /DescendantFonts [%d 0 R] /ToUnicode %d 0 R >>" % (cid, tu))
+    cs = add(stream_obj(stream))
+    pages = len(objs) + 2
+    page = add(b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %d %d] /Contents %d 0 R /Resources << /Font << /FV %d 0 R /FH %d 0 R >> >> >>" % (pages, w, h, cs, fv, fh))
+    add(b"<< /Type /Pages /Kids [%d 0 R] /Count 1 >>" % page)
+    catalog = add(b"<< /Type /Catalog /Pages %d 0 R /Lang (ja) >>" % pages)
+    info = add(b"<< /Title (Vertical writing) /Producer (make_test_pdfs.py) >>")
+    out = io.BytesIO()
+    out.write(b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for i, body in enumerate(objs, 1):
+        offsets.append(out.tell())
+        out.write(b"%d 0 obj\n" % i + body + b"\nendobj\n")
+    xref = out.tell()
+    out.write(b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1))
+    for o in offsets:
+        out.write(b"%010d 00000 n \n" % o)
+    out.write(b"trailer\n<< /Size %d /Root %d 0 R /Info %d 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, catalog, info, xref))
+    with open(path, "wb") as f:
+        f.write(out.getvalue())
+
+
 def scanned(src_pdf, path, workdir):
     if not shutil.which("pdftoppm"):
         print("pdftoppm not found; skipping scanned.pdf")
@@ -974,6 +1100,7 @@ def main():
     book(os.path.join(out, "book.pdf"))
     rtl_office(os.path.join(out, "rtl-office.pdf"), out)
     rtl_lists(os.path.join(out, "rtl-lists.pdf"))
+    vertical(os.path.join(out, "vertical.pdf"))
     scanned(os.path.join(out, "typography.pdf"), os.path.join(out, "typography-scan.pdf"), out)
     signed(os.path.join(out, "signed.pdf"), out)
     scanned_bw(os.path.join(out, "report.pdf"), os.path.join(out, "scanned-bw.pdf"), out)

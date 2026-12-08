@@ -1454,6 +1454,15 @@ fn edits_text(e: &TextEdit) -> &str {
 /// A page with a column of vertical Japanese text (IPA Gothic, Identity-V)
 /// starting at (300, 700), and a horizontal line of the same font.
 fn vertical_pdf(name: &str, text: &str) -> Option<PathBuf> {
+    vertical_columns_pdf(name, &[text], 28.0)
+}
+
+/// A page with columns of vertical text (IPA Gothic, Identity-V, 20 pt)
+/// from x = 300 leftwards, `pitch` apart, all starting at y = 700, and a
+/// horizontal line of text.
+fn vertical_columns_pdf(name: &str, columns: &[&str], pitch: f64) -> Option<PathBuf> {
+    let text: String = columns.concat();
+    let text = text.as_str();
     let data = std::fs::read("/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf").ok()?;
     let face = ttf_parser::Face::parse(&data, 0).ok()?;
     let mut doc = Document::with_version("1.5");
@@ -1483,7 +1492,11 @@ fn vertical_pdf(name: &str, text: &str) -> Option<PathBuf> {
     let v = font(&mut doc, "Identity-V");
     let h = font(&mut doc, "Identity-H");
     let hex = |s: &str| s.chars().map(|c| format!("{:04X}", face.glyph_index(c).map(|g| g.0).unwrap_or(0))).collect::<String>();
-    let content = format!("BT /FV 20 Tf 300 700 Td <{}> Tj ET BT /FH 20 Tf 72 400 Td <{}> Tj ET", hex(text), hex("横書き"));
+    let mut content = String::new();
+    for (i, col) in columns.iter().enumerate() {
+        content.push_str(&format!("BT /FV 20 Tf {} 700 Td <{}> Tj ET ", 300.0 - pitch * i as f64, hex(col)));
+    }
+    content.push_str(&format!("BT /FH 20 Tf 72 400 Td <{}> Tj ET", hex("横書き")));
     let content_id = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
     let page_id = doc.add_object(dictionary! {
         "Type" => "Page", "Parent" => pages_id, "Contents" => content_id,
@@ -1540,6 +1553,111 @@ fn vertical_text_is_edited_down_its_column() {
     // A font change is refused.
     let edit = TextEdit::Restyle { page: 0, objects: v.objects.clone(), text: None, change: StyleChange { bold: Some(true), ..Default::default() }, fit: false };
     assert!(apply_edits(&input, None, &[edit], &tmp("vertical-bad.pdf"), None).is_err());
+}
+
+#[test]
+fn vertical_paragraphs_are_rewritten_down_their_columns() {
+    if !pdfium_available() {
+        return;
+    }
+    let cols = ["春の川沿いに桜が", "咲き、花びらが水", "面に浮かぶ。"];
+    let Some(input) = vertical_columns_pdf("vertical-para.pdf", &cols, 28.0) else { return };
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let col0 = item(&pt.items, cols[0]).clone();
+    assert!(col0.vertical && !item(&pt.items, "横書き").vertical, "{col0:?}");
+    // The three columns are one paragraph, read right to left, without spaces.
+    let p = &pt.paragraphs[col0.paragraph];
+    assert_eq!(p.text, cols.concat());
+    assert_eq!(p.items.len(), 3);
+    let objects: Vec<_> = p.items.iter().flat_map(|i| pt.items[*i].objects.clone()).collect();
+    let para = |text: &str, fit: bool| TextEdit::Paragraph { page: 0, objects: objects.clone(), text: text.into(), fit, push_down: true, flow: false, spans: vec![], format: Default::default() };
+    let columns_of = |path: &Path| {
+        let pt = page_text(path, None, 0, None).unwrap();
+        let mut v: Vec<TextItem> = pt.items.into_iter().filter(|i| i.vertical).collect();
+        v.sort_by(|a, b| b.x.partial_cmp(&a.x).unwrap());
+        v
+    };
+
+    // Longer text: columns as long as the longest, one more to the left (a
+    // full stop hangs at the foot of the last one),
+    // the tops level and the pitch kept; a closing mark never starts a column.
+    let longer = "春の川沿いに桜が咲き、花びらが水面に浮かび、ゆっくりと流れていく。";
+    let out = tmp("vertical-para-out.pdf");
+    let r = apply_edits(&input, None, &[para(longer, false)], &out, None).unwrap();
+    let v = columns_of(&out);
+    assert_eq!(v.iter().map(|i| i.text.as_str()).collect::<String>(), longer);
+    assert_eq!(v.len(), 4, "{:?}", v.iter().map(|i| &i.text).collect::<Vec<_>>());
+    assert!(v.iter().all(|i| !i.text.starts_with(['、', '。'])));
+    for (i, c) in v.iter().enumerate() {
+        // (Each column's box starts at the top of its first letter's shape.)
+        assert!((c.y - col0.y).abs() * 792.0 < 2.0, "{c:?}");
+        assert!(((col0.x - c.x) * 612.0 - 28.0 * i as f32).abs() < 1.0, "{i} {c:?}");
+        assert!(c.text.chars().count() <= 9);
+    }
+    assert!(r.notes.iter().any(|n| n.contains("columns")), "{:?}", r.notes);
+    // Again it is one paragraph.
+    let pt = page_text(&out, None, 0, None).unwrap();
+    assert!(pt.paragraphs.iter().any(|p| p.text == longer && p.items.len() == 4));
+
+    // With fit, the same text takes the paragraph's three columns, smaller.
+    let out = tmp("vertical-para-fit.pdf");
+    apply_edits(&input, None, &[para(longer, true)], &out, None).unwrap();
+    let v = columns_of(&out);
+    assert_eq!(v.len(), 3);
+    // (A hanging comma may reach one letter past the column's foot.)
+    assert!(v[0].size < 20.0 && v[0].h * 792.0 <= col0.h * 792.0 + v[0].size + 1.0, "{:?}", v[0]);
+    assert!(v[2].x > col0.x - 2.0 * 28.0 / 612.0 - 0.01);
+
+    // Shorter text: fewer columns; a new line starts a column.
+    let out = tmp("vertical-para-short.pdf");
+    apply_edits(&input, None, &[para("春が来た。\n桜が咲く。", false)], &out, None).unwrap();
+    let v = columns_of(&out);
+    assert_eq!(v.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["春が来た。", "桜が咲く。"]);
+    assert!(page_content(&out).contains("/FV 20 Tf"), "the paragraph's own font is used");
+
+    // Parts styled differently are refused.
+    let mut e = para("春", false);
+    if let TextEdit::Paragraph { spans, .. } = &mut e {
+        spans.push(StyledSpan { start: 0, end: 1, change: StyleChange { bold: Some(true), ..Default::default() } });
+    }
+    assert!(apply_edits(&input, None, &[e], &tmp("vertical-para-bad.pdf"), None).is_err());
+}
+
+#[test]
+fn a_page_of_vertical_writing_is_read_by_paragraph() {
+    if !pdfium_available() {
+        return;
+    }
+    // Two paragraphs written down columns from the right under a heading
+    // written across (an embedded subset of IPA Gothic, vertical forms).
+    let input = fixture("vertical.pdf");
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let heading = item(&pt.items, "川沿いの四季");
+    assert!(!heading.vertical);
+    let paras: Vec<_> = pt.paragraphs.iter().filter(|p| pt.items[p.items[0]].vertical).collect();
+    assert_eq!(paras.len(), 2, "{:?}", pt.paragraphs.iter().map(|p| &p.text).collect::<Vec<_>>());
+    assert!(paras[0].text.starts_with("\u{3000}春になると、") && paras[0].text.ends_with("待っている。") && paras[0].lines == 4, "{:?}", paras[0]);
+    assert!(paras[1].text.starts_with("\u{3000}夏には") && paras[1].lines == 2, "{:?}", paras[1]);
+
+    // The first paragraph rewritten: letters its subset lacks come from the
+    // installed IPA Gothic; the second paragraph stays.
+    let objects: Vec<_> = paras[0].items.iter().flat_map(|i| pt.items[*i].objects.clone()).collect();
+    let text = "\u{3000}秋には紅葉が川面を赤く染め、冬には雪が静かに降り積もる。";
+    let out = tmp("vertical-fixture-out.pdf");
+    let edit = TextEdit::Paragraph { page: 0, objects, text: text.into(), fit: false, push_down: true, flow: false, spans: vec![], format: Default::default() };
+    apply_edits(&input, None, &[edit], &out, None).unwrap();
+    let after = page_text(&out, None, 0, None).unwrap();
+    let texts: Vec<&str> = after.paragraphs.iter().map(|p| p.text.as_str()).collect();
+    assert!(texts.contains(&text) && texts.contains(&paras[1].text.as_str()), "{texts:?}");
+}
+
+#[test]
+fn vertical_columns_break_where_typesetting_allows() {
+    use pdf2word_core::edit::vertical_columns;
+    assert_eq!(vertical_columns("あいうえ。かき", 4), ["あいうえ。", "かき"]);
+    assert_eq!(vertical_columns("あいう「えお」", 4), ["あいう", "「えお」"]);
+    assert_eq!(vertical_columns("あい\nう", 4), ["あい", "う"]);
+    assert_eq!(vertical_columns("あいうえおか", 3), ["あいう", "えおか"]);
 }
 
 /// A page using Helvetica (/F1) and Helvetica-Bold (/F2).

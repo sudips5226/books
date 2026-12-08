@@ -35,6 +35,9 @@ pub(crate) struct PObj {
     pub fill_stroke: bool,
     /// Bounds: left, bottom, right, top (container space).
     pub bounds: [f64; 4],
+    /// Written vertically (a column of CJK text in a font that writes
+    /// down): its letters go down the page, not along the baseline.
+    pub vertical: bool,
 }
 
 impl PObj {
@@ -166,6 +169,24 @@ fn fix_lam_alef(seq: &mut [(char, bool)], boxes: &[[f64; 4]]) {
     }
 }
 
+/// Whether the letters of a text object go down the page, one under the
+/// other, rather than along its baseline: text in a font that writes
+/// vertically. `m`: the object's matrix taken to the page (linear part).
+fn stacked(seq: &[(char, bool)], boxes: &[[f64; 4]], m: &Mat) -> bool {
+    let centres: Vec<(f64, f64)> = seq.iter().zip(boxes).filter(|((c, g), b)| !g && !c.is_whitespace() && **b != [0.0; 4]).map(|(_, b)| ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0)).collect();
+    if centres.len() < 2 {
+        return false;
+    }
+    let (first, last) = (centres[0], centres[centres.len() - 1]);
+    let d = (last.0 - first.0, last.1 - first.1);
+    let len = d.0.hypot(d.1);
+    let ul = m[0].hypot(m[1]).max(1e-9);
+    let vl = m[2].hypot(m[3]).max(1e-9);
+    let along = (d.0 * m[0] + d.1 * m[1]) / ul;
+    let up = (d.0 * m[2] + d.1 * m[3]) / vl;
+    len > 1e-6 && along.abs() < 0.3 * len && up < -0.7 * len
+}
+
 pub(crate) fn transform_rect(m: &Mat, r: [f64; 4]) -> [f64; 4] {
     let pts = [apply(m, r[0], r[1]), apply(m, r[2], r[1]), apply(m, r[2], r[3]), apply(m, r[0], r[3])];
     let xs = pts.iter().map(|p| p.0);
@@ -202,6 +223,7 @@ fn visit(tp: &PdfPageText, object: &PdfPageObject, path: ObjPath, to_page: Mat, 
                 }
             }
             fix_lam_alef(&mut seq, &boxes);
+            let vertical = stacked(&seq, &boxes, &mul(&[m.a() as f64, m.b() as f64, m.c() as f64, m.d() as f64, 0.0, 0.0], &to_page));
             let font = t.font();
             let name = font.name();
             let info = crate::fonts::analyse_font_name(&name);
@@ -229,6 +251,7 @@ fn visit(tp: &PdfPageText, object: &PdfPageObject, path: ObjPath, to_page: Mat, 
                 invisible: matches!(mode, PdfPageTextRenderMode::Invisible),
                 fill_stroke: matches!(mode, PdfPageTextRenderMode::FilledThenStroked),
                 bounds,
+                vertical,
             });
         }
         PdfPageObject::XObjectForm(f) => {
@@ -402,6 +425,8 @@ pub(crate) struct RunGeom {
     pub baseline: f64,
     /// Reads left to right, upright on the displayed page.
     pub horizontal: bool,
+    /// A column of vertical writing, upright on the displayed page.
+    pub vertical: bool,
     pub size: f64,
 }
 
@@ -428,7 +453,9 @@ pub(crate) fn run_geom(objs: &[PObj], g: &[usize], tf: &PageTransform) -> RunGeo
     let o2 = disp((first.origin.0 + u.0 * 10.0, first.origin.1 + u.1 * 10.0), &first.to_page);
     let (dx, dy) = (o2.0 - o.0, o2.1 - o.1);
     let len = dx.hypot(dy).max(1e-9);
-    RunGeom { left: l, right: r, top: t, bottom: b, baseline: o.1, horizontal: dx / len > 0.995, size: first.size as f64 }
+    let upright = dx / len > 0.995;
+    let vertical = upright && first.vertical;
+    RunGeom { left: l, right: r, top: t, bottom: b, baseline: o.1, horizontal: upright && !vertical, vertical, size: first.size as f64 }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -529,6 +556,14 @@ pub(crate) fn group_paragraphs(lines: &[Line], geoms: &[RunGeom], containers: &[
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (i, l) in lines.iter().enumerate() {
         let horizontal = l.runs.iter().all(|r| geoms[*r].horizontal);
+        if geoms[l.runs[0]].vertical {
+            if let Some(g) = groups.last_mut().filter(|g| next_column(lines, g, i, geoms, containers)) {
+                g.push(i);
+            } else {
+                groups.push(vec![i]);
+            }
+            continue;
+        }
         if let Some(g) = groups.last_mut() {
             let first = &lines[g[0]];
             let prev = &lines[*g.last().unwrap()];
@@ -573,6 +608,38 @@ pub(crate) fn group_paragraphs(lines: &[Line], geoms: &[RunGeom], containers: &[
         groups.push(vec![i]);
     }
     groups.into_iter().map(|g| make_para(lines, g, geoms, texts)).filter(|p| !p.text.trim().is_empty()).collect()
+}
+
+/// Whether vertical line `i` (a column) continues the paragraph of columns
+/// `g`: the next column to the left, as tall a step as the ones before, its
+/// top level with theirs (a paragraph's first column may start lower), the
+/// column before it reaching down as far as the others (a short column ends
+/// a paragraph).
+fn next_column(lines: &[Line], g: &[usize], i: usize, geoms: &[RunGeom], containers: &[Vec<usize>]) -> bool {
+    let col = |k: usize| &geoms[lines[k].runs[0]];
+    let (l, prev, first) = (col(i), col(*g.last().unwrap()), col(g[0]));
+    if !g.iter().all(|k| col(*k).vertical) || containers[lines[i].runs[0]] != containers[lines[g[0]].runs[0]] {
+        return false;
+    }
+    let size = first.size.max(1.0);
+    let centre = |c: &RunGeom| (c.left + c.right) / 2.0;
+    let pitch = centre(prev) - centre(l);
+    let pitch0 = if g.len() >= 2 { centre(col(g[0])) - centre(col(g[1])) } else { pitch };
+    // The top of the paragraph's columns, not counting an indented first column.
+    let top = if g.len() >= 2 { g[1..].iter().map(|k| col(*k).top).fold(f64::MAX, f64::min) } else { prev.top.min(l.top) };
+    let bottom = g.iter().map(|k| col(*k).bottom).fold(l.bottom, f64::max);
+    (l.size - size).abs() <= 0.2 * size
+        && pitch >= 0.9 * size
+        && pitch <= 2.5 * size
+        && (pitch - pitch0).abs() <= 0.25 * pitch0.max(1.0)
+        && l.top <= top + 0.5 * size
+        && prev.bottom >= bottom - 1.5 * size
+}
+
+/// Whether a character is written in an East Asian script (lines of it are
+/// joined without a space).
+pub(crate) fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x1100..=0x11FF | 0x2E80..=0x9FFF | 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF)
 }
 
 /// Whether a line starts with a list marker: a bullet, or a number or
@@ -655,7 +722,8 @@ pub(crate) fn make_para(lines: &[Line], g: Vec<usize>, geoms: &[RunGeom], texts:
     let top = g.iter().flat_map(|k| lines[*k].runs.iter().map(|r| geoms[*r].top)).fold(f64::MAX, f64::min);
     let bottom = g.iter().flat_map(|k| lines[*k].runs.iter().map(|r| geoms[*r].bottom)).fold(f64::MIN, f64::max);
     let size = lines[g[0]].size.max(1.0);
-    let align = if g.len() < 2 {
+    let vertical = geoms[lines[g[0]].runs[0]].vertical;
+    let align = if g.len() < 2 || vertical {
         Align::Left
     } else {
         let body = &g[..g.len() - 1];
@@ -694,8 +762,12 @@ pub(crate) fn make_para(lines: &[Line], g: Vec<usize>, geoms: &[RunGeom], texts:
                     hyphens.push((text.chars().count(), r, i));
                 }
             } else if !text.ends_with(char::is_whitespace) && !texts[line.runs[0]].starts_with(char::is_whitespace) {
-                text.push(' ');
-                src.push(Src::Join);
+                // Columns of vertical writing in an East Asian script go on without a space.
+                let cjk = vertical && text.chars().next_back().is_some_and(is_cjk) && texts[line.runs[0]].chars().next().is_some_and(is_cjk);
+                if !cjk {
+                    text.push(' ');
+                    src.push(Src::Join);
+                }
             }
         }
         for (ri, r) in line.runs.iter().enumerate() {

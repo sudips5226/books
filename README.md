@@ -191,7 +191,8 @@ remembered for the next start. Conversions run in the background and can be
 cancelled.
 
 **Edit text** outlines the page's text. In **Lines** mode click a line and
-type on the page itself (right-to-left lines from their right edge, and
+type on the page itself (right-to-left lines from their right edge, a
+column of vertical Japanese or Chinese down the column, and
 outlined text once recognised, too): the caret and selection are on the line, the new
 text shows at once and the real rendering replaces it as soon as it is
 ready. A toolbar next to it changes bold, italic, underline,
@@ -223,7 +224,11 @@ column and page** ticked, what no longer fits goes on in the next column and
 then the next page (a page is added at the end when needed), around
 pictures, tables and framed text, which stay where they are; drag the
 handles on its sides to change the width it wraps in, or the one on top to
-move it. Click empty space to add text (several lines, any installed font,
+move it. A paragraph of **vertical writing** (Japanese or Chinese in
+columns) is typed in the editor panel while the page shows its new columns,
+right to left, as long as its longest column (**Keep within its columns**
+makes the text smaller instead of adding columns); its size and colour
+change column by column in **Lines** mode. Click empty space to add text (several lines, any installed font,
 bold, italic, underline, strike-through, any colour), or drag a box there
 for a **text box** whose text wraps inside it, left, centred, right or
 justified. **Link another box…** in the text box dialog lets the text go on
@@ -655,7 +660,16 @@ start and end of the line are kept as they were too.
 * **Vertical text** (CJK columns in -V fonts) is replaced down its column:
   in the PDF's font when it has the characters, else in an installed font
   set vertically with its vertical forms; `fit` keeps the column's length,
-  and its size and colour can be changed.
+  and its size and colour can be changed. Columns are found by how their
+  letters stack (`TextItem::vertical`), and the columns of a paragraph,
+  right to left with their tops level, make one paragraph (joined without
+  spaces). `TextEdit::Paragraph` on one sets the new text down columns as
+  long as its longest, at its column pitch, leftwards from its first column
+  (`vertical_columns()`: a closing mark, small kana or prolonged-sound mark
+  hangs at the foot of a column rather than start the next, an opening
+  bracket moves on to the next; `\n` starts a column); with `fit` it is set
+  smaller to keep the paragraph's columns. A vertical paragraph has one
+  look: styled parts and paragraph formatting are refused.
 * **Search.** `find_text_with()` searches literally or with regular
   expressions (`FindOptions::regex`, groups usable as `$1` in the
   replacement) and only in text of a given look (`StyleFilter`: font,
@@ -819,6 +833,9 @@ pages, two chapters, running heads on the outer side) come from `make_test_pdfs.
 * right-to-left lists (`rtl-lists.pdf`): Hebrew numbers with a nested Hebrew-letter level, Arabic
   bullets and Arabic letters become Word lists in right-to-left paragraphs, lam-alef in reading order;
 * rotated and vertical text boxes;
+* vertical writing (`vertical.pdf`, an embedded IPA Gothic subset with vertical forms): two
+  paragraphs of columns found as such under a horizontal heading, one rewritten down its
+  columns in the installed IPA Gothic;
 * equations (fractions, radicals, n-ary operators, scripts), a matrix and a case
   distinction as Word matrices, and three aligned lines as one two-column array;
 * OCR: table rulings from pixels, bold/italic/font class, a sideways and skewed scan
@@ -891,8 +908,8 @@ python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pill
 python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
 ```
 
-Twenty-two scenes open a fixture in the app off screen, run one of its demos
-(opening a PDF, the detected structure of a page of equations and of a page of review marks, a LaTeX paper converted with its Type 1 fonts embedded, a small book converted with headers that follow its chapters, Hebrew and Arabic lists found, editing a line, find and replace, a paragraph flowing around
+Twenty-three scenes open a fixture in the app off screen, run one of its demos
+(opening a PDF, the detected structure of a page of equations and of a page of review marks, a LaTeX paper converted with its Type 1 fonts embedded, a small book converted with headers that follow its chapters, Hebrew and Arabic lists found, a paragraph of vertical Japanese rewritten down its columns, editing a line, find and replace, a paragraph flowing around
 a table on to the next page, comments, headers and a
 watermark, a shape, the accessibility panel, a file made PDF/UA-1, form fields placed, a file made smaller, a file signed, comparing, a scan made
 searchable and searched, a line of a scan rewritten, words of a scan
@@ -1047,5 +1064,7 @@ picture.
   next picture. Text that flowed on to the next page does not come back when
   the paragraph is later shortened. Pictures and tables stay where they are
   rather than moving with the text. Outlined text is recognised by OCR: the font is chosen
-  by style (serif, sans, monospace), not by name. Vertical text is not
-  edited. Editing invalidates digital signatures.
+  by style (serif, sans, monospace), not by name. Vertical text drawn a
+  letter at a time (each its own text object) is not found as columns, and
+  a vertical paragraph that grows takes more columns to its left whatever is
+  there. Editing invalidates digital signatures.

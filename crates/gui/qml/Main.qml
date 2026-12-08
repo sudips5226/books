@@ -2652,11 +2652,14 @@ ApplicationWindow {
                         readonly property real x0: (editor.boxLeft >= 0 ? editor.boxLeft : t.x) + (editor.fmt.indent || 0) / (window.pageText.w || 612)
                         readonly property real x1: editor.boxRight >= 0 ? editor.boxRight : t.x + t.w
                         visible: editor.visible && editor.para && !!window.editTarget
-                        x: editOverlay.x + x0 * editOverlay.width - 2
-                        y: editOverlay.y + (editor.boxTop >= 0 ? editor.boxTop : t.y) * editOverlay.height - 2
-                        width: Math.max(40, (x1 - x0) * editOverlay.width) + 4
-                        height: Math.max(t.h * editOverlay.height, paraField.contentHeight + 2) + 4
-                        z: 17
+                        // A paragraph of vertical writing is typed in the editor
+                        // panel (in its slot) while the page shows its columns
+                        // as they will be.
+                        x: editor.vertical ? editor.x + editor.leftPadding + verticalSlot.x : editOverlay.x + x0 * editOverlay.width - 2
+                        y: editor.vertical ? editor.y + editor.topPadding + verticalSlot.y : editOverlay.y + (editor.boxTop >= 0 ? editor.boxTop : t.y) * editOverlay.height - 2
+                        width: editor.vertical ? verticalSlot.width : Math.max(40, (x1 - x0) * editOverlay.width) + 4
+                        height: editor.vertical ? verticalSlot.height : Math.max(t.h * editOverlay.height, paraField.contentHeight + 2) + 4
+                        z: editor.vertical ? 21 : 17
                         color: "white"
                         border.color: window.accent
                         border.width: 1
@@ -2705,7 +2708,7 @@ ApplicationWindow {
                         readonly property var t: window.editTarget || ({ x: 0, y: 0, w: 0, h: 0 })
                         readonly property real k: editOverlay.height / (window.pageText.h || 792)
                         readonly property bool rendered: conv.previewing && editor.renderedKey === editor.key()
-                        visible: editor.visible && !editor.para && !!window.editTarget
+                        visible: editor.visible && !editor.para && !!window.editTarget && !editor.vertical
                         // Right-to-left lines grow to the left from their right edge.
                         x: editor.item.rtl ? editOverlay.x + (t.x + t.w) * editOverlay.width + 2 - width : editOverlay.x + t.x * editOverlay.width - 2
                         y: editOverlay.y + t.y * editOverlay.height - 2
@@ -2739,7 +2742,7 @@ ApplicationWindow {
                             SpellMarks {
                                 plain: inPlaceInput.text
                                 active: inPlace.visible
-                                onReplaced: { lineField.text = inPlaceInput.text; editor.schedulePreview() }
+                                onReplaced: { lineField.text = inPlaceInput.text; inPlaceVField.text = inPlaceInput.text; editor.schedulePreview() }
                             }
                             onAccepted: editor.apply(-1)
                             Keys.onEscapePressed: window.closeEditor(true)
@@ -2750,6 +2753,45 @@ ApplicationWindow {
                                 var b = event.key === Qt.Key_B ? boldBtn : event.key === Qt.Key_I ? italicBtn : event.key === Qt.Key_U ? underlineBtn : null
                                 if (b) { b.checked = !b.checked; editor.schedulePreview(); event.accepted = true }
                             }
+                        }
+                    }
+                    // A column of vertical writing is edited in place too: the
+                        // letters stack down the column (one letter wide, wrapping
+                        // after each), growing down from its top.
+                    Rectangle {
+                        id: inPlaceV
+                        readonly property var t: window.editTarget || ({ x: 0, y: 0, w: 0, h: 0 })
+                        readonly property real k: editOverlay.height / (window.pageText.h || 792)
+                        readonly property real em: Math.max(4, sizeBox.value * k)
+                        readonly property bool rendered: conv.previewing && editor.renderedKey === editor.key()
+                        visible: editor.visible && !editor.para && !!window.editTarget && editor.vertical
+                        width: Math.max(t.w * editOverlay.width, em * 1.25) + 6
+                        x: editOverlay.x + (t.x + t.w / 2) * editOverlay.width - width / 2
+                        y: editOverlay.y + t.y * editOverlay.height - 2
+                        height: Math.max(t.h * editOverlay.height, inPlaceVField.contentHeight) + 4
+                        z: 19
+                        color: rendered || editor.text() === editor.item.text && editor.styleJson() === "{}" ? "transparent" : "white"
+                        border.color: window.accent
+                        border.width: 1
+                        TextEdit {
+                            id: inPlaceVField
+                            anchors.fill: parent
+                            anchors.margins: 2
+                            wrapMode: TextEdit.WrapAnywhere
+                            horizontalAlignment: TextEdit.AlignHCenter
+                            selectByMouse: true
+                            font.family: window.familyOf(editor.item.font) || "sans-serif"
+                            font.pixelSize: inPlaceV.em
+                            color: !inPlaceV.rendered && (editor.text() !== editor.item.text || editor.styleJson() !== "{}")
+                                   ? (editor.pickedColor || editor.item.color || "#000000") : "transparent"
+                            selectionColor: Qt.rgba(window.accent.r, window.accent.g, window.accent.b, 0.35)
+                            selectedTextColor: color
+                            onTextChanged: if (text !== lineField.text) { lineField.text = text; editor.schedulePreview() }
+                            Keys.onReturnPressed: editor.apply(-1)
+                            Keys.onEnterPressed: editor.apply(-1)
+                            Keys.onEscapePressed: window.closeEditor(true)
+                            Keys.onTabPressed: editor.apply(window.editIndex + 1 < window.textItems.length ? window.editIndex + 1 : -1)
+                            Keys.onBacktabPressed: editor.apply(window.editIndex > 0 ? window.editIndex - 1 : -1)
                         }
                     }
                     Connections {
@@ -2763,7 +2805,7 @@ ApplicationWindow {
                     // change the width it wraps in, its top bar to move it.
                     Item {
                         id: paraBox
-                        visible: conv.editMode && window.paragraphMode && editor.visible && !!window.editTarget
+                        visible: conv.editMode && window.paragraphMode && editor.visible && !!window.editTarget && !editor.vertical
                         z: 18
                         readonly property var t: window.editTarget || ({ x: 0, y: 0, w: 0, h: 0 })
                         x: editOverlay.x + (editor.boxLeft >= 0 ? editor.boxLeft : t.x) * editOverlay.width
@@ -3265,9 +3307,17 @@ ApplicationWindow {
                         property real boxRight: -1
                         property real boxTop: -1
                         readonly property bool para: window.paragraphMode
+                        // Vertical writing: a column, or a paragraph of columns.
+                        readonly property bool vertical: {
+                            var t = window.editTarget
+                            if (!t) return false
+                            if (!para) return !!t.vertical
+                            var first = t.items && t.items.length > 0 ? window.textItems[t.items[0]] : null
+                            return !!(first && first.vertical)
+                        }
                         readonly property real tx: editOverlay.x + (window.editTarget ? window.editTarget.x * editOverlay.width : 0)
                         readonly property real ty: editOverlay.y + (window.editTarget ? window.editTarget.y * editOverlay.height : 0)
-                        readonly property real th: !window.editTarget ? 0 : para ? Math.max(window.editTarget.h * editOverlay.height, inPlacePara.height) : window.editTarget.h * editOverlay.height
+                        readonly property real th: !window.editTarget ? 0 : para && !vertical ? Math.max(window.editTarget.h * editOverlay.height, inPlacePara.height) : window.editTarget.h * editOverlay.height
                         width: Math.min(stage.width - 8, Math.max(editorColumn.implicitWidth + 2 * padding, para ? 480 : 420, (window.editTarget ? window.editTarget.w * editOverlay.width : 0) + 40))
                         x: Math.max(4, Math.min(tx - 10, stage.width - width - 4))
                         // Above the text when there is room, else below it.
@@ -3333,11 +3383,15 @@ ApplicationWindow {
                                 paraField.cursorPosition = paraField.length
                             } else {
                                 inPlaceInput.text = t.text
+                                inPlaceVField.text = t.text
                                 pendingKey = ""
                                 renderedKey = ""
                                 if (inPlace.visible) {
                                     inPlaceInput.forceActiveFocus()
                                     inPlaceInput.selectAll()
+                                } else if (inPlaceV.visible) {
+                                    inPlaceVField.forceActiveFocus()
+                                    inPlaceVField.selectAll()
                                 } else {
                                     lineField.forceActiveFocus()
                                     lineField.selectAll()
@@ -3534,8 +3588,11 @@ ApplicationWindow {
                                     color: window.subtle
                                     font.pointSize: 9
                                     text: editor.para
-                                          ? (editor.item.role ? editor.item.role + " · " : "") + "Paragraph · " + (editor.item.lines || 1) + " lines · " + (editor.item.align || "")
-                                          : (editor.item.font || "") + " · " + (editor.item.size || 0) + " pt" + (editor.item.scan ? " · recognised in the scan" : editor.item.outlined ? " · recognised from outlines" : "")
+                                          ? (editor.item.role ? editor.item.role + " · " : "") + (editor.vertical
+                                              ? "Vertical paragraph · " + (editor.item.lines || 1) + " columns, right to left"
+                                              : "Paragraph · " + (editor.item.lines || 1) + " lines · " + (editor.item.align || ""))
+                                          : (editor.item.font || "") + " · " + (editor.item.size || 0) + " pt" + (editor.vertical ? " · vertical" : "")
+                                            + (editor.item.scan ? " · recognised in the scan" : editor.item.outlined ? " · recognised from outlines" : "")
                                 }
                                 Label {
                                     visible: conv.previewing
@@ -3551,7 +3608,7 @@ ApplicationWindow {
                             TextField {
                                 id: lineField
                                 // Typed on the page when it can be, else here.
-                                visible: !editor.para && !inPlace.visible
+                                visible: !editor.para && !inPlace.visible && !inPlaceV.visible
                                 Layout.fillWidth: true
                                 Layout.preferredWidth: 380
                                 font.bold: boldBtn.checked
@@ -3559,7 +3616,7 @@ ApplicationWindow {
                                 font.underline: underlineBtn.checked
                                 font.strikeout: strikeBtn.checked
                                 horizontalAlignment: editor.item.rtl ? Text.AlignRight : Text.AlignLeft
-                                onTextEdited: { inPlaceInput.text = text; editor.schedulePreview() }
+                                onTextEdited: { inPlaceInput.text = text; inPlaceVField.text = text; editor.schedulePreview() }
                                 onAccepted: editor.apply(-1)
                                 Keys.onEscapePressed: window.closeEditor(true)
                                 Keys.onTabPressed: editor.apply(window.editIndex + 1 < window.textItems.length ? window.editIndex + 1 : -1)
@@ -3584,12 +3641,12 @@ ApplicationWindow {
                                 Layout.preferredWidth: 380
                                 spacing: 4
                                 visible: !editor.para
-                                ToolButton { id: boldBtn; text: "B"; font.bold: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Bold (Ctrl+B)"; ToolTip.visible: hovered }
-                                ToolButton { id: italicBtn; text: "I"; font.italic: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Italic (Ctrl+I)"; ToolTip.visible: hovered }
-                                ToolButton { id: underlineBtn; text: "U"; font.underline: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Underline (Ctrl+U)"; ToolTip.visible: hovered }
-                                ToolButton { id: strikeBtn; text: "S"; font.strikeout: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Strike through"; ToolTip.visible: hovered }
-                                ToolButton { id: superBtn; text: "x²"; checkable: true; onToggled: { if (checked) subBtn.checked = false; editor.schedulePreview() } ToolTip.text: "Superscript"; ToolTip.visible: hovered }
-                                ToolButton { id: subBtn; text: "x₂"; checkable: true; onToggled: { if (checked) superBtn.checked = false; editor.schedulePreview() } ToolTip.text: "Subscript"; ToolTip.visible: hovered }
+                                ToolButton { id: boldBtn; enabled: !editor.vertical; text: "B"; font.bold: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Bold (Ctrl+B)"; ToolTip.visible: hovered }
+                                ToolButton { id: italicBtn; enabled: !editor.vertical; text: "I"; font.italic: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Italic (Ctrl+I)"; ToolTip.visible: hovered }
+                                ToolButton { id: underlineBtn; enabled: !editor.vertical; text: "U"; font.underline: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Underline (Ctrl+U)"; ToolTip.visible: hovered }
+                                ToolButton { id: strikeBtn; enabled: !editor.vertical; text: "S"; font.strikeout: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Strike through"; ToolTip.visible: hovered }
+                                ToolButton { id: superBtn; enabled: !editor.vertical; text: "x²"; checkable: true; onToggled: { if (checked) subBtn.checked = false; editor.schedulePreview() } ToolTip.text: "Superscript"; ToolTip.visible: hovered }
+                                ToolButton { id: subBtn; enabled: !editor.vertical; text: "x₂"; checkable: true; onToggled: { if (checked) superBtn.checked = false; editor.schedulePreview() } ToolTip.text: "Subscript"; ToolTip.visible: hovered }
                                 SpinBox {
                                     id: sizeBox
                                     from: 4
@@ -3601,6 +3658,8 @@ ApplicationWindow {
                                 }
                                 ComboBox {
                                     id: runFamily
+                                    // Vertical text keeps its font; only its size and colour change.
+                                    enabled: !editor.vertical
                                     implicitWidth: 150
                                     model: ["Same font"].concat(Qt.fontFamilies())
                                     onActivated: editor.schedulePreview()
@@ -3608,6 +3667,7 @@ ApplicationWindow {
                                 }
                                 SpinBox {
                                     id: runSpacing
+                                    enabled: !editor.vertical
                                     from: -20
                                     to: 100
                                     editable: true
@@ -3619,6 +3679,7 @@ ApplicationWindow {
                                 }
                                 SpinBox {
                                     id: runScale
+                                    enabled: !editor.vertical
                                     from: 50
                                     to: 200
                                     value: 100
@@ -3648,14 +3709,23 @@ ApplicationWindow {
                                     }
                                 }
                                 ToolButton { text: "…"; onClicked: { colorDialog.target = "run"; colorDialog.open() } ToolTip.text: "Other colour"; ToolTip.visible: hovered }
-                                FeaturesButton { id: runFeatures; onEdited: editor.schedulePreview() }
+                                FeaturesButton { id: runFeatures; enabled: !editor.vertical; onEdited: editor.schedulePreview() }
+                            }
+                            // Where the text of a vertical paragraph is typed (the
+                            // paragraph editor is placed over this).
+                            Item {
+                                id: verticalSlot
+                                visible: editor.para && editor.vertical
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 520
+                                Layout.preferredHeight: visible ? Math.max(48, paraField.contentHeight + 8) : 0
                             }
                             // Character formatting of the selection (or the whole paragraph).
                             Flow {
                                 Layout.fillWidth: true
                                 Layout.preferredWidth: 520
                                 spacing: 4
-                                visible: editor.para
+                                visible: editor.para && !editor.vertical
                                 ToolButton { text: "B"; font.bold: true; onClicked: editor.toggle("bold"); ToolTip.text: "Bold (Ctrl+B) — the selection, or the whole paragraph"; ToolTip.visible: hovered }
                                 ToolButton { text: "I"; font.italic: true; onClicked: editor.toggle("italic"); ToolTip.text: "Italic (Ctrl+I)"; ToolTip.visible: hovered }
                                 ToolButton { text: "U"; font.underline: true; onClicked: editor.toggle("underline"); ToolTip.text: "Underline (Ctrl+U)"; ToolTip.visible: hovered }
@@ -3714,7 +3784,7 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 Layout.preferredWidth: 520
                                 spacing: 4
-                                visible: editor.para
+                                visible: editor.para && !editor.vertical
                                 ButtonGroup { id: alignButtons }
                                 component AlignButton: ToolButton {
                                     property string value
@@ -3763,13 +3833,13 @@ ApplicationWindow {
                             RowLayout {
                                 CheckBox {
                                     id: fitBox
-                                    text: editor.para ? "Make smaller to fit" : "Keep within the width"
+                                    text: editor.vertical ? (editor.para ? "Keep within its columns" : "Keep within the column's length") : editor.para ? "Make smaller to fit" : "Keep within the width"
                                     checked: !editor.para
                                     onToggled: editor.schedulePreview()
                                 }
                                 CheckBox {
                                     id: pushBox
-                                    visible: editor.para
+                                    visible: editor.para && !editor.vertical
                                     text: "Move the text below with it"
                                     checked: true
                                     ToolTip.visible: hovered
@@ -3779,7 +3849,7 @@ ApplicationWindow {
                                 }
                                 CheckBox {
                                     id: flowBox
-                                    visible: editor.para
+                                    visible: editor.para && !editor.vertical
                                     text: "Flow on to the next column and page"
                                     checked: false
                                     ToolTip.visible: hovered
@@ -3801,7 +3871,9 @@ ApplicationWindow {
                                 wrapMode: Text.WordWrap
                                 font.pointSize: 8
                                 color: window.subtle
-                                text: editor.para ? "Ctrl+Enter applies · Esc cancels · Ctrl+B/I/U format the selection · the paragraph wraps over as many lines as it needs"
+                                text: editor.para && editor.vertical ? "Ctrl+Enter applies · Esc cancels · the text is set down the paragraph's columns, right to left; a new line starts a column · its size and colour change in Lines"
+                                    : editor.para ? "Ctrl+Enter applies · Esc cancels · Ctrl+B/I/U format the selection · the paragraph wraps over as many lines as it needs"
+                                    : inPlaceV.visible ? "Type down the column · Enter applies · Tab applies and edits the next column · Esc cancels"
                                     : inPlace.visible ? "Type on the page · Enter applies · Tab applies and edits the next line · Esc cancels"
                                                   : "Enter applies · Tab applies and edits the next line · Esc cancels"
                             }
@@ -4976,12 +5048,13 @@ ApplicationWindow {
         running: window.inplaceDemo
         interval: 3500
         onTriggered: {
-            // The "Revenue grew" line, or else the first right-to-left line.
+            // The "Revenue grew" line, or else the first right-to-left line
+            // or column of vertical writing.
             var k = -1
             for (var i = 0; i < window.textItems.length; i++) {
                 var it = window.textItems[i]
                 if (it.text.indexOf("Revenue grew") === 0) { k = i; break }
-                if (k < 0 && it.rtl) k = i
+                if (k < 0 && (it.rtl || it.vertical)) k = i
             }
             if (k >= 0) window.openEditor(k)
         }
@@ -4992,10 +5065,29 @@ ApplicationWindow {
         onTriggered: {
             var t = conv.editDemo.substring(conv.editDemo.indexOf(":") + 1)
             inPlaceInput.text = t
+            inPlaceVField.text = t
             lineField.text = t
             inPlaceInput.cursorPosition = 12
             inPlaceInput.select(8, 14)
             editor.schedulePreview()
+        }
+    }
+    // "vertical:text" opens the first paragraph of vertical writing in the
+    // paragraph editor and types text in place of its own: the page shows
+    // the new columns as they will be.
+    readonly property bool verticalDemo: conv.editDemo.startsWith("vertical:")
+    Timer {
+        running: window.verticalDemo
+        interval: 4000
+        onTriggered: {
+            window.paragraphMode = true
+            for (var i = 0; i < window.paragraphs.length; i++) {
+                var p = window.paragraphs[i], first = p.items.length > 0 ? window.textItems[p.items[0]] : null
+                if (first && first.vertical) { window.openEditor(i); break }
+            }
+            paraField.selectAll()
+            paraField.remove(0, paraField.length)
+            paraField.insert(0, conv.editDemo.substring(9))
         }
     }
     // "typo:text" types text with mistakes into a paragraph, takes the first
@@ -5509,7 +5601,7 @@ ApplicationWindow {
         interval: 3000
         onTriggered: conv.compareWith(Qt.url("file://" + conv.editDemo.substring(8)))
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "pdfua" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit|sign|flow):/.test(conv.editDemo) || conv.editDemo === "fields" || conv.editDemo === "shrink" || conv.editDemo === "structure"
+    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "pdfua" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit|sign|flow|vertical):/.test(conv.editDemo) || conv.editDemo === "fields" || conv.editDemo === "shrink" || conv.editDemo === "structure"
     Timer {
         running: window.richDemo
         interval: 4000
