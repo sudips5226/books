@@ -742,6 +742,27 @@ fn roman_value(s: &str) -> Option<u32> {
     (total > 0).then_some(total as u32)
 }
 
+/// A Hebrew letter's numeric value (א = 1 … י = 10, כ = 20 …), as Word's
+/// Hebrew numbering counts.
+fn hebrew_value(s: &str) -> Option<u32> {
+    const LETTERS: [(char, u32); 22] = [
+        ('א', 1), ('ב', 2), ('ג', 3), ('ד', 4), ('ה', 5), ('ו', 6), ('ז', 7), ('ח', 8), ('ט', 9), ('י', 10), ('כ', 20),
+        ('ל', 30), ('מ', 40), ('נ', 50), ('ס', 60), ('ע', 70), ('פ', 80), ('צ', 90), ('ק', 100), ('ר', 200), ('ש', 300), ('ת', 400),
+    ];
+    let mut chars = s.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else { return None };
+    LETTERS.iter().find(|l| l.0 == c).map(|l| l.1)
+}
+
+/// An Arabic letter's place in the alphabetical order Word's Arabic numbering uses.
+fn arabic_letter_value(s: &str) -> Option<u32> {
+    const LETTERS: &str = "أبتثجحخدذرزسشصضطظعغفقكلمنهوي";
+    let mut chars = s.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else { return None };
+    let c = if matches!(c, 'ا' | 'إ' | 'آ') { 'أ' } else { c };
+    LETTERS.chars().position(|l| l == c).map(|p| p as u32 + 1)
+}
+
 /// Parses a list marker into (format, level text, value).
 pub fn parse_marker(m: &str) -> Option<(NumFormat, String, u32)> {
     let m = m.trim();
@@ -776,8 +797,10 @@ pub fn parse_marker(m: &str) -> Option<(NumFormat, String, u32)> {
         (NumFormat::LowerLetter, (body.as_bytes()[0] - b'a' + 1) as u32)
     } else if body.len() == 1 && body.chars().all(|c| c.is_ascii_uppercase()) {
         (NumFormat::UpperLetter, (body.as_bytes()[0] - b'A' + 1) as u32)
+    } else if let Some(v) = hebrew_value(body) {
+        (NumFormat::Hebrew, v)
     } else {
-        return None;
+        (NumFormat::ArabicAlpha, arabic_letter_value(body)?)
     };
     Some((fmt, format!("{open}%N{close}"), value))
 }
@@ -1180,6 +1203,8 @@ mod tests {
         assert_eq!(parse_marker("(b)"), Some((NumFormat::LowerLetter, "(%N)".into(), 2)));
         assert_eq!(parse_marker("iv)"), Some((NumFormat::LowerRoman, "%N)".into(), 4)));
         assert_eq!(parse_marker("IV."), Some((NumFormat::UpperRoman, "%N.".into(), 4)));
+        assert_eq!(parse_marker("ב."), Some((NumFormat::Hebrew, "%N.".into(), 2)));
+        assert_eq!(parse_marker("ت."), Some((NumFormat::ArabicAlpha, "%N.".into(), 3)));
         assert_eq!(parse_marker("Word"), None);
         assert_eq!(parse_marker("12"), None);
     }

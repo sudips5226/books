@@ -41,7 +41,11 @@ fn run(name: &str, mode: LayoutMode) -> Docx {
 
 fn run_with(name: &str, opts: &ConvertOptions) -> Docx {
     let mode = opts.layout_mode;
-    let out = std::env::temp_dir().join(format!("pdf2word-test-{}-{name}-{mode:?}-{}.docx", std::process::id(), opts.detect_headings));
+    // Tests run in parallel and may convert the same file the same way: each
+    // run writes its own file.
+    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out = std::env::temp_dir().join(format!("pdf2word-test-{}-{n}-{name}-{mode:?}-{}.docx", std::process::id(), opts.detect_headings));
     convert(&fixture(name), &out, opts, None, &mut |_| {}).expect("conversion failed");
     let file = std::fs::File::open(&out).unwrap();
     let mut zip = zip::ZipArchive::new(file).unwrap();
@@ -759,6 +763,32 @@ fn running_heads_follow_the_chapters() {
     }
     let body = text(&d.document);
     assert!(!body.contains("EARLY MEASUREMENTS") && !body.contains("LATER SURVEYS"));
+}
+
+#[test]
+fn right_to_left_lists_become_word_lists() {
+    if !pdfium_available() {
+        return;
+    }
+    let d = run("rtl-lists.pdf", LayoutMode::Flow);
+    let doc = &d.document;
+    // Hebrew numbers with a nested Hebrew-letter level, Arabic bullets and Arabic letters.
+    let numbering = d.part("word/numbering.xml");
+    for fmt in ["decimal", "hebrew1", "bullet", "arabicAlpha"] {
+        assert!(numbering.contains(&format!(r#"<w:numFmt w:val="{fmt}"/>"#)), "{fmt}");
+    }
+    assert_eq!(doc.matches("<w:numPr>").count(), 11);
+    assert_eq!(doc.matches(r#"<w:ilvl w:val="1"/>"#).count(), 2);
+    // The typed markers are gone (Word draws them), the items are right-to-left
+    // paragraphs with a hanging indent from the start (right) edge.
+    let paras: Vec<&str> = doc.split("<w:p>").filter(|p| p.contains("<w:numPr>")).collect();
+    assert!(paras.iter().all(|p| p.contains("<w:bidi/>") && p.contains("w:hanging=") && !p.contains("<w:tab/>")));
+    let body = text(doc);
+    for marker in ["1.", "2.", "א.", "ב.", "أ.", "ت.", "•"] {
+        assert!(!body.contains(marker), "{marker} left in the text");
+    }
+    // Lam-alef ligatures keep their reading order.
+    assert!(body.contains("ملاحظات") && body.contains("الارتفاع"), "{body}");
 }
 
 #[test]

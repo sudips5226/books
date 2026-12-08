@@ -769,6 +769,85 @@ def book(path):
     c.save()
 
 
+def rtl_lists(path):
+    """Right-to-left lists drawn as such documents are: the marker at the
+    right margin, the item text indented from it (wrapped lines too). A
+    Hebrew numbered list with a nested Hebrew-letter list, an Arabic bullet
+    list and an Arabic-letter list, between ordinary paragraphs."""
+    try:
+        from bidi.algorithm import get_display
+        import arabic_reshaper
+    except ImportError:
+        print("python-bidi / arabic-reshaper not installed; skipping rtl-lists.pdf")
+        return
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont as RLTTFont
+    font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    if not os.path.exists(font_path):
+        print("DejaVu Sans not installed; skipping rtl-lists.pdf")
+        return
+    pdfmetrics.registerFont(RLTTFont("DejaVuSans", font_path))
+    c = canvas.Canvas(path, pagesize=A4)
+    c.setTitle("RTL lists")
+    w, h = A4
+    right, left = w - 72, 72
+    size, leading = 12, 17
+    y = h - 90
+
+    def visual(text):
+        return get_display(arabic_reshaper.reshape(text), base_dir="R")
+
+    def lines_of(text, width):
+        out, line = [], []
+        for word in text.split():
+            cand = " ".join(line + [word])
+            if c.stringWidth(visual(cand), "DejaVuSans", size) > width and line:
+                out.append(" ".join(line))
+                line = [word]
+            else:
+                line.append(word)
+        out.append(" ".join(line))
+        return out
+
+    def para(text, fsize=size):
+        nonlocal y
+        c.setFont("DejaVuSans", fsize)
+        for ln in lines_of(text, right - left):
+            c.drawRightString(right, y, visual(ln))
+            y -= leading
+        y -= 8
+
+    def item(marker, text, level=0):
+        nonlocal y
+        indent = 22 + 22 * level
+        c.setFont("DejaVuSans", size)
+        c.drawRightString(right - 22 * level, y, visual(marker))
+        for ln in lines_of(text, right - indent - left):
+            c.drawRightString(right - indent, y, visual(ln))
+            y -= leading
+
+    para("רשימות בעברית", 18)
+    para("לפני היציאה לסקר יש להכין את הציוד הבא ולבדוק אותו.")
+    item("1.", "מכשיר מדידה מכויל")
+    item("2.", "מפות של האזור כולו, מודפסות בקנה מידה גדול כדי שאפשר יהיה לסמן עליהן את הנקודות")
+    item("א.", "מפה של החוף", 1)
+    item("ב.", "מפה של העמק", 1)
+    item("3.", "יומן שדה ועפרונות")
+    y -= 8
+    para("אחרי הסקר יש להחזיר את הציוד למחסן.")
+    para("قوائم بالعربية", 18)
+    item("•", "جهاز قياس")
+    item("•", "خرائط المنطقة")
+    item("•", "دفتر ملاحظات")
+    y -= 8
+    para("ثم نتبع الخطوات التالية بالترتيب.")
+    item("أ.", "نقيس الارتفاع")
+    item("ب.", "نسجل القراءة")
+    item("ت.", "نراجع النتائج مع الفريق")
+    c.showPage()
+    c.save()
+
+
 def scanned(src_pdf, path, workdir):
     if not shutil.which("pdftoppm"):
         print("pdftoppm not found; skipping scanned.pdf")
@@ -894,6 +973,7 @@ def main():
     markup(os.path.join(out, "markup.pdf"), out)
     book(os.path.join(out, "book.pdf"))
     rtl_office(os.path.join(out, "rtl-office.pdf"), out)
+    rtl_lists(os.path.join(out, "rtl-lists.pdf"))
     scanned(os.path.join(out, "typography.pdf"), os.path.join(out, "typography-scan.pdf"), out)
     signed(os.path.join(out, "signed.pdf"), out)
     scanned_bw(os.path.join(out, "report.pdf"), os.path.join(out, "scanned-bw.pdf"), out)

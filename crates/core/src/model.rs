@@ -466,6 +466,10 @@ pub enum NumFormat {
     UpperLetter,
     LowerRoman,
     UpperRoman,
+    /// Hebrew letters by their numeric value (א, ב … י, יא).
+    Hebrew,
+    /// Arabic letters in alphabetical order (أ, ب, ت …).
+    ArabicAlpha,
 }
 
 /// A paragraph's membership in a Word list.

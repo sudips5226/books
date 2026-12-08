@@ -24,7 +24,7 @@ layout and formatting of the original, including scanned pages through OCR.
 | Structure | multi-column layouts (recursive XY-cut, reading order preserved); **Word lists** (bullets, numbers, letters, roman numerals, nested levels) instead of typed markers; **headers and footers** from repeated page tops/bottoms, with **PAGE/NUMPAGES fields**, a distinct first page, even/odd pages of two-sided layouts, roman-numbered front matter and chapter openings without header; **running heads** (the chapter or section title beside the page number) become **STYLEREF fields** that follow the headings, or else headers of their own page by page; **footnotes** whose markers appear in the text |
 | Navigation | the **PDF outline** sets heading levels and bookmarks (Word's navigation pane mirrors it); **links inside the document** become hyperlinks to bookmarks; **tables of contents** become TOC paragraphs with dot leaders, links to the headings and a TOC field Word can update |
 | Review & forms | sticky notes and commented markup become **Word comments** (author, date); highlight, underline, squiggly and strike-out annotations format the text they cover, in **their own colours** (highlights as shading, coloured and wavy underlines); **free-text notes become text boxes** with their font, colour, fill and border, editable in Word; callouts, ink, shapes and stamps are kept as transparent pictures over the page; **form fields** (text, check boxes, radio buttons, lists) become **content controls** with their values |
-| Scripts | **right-to-left** Hebrew and Arabic (visual → logical order, mirrored brackets, Arabic presentation forms normalised, bidi paragraphs and tables); **rotated text** and **vertical East Asian text** as positioned text boxes |
+| Scripts | **right-to-left** Hebrew and Arabic (visual → logical order, mirrored brackets, Arabic presentation forms and lam-alef ligatures normalised, bidi paragraphs and tables, **Word lists** with numbers, bullets, Hebrew or Arabic letters and nested levels, indented from the right); **rotated text** and **vertical East Asian text** as positioned text boxes |
 | Equations | maths fonts (TeX, Cambria Math, STIX …) become **native Word equations (OMML)**: fractions, radicals, sums/integrals with limits, super/subscripts, inline and display; **matrices** and **case distinctions** become Word matrices inside growing delimiters, and the lines of an **aligned block** (`align`) one equation with the lines lined up at their relation signs |
 | Tables | ruled tables with merged cells (row/column spans), per-edge borders, cell shading; **booktabs tables** (horizontal rules only); whitespace-aligned tables (invoices, statements) with per-column alignment; a distinct first row repeats as **header row** on every page |
 | Graphics | embedded raster images (PNG/JPEG); **simple vector charts and diagrams as editable shapes and text boxes** (with the picture as fallback), other figures rasterised with their labels; background images/watermarks behind text; pictures with text flowing beside them; text inside pictures becomes their **alternative text** |
@@ -816,6 +816,8 @@ pages, two chapters, running heads on the outer side) come from `make_test_pdfs.
 * Type 1 (LaTeX's CMR10 and CMBX12) and CFF fonts rebuilt as TrueType: each letter has
   the PDF's outline (its box within 4% of the size), widths and a space;
 * right-to-left order with numbers and Latin runs;
+* right-to-left lists (`rtl-lists.pdf`): Hebrew numbers with a nested Hebrew-letter level, Arabic
+  bullets and Arabic letters become Word lists in right-to-left paragraphs, lam-alef in reading order;
 * rotated and vertical text boxes;
 * equations (fractions, radicals, n-ary operators, scripts), a matrix and a case
   distinction as Word matrices, and three aligned lines as one two-column array;
@@ -889,8 +891,8 @@ python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pill
 python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
 ```
 
-Twenty-one scenes open a fixture in the app off screen, run one of its demos
-(opening a PDF, the detected structure of a page of equations and of a page of review marks, a LaTeX paper converted with its Type 1 fonts embedded, a small book converted with headers that follow its chapters, editing a line, find and replace, a paragraph flowing around
+Twenty-two scenes open a fixture in the app off screen, run one of its demos
+(opening a PDF, the detected structure of a page of equations and of a page of review marks, a LaTeX paper converted with its Type 1 fonts embedded, a small book converted with headers that follow its chapters, Hebrew and Arabic lists found, editing a line, find and replace, a paragraph flowing around
 a table on to the next page, comments, headers and a
 watermark, a shape, the accessibility panel, a file made PDF/UA-1, form fields placed, a file made smaller, a file signed, comparing, a scan made
 searchable and searched, a line of a scan rewritten, words of a scan
@@ -1033,7 +1035,8 @@ picture.
 * **OCR** classifies fonts as serif, sans or monospace only, not by name.
   Very short words inherit bold or italic from their line. Automatic language
   detection chooses among the installed languages only.
-* **Right-to-left** lists are kept as plain text, without hanging indents.
+* **Right-to-left** lists: markers in Arabic-Indic digits (١., ٢.) and
+  numbers with several levels (1.2) stay typed text.
 * **PDF text editing.** Letters missing from an embedded font subset come from
   an installed font, so they can look different (Arabic and other scripts
   that join letters always use an installed font). Paragraph detection is

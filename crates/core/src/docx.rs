@@ -1396,6 +1396,8 @@ fn num_fmt(f: NumFormat) -> &'static str {
         NumFormat::UpperLetter => "upperLetter",
         NumFormat::LowerRoman => "lowerRoman",
         NumFormat::UpperRoman => "upperRoman",
+        NumFormat::Hebrew => "hebrew1",
+        NumFormat::ArabicAlpha => "arabicAlpha",
     }
 }
 

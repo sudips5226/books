@@ -45,6 +45,7 @@ SCENES = [
     ("annotations", "markup.pdf", "structure", "review marks read for Word: the free-text note found as a text box, the highlight's note as a comment"),
     ("convert-fonts", "math.pdf", "convert", "a LaTeX paper converted: its Type 1 fonts (CMR10, CMBX12, …) rebuilt as TrueType and embedded, as the queue says"),
     ("convert-book", "book.pdf", "convert", "a small book converted: its running heads become header fields that follow the chapter and section headings, as the queue says"),
+    ("rtl-lists", "rtl-lists.pdf", "structure", "Hebrew and Arabic lists found as Word lists: numbers, bullets, Hebrew and Arabic letters, a nested level"),
     ("edit-text", "report.pdf", "text", "a line replaced and the text editor open on another"),
     ("find", "report.pdf", "find:Revenue", "find and replace with its matches marked"),
     ("flow", "report.pdf", "flow:This paragraph has grown by several lines, so the text below it moves down: it goes around the table, which stays where it is, and what no longer fits on the page goes on to the next one, as in a word processor.",
