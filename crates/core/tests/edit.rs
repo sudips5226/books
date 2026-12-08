@@ -2404,3 +2404,217 @@ fn scans_get_an_invisible_text_layer() {
         let _ = std::fs::remove_file(f);
     }
 }
+
+/// The lines OCR reads on a page of `pdf`.
+fn scan_lines(pdf: &Path, page: usize) -> Vec<String> {
+    pdf2word_core::edit::scanned_text(pdf, None, page, "eng", None).unwrap().into_iter().map(|i| i.text).collect()
+}
+
+/// Pixels (share) that differ by more than `by` outside `skip` (fractions of the page).
+fn changed_outside(a: &Path, b: &Path, skip: [f32; 4], by: u8) -> f64 {
+    let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+    let da = pdfium.load_pdf_from_file(a, None).unwrap();
+    let db = pdfium.load_pdf_from_file(b, None).unwrap();
+    let ra = pdf2word_core::extract::render_page(&da.pages().get(0).unwrap(), 100.0).unwrap().to_luma8();
+    let rb = pdf2word_core::extract::render_page(&db.pages().get(0).unwrap(), 100.0).unwrap().to_luma8();
+    let (w, h) = (ra.width() as f32, ra.height() as f32);
+    let (mut n, mut changed) = (0usize, 0usize);
+    for (x, y, p) in ra.enumerate_pixels() {
+        let (fx, fy) = (x as f32 / w, y as f32 / h);
+        if fx >= skip[0] && fx <= skip[0] + skip[2] && fy >= skip[1] && fy <= skip[1] + skip[3] {
+            continue;
+        }
+        n += 1;
+        if p.0[0].abs_diff(rb.get_pixel(x, y).0[0]) > by {
+            changed += 1;
+        }
+    }
+    changed as f64 / n.max(1) as f64
+}
+
+/// The darkest pixel (luminance) in `rect` (fractions of the page).
+fn darkest_in(pdf: &Path, rect: [f32; 4]) -> u8 {
+    let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+    let doc = pdfium.load_pdf_from_file(pdf, None).unwrap();
+    let img = pdf2word_core::extract::render_page(&doc.pages().get(0).unwrap(), 150.0).unwrap().to_luma8();
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let (x0, y0) = ((rect[0] * w) as u32, (rect[1] * h) as u32);
+    let (x1, y1) = (((rect[0] + rect[2]) * w) as u32, ((rect[1] + rect[3]) * h) as u32);
+    (y0..y1.min(img.height())).flat_map(|y| (x0..x1.min(img.width())).map(move |x| (x, y))).map(|(x, y)| img.get_pixel(x, y).0[0]).min().unwrap_or(255)
+}
+
+fn scan_edit(input: &Path, out: &Path, find: &str, new_text: &str) -> TextItem {
+    let items = pdf2word_core::edit::scanned_text(input, None, 0, "eng", None).unwrap();
+    let line = items.iter().find(|i| i.text.contains(find)).unwrap_or_else(|| panic!("{find} not in {:?}", texts(&items))).clone();
+    let at = line.scan.clone().expect("scan box");
+    let family = if line.font.contains("serif)") && !line.font.contains("sans") { "serif" } else { "" };
+    let style = NewTextStyle { family: family.into(), bold: line.bold, italic: line.italic, ..Default::default() };
+    apply_edits(input, None, &[TextEdit::ScanText { page: 0, at, text: new_text.into(), size: line.size, color: line.color, style, fit: true }], out, None).unwrap();
+    line
+}
+
+#[test]
+fn scanned_lines_are_rewritten_in_the_picture() {
+    if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {
+        return;
+    }
+    let input = fixture("scanned.pdf");
+    let items = pdf2word_core::edit::scanned_text(&input, None, 0, "eng", None).unwrap();
+    let all = texts(&items);
+    assert!(all.iter().any(|t| t == "1. Executive Summary"), "{all:?}");
+    // The style of the letters: the heading is large and bold, the body is serif.
+    let heading = items.iter().find(|i| i.text == "1. Executive Summary").unwrap();
+    assert!(heading.size > 14.0 && heading.bold, "{heading:?}");
+    let body = items.iter().find(|i| i.text.starts_with("• Revenue grew")).unwrap_or_else(|| panic!("{all:?}"));
+    assert!(body.size > 8.0 && body.size < 13.0, "{body:?}");
+
+    // A changed figure: the picture reads the new text, not the old.
+    let out = tmp("scan-edited.pdf");
+    let line = scan_edit(&input, &out, "Revenue grew", "• Revenue grew by 15% compared to the previous quarter, driven by new contracts.");
+    let after = scan_lines(&out, 0);
+    assert!(after.iter().any(|t| t.contains("grew by 15% compared")), "{after:?}");
+    assert!(!after.iter().any(|t| t.contains("12%")), "{after:?}");
+    // The edited line is real text now.
+    let visible = text_items(&out, None, 0, None).unwrap();
+    assert!(visible.iter().any(|i| !i.invisible && i.text.contains("15%")), "{:?}", texts(&visible));
+    // The rest of the page is as scanned (give or take JPEG).
+    let skip = [0.0, line.y - 0.01, 1.0, line.h + 0.02];
+    let share = changed_outside(&input, &out, skip, 48);
+    assert!(share < 0.001, "{share} of the page changed outside the line");
+
+    // A shorter middle: the words after it move up, as scanned, and no
+    // trace of the old words is left where they were.
+    let closed = tmp("scan-closed.pdf");
+    let line = scan_edit(&input, &closed, "Operating costs", "• Operating costs fell thanks to the merger of data centres.");
+    let items = pdf2word_core::edit::scanned_text(&closed, None, 0, "eng", None).unwrap();
+    let moved = items.iter().find(|i| i.text.contains("data centres")).unwrap_or_else(|| panic!("{:?}", texts(&items)));
+    let at = moved.scan.as_ref().unwrap();
+    let old = line.scan.as_ref().unwrap();
+    let (was, now) = (old.words.iter().find(|w| w.text == "data").unwrap(), at.words.iter().find(|w| w.text == "data").unwrap());
+    let pw = old.width / line.w;
+    let shift = (at.x - old.x) * pw + now.start - was.start;
+    assert!(shift < -50.0, "the words did not move up: {shift} pt\n{at:?}");
+    // Nothing is left past the line's new end, up to where it ended.
+    let (from, to) = (moved.x + moved.w + 3.0 / pw, line.x + line.w + 3.0 / pw);
+    let darkest = darkest_in(&closed, [from, line.y - 0.005, to - from, line.h + 0.01]);
+    assert!(darkest > 225, "marks are left where the old words were: {darkest}");
+
+    // A removed line leaves paper.
+    let gone = tmp("scan-removed.pdf");
+    scan_edit(&input, &gone, "Customer satisfaction", "");
+    let after = scan_lines(&gone, 0);
+    assert!(!after.iter().any(|t| t.contains("satisfaction")), "{after:?}");
+    assert!(after.iter().any(|t| t.contains("Operating costs")), "{after:?}");
+    for f in [out, gone, closed] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+#[test]
+fn find_and_replace_rewrites_scans() {
+    use pdf2word_core::edit::{make_searchable, scan_replace, SearchableOptions};
+    if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {
+        return;
+    }
+    // A searchable scan: the match is in the OCR layer, the replacement in
+    // the picture.
+    let input = fixture("scanned.pdf");
+    let searchable = tmp("scan-find.pdf");
+    let opts = SearchableOptions { language: "eng".into(), threads: Some(2), ..Default::default() };
+    make_searchable(&input, None, &searchable, &opts, None, &mut |_, _| {}).unwrap();
+    let found = find_text(&searchable, None, "12%", FindOptions::default(), None).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let out = tmp("scan-find-replaced.pdf");
+    replace_matches_styled(&searchable, None, &found, "15%", &StyleChange::default(), &out, None).unwrap();
+    let after = scan_lines(&out, 0);
+    assert!(after.iter().any(|t| t.contains("grew by 15% compared")), "{after:?}");
+    assert!(!after.iter().any(|t| t.contains("12%")), "{after:?}");
+    assert!(find_text(&out, None, "12%", FindOptions::default(), None).unwrap().is_empty());
+    assert_eq!(find_text(&out, None, "15%", FindOptions::default(), None).unwrap().len(), 1);
+
+    // A scan without a text layer, replaced twice: once a line is rewritten
+    // the page has visible text, and it is still a scan.
+    let opts = FindOptions::default();
+    let (edits, n, pages) = scan_replace(&input, None, "consolidation of two", "merger of", opts, &[], "eng", None).unwrap();
+    assert_eq!((n, pages), (1, vec![0]));
+    let once = tmp("scan-replaced-once.pdf");
+    apply_edits(&input, None, &edits, &once, None).unwrap();
+    assert!(page_text(&once, None, 0, None).unwrap().scanned);
+    let (edits, n, _) = scan_replace(&once, None, "12%", "15%", opts, &[], "eng", None).unwrap();
+    assert_eq!(n, 1);
+    let twice = tmp("scan-replaced-twice.pdf");
+    apply_edits(&once, None, &edits, &twice, None).unwrap();
+    let after = scan_lines(&twice, 0);
+    assert!(after.iter().any(|t| t.contains("merger of data centres")), "{after:?}");
+    assert!(after.iter().any(|t| t.contains("grew by 15%")), "{after:?}");
+    // A page that is not a scan is left to find_text.
+    let (_, n, pages) = scan_replace(&fixture("report.pdf"), None, "Revenue", "Income", opts, &[], "eng", None).unwrap();
+    assert_eq!((n, pages.len()), (0, 0));
+    for f in [searchable, out, once, twice] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+#[test]
+fn crooked_and_black_and_white_scans_are_edited() {
+    use pdf2word_core::scan;
+    if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {
+        return;
+    }
+    let dpi = 150.0;
+    let page = {
+        let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+        let doc = pdfium.load_pdf_from_file(&fixture("report.pdf"), None).unwrap();
+        let img = pdf2word_core::extract::render_page(&doc.pages().get(0).unwrap(), dpi).unwrap();
+        img
+    };
+    // Crooked: turned 1.2 degrees.
+    let crooked = tmp("scan-crooked.pdf");
+    scan::image_pdf(&[(scan::rotate(&page, 1.2), dpi)], &crooked).unwrap();
+    let out = tmp("scan-crooked-edited.pdf");
+    let line = scan_edit(&crooked, &out, "Operating costs", "Operating costs fell thanks to the consolidation of two data centres.");
+    assert!((line.scan.as_ref().unwrap().angle - 1.2).abs() < 0.3, "{line:?}");
+    let after = scan_lines(&out, 0);
+    assert!(after.iter().any(|t| t.contains("costs fell thanks")), "{after:?}");
+    assert!(!after.iter().any(|t| t.contains("decreased")), "{after:?}");
+
+    // Black and white, 1 bit per pixel, as office scanners make them.
+    let gray = page.to_luma8();
+    let (w, h) = gray.dimensions();
+    let row = (w as usize).div_ceil(8);
+    let mut bits = vec![0u8; row * h as usize];
+    for (x, y, p) in gray.enumerate_pixels() {
+        if p.0[0] >= 160 {
+            bits[y as usize * row + x as usize / 8] |= 0x80 >> (x % 8);
+        }
+    }
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let mut img = Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => w as i64, "Height" => h as i64, "ColorSpace" => "DeviceGray", "BitsPerComponent" => 1 }, bits);
+    img.compress().unwrap();
+    let img_id = doc.add_object(img);
+    let (pw, ph) = (w as f32 * 72.0 / dpi, h as f32 * 72.0 / dpi);
+    let content_id = doc.add_object(Stream::new(dictionary! {}, format!("q {pw} 0 0 {ph} 0 0 cm /Im0 Do Q").into_bytes()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content_id,
+        "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => img_id } },
+        "MediaBox" => vec![0.into(), 0.into(), Object::Real(pw), Object::Real(ph)],
+    });
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1 }));
+    let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog_id);
+    let bw = tmp("scan-bw.pdf");
+    doc.save(&bw).unwrap();
+    let out_bw = tmp("scan-bw-edited.pdf");
+    scan_edit(&bw, &out_bw, "Customer satisfaction", "Customer satisfaction reached a new high.");
+    let after = scan_lines(&out_bw, 0);
+    assert!(after.iter().any(|t| t.contains("reached a new high")), "{after:?}");
+    assert!(!after.iter().any(|t| t.contains("all-time")), "{after:?}");
+    // Still a black-and-white picture.
+    let saved = Document::load(&out_bw).unwrap();
+    let one_bit = saved.objects.values().filter_map(|o| o.as_stream().ok()).filter(|s| s.dict.get(b"Subtype").ok().and_then(|v| v.as_name().ok()) == Some(&b"Image"[..])).all(|s| s.dict.get(b"BitsPerComponent").ok().and_then(|v| v.as_i64().ok()) == Some(1));
+    assert!(one_bit);
+    for f in [crooked, out, bw, out_bw] {
+        let _ = std::fs::remove_file(f);
+    }
+}

@@ -29,7 +29,7 @@ layout and formatting of the original, including scanned pages through OCR.
 | Tables | ruled tables with merged cells (row/column spans), per-edge borders, cell shading; **booktabs tables** (horizontal rules only); whitespace-aligned tables (invoices, statements) with per-column alignment; a distinct first row repeats as **header row** on every page |
 | Graphics | embedded raster images (PNG/JPEG); **simple vector charts and diagrams as editable shapes and text boxes** (with the picture as fallback), other figures rasterised with their labels; background images/watermarks behind text; pictures with text flowing beside them; text inside pictures becomes their **alternative text** |
 | Pages | page size and orientation per page, margins derived from content, one section per page so pages stay aligned (or one continuous flow, see below) |
-| Scans | Tesseract OCR with per-letter boxes and baselines, **several pages recognised in parallel**; scans are **straightened** (skew) and **turned upright** (sideways or upside-down pages); the OCR **language is detected** from the document; **bold** (stroke width), **italic** (slant) and **font class** (serif / sans / monospace → Times New Roman / Arial / Courier New) from the letter shapes; colour, bullet repair, **table rulings and underlines recovered from pixels**, pictures cropped from the scan; PDFs that already carry an invisible OCR text layer reuse it; scanned PDFs can also be **made searchable** in place: an invisible text layer over the untouched scan |
+| Scans | Tesseract OCR with per-letter boxes and baselines, **several pages recognised in parallel**; scans are **straightened** (skew) and **turned upright** (sideways or upside-down pages); the OCR **language is detected** from the document; **bold** (stroke width), **italic** (slant) and **font class** (serif / sans / monospace → Times New Roman / Arial / Courier New) from the letter shapes; colour, bullet repair, **table rulings and underlines recovered from pixels**, pictures cropped from the scan; PDFs that already carry an invisible OCR text layer reuse it; scanned PDFs can also be **made searchable** in place: an invisible text layer over the untouched scan, and **edited**: changed words are rewritten in the scanned picture |
 
 Three layout modes:
 
@@ -314,6 +314,13 @@ recognises them and puts their text over the scan as an invisible layer:
 the pages look exactly the same, but their text can be found, selected and
 copied, and is read aloud. It is a step in the file's history like any
 edit.
+The text of a scan can also be **changed**: in edit mode, **Recognise
+scanned text** reads the page's lines, and a line is then edited like any
+other. Only the words that change are rewritten: their letters are taken
+out of the scanned picture (the paper's own shade and grain fill in where
+they were), the new words are written in their place in the line's size
+and ink colour, and when they are shorter the words after them close up,
+moved as scanned pixels. Find and replace works on scans the same way.
 
 ### Editing the text of a PDF
 
@@ -464,6 +471,20 @@ start and end of the line are kept as they were too.
   letters are repaired. The scan is not touched, and pages that already
   have text are left alone. `scan::image_pdf()` (and the `scan` example)
   makes a scan-like copy of a PDF to try it on.
+* **Editing scans.** `scanned_text()` recognises the lines of a scanned page
+  with their exact box (`TextItem::scan`: baseline start, direction, and
+  each word's place along it), font class, bold, size and ink colour.
+  `TextEdit::ScanText` rewrites such a line (an empty text removes it): the
+  words before and after the change stay as scanned; the ink of the changed
+  words is taken out of the picture under them (also 1-bit and grey scans,
+  kept in their format; the faint marks JPEG leaves round letters go too,
+  and an OCR text layer over them is removed) and the new words are drawn
+  along the line, condensed a little if needed, or the rest of the line is
+  rewritten when they do not fit. Words after a shorter change move up as
+  pixels, with their text layer. `replace_matches()` and `match_edits()`
+  turn matches on a scan's OCR layer into such edits, and `scan_replace()`
+  finds and replaces on scans without one. Edited scans stay scans
+  (`PageText::scanned`).
 * **Tagged PDFs** keep their logical structure: text redrawn on its own is
   closed and reopened in its marked-content sequences, the pieces get
   marked-content ids that are added to the original structure element, a
@@ -544,6 +565,7 @@ pdf2word --compare old.pdf new.pdf -o marked.pdf   # …and a copy with the chan
 pdf2word in.pdf --accessibility             # problems a screen reader would meet
 pdf2word in.pdf --auto-tag --title "Report" --doc-lang en-US   # tag it (in-tagged.pdf)
 pdf2word scan.pdf --searchable              # invisible OCR text over the scan (scan-searchable.pdf)
+pdf2word scan.pdf --replace "2025=2026"     # rewrites the words in the scanned picture
 ```
 
 Run `pdf2word --help` for all options. Content: `--no-images`, `--no-figures`,
@@ -554,7 +576,9 @@ Run `pdf2word --help` for all options. Content: `--no-images`, `--no-figures`,
 document among the installed languages), `--ocr-dpi`, `--ocr-font`,
 `--tessdata`, `--no-straighten`, `--no-picture-text`, `--threads`. Also
 `--password` and `--pdfium`. With `--replace OLD=NEW` (repeatable) the PDF's
-text is corrected and a PDF is written instead (default `<input>-edited.pdf`);
+text is corrected and a PDF is written instead (default `<input>-edited.pdf`;
+on scanned pages the lines are recognised with `--lang` and the words are
+rewritten in the picture);
 `--match-case` and `--whole-word` narrow the matches, `--regex` makes OLD a
 regular expression (NEW can use its groups as `$1`), `--check` compares the
 pages before and after each edit, and `--keep-history`
@@ -641,10 +665,10 @@ python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pill
 python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
 ```
 
-Nine scenes open a fixture in the app off screen, run one of its demos
+Ten scenes open a fixture in the app off screen, run one of its demos
 (opening a PDF, editing a line, find and replace, comments, headers and a
 watermark, a shape, the accessibility panel, comparing, a scan made
-searchable and searched) and compare the
+searchable and searched, a line of a scan rewritten) and compare the
 window with `crates/gui/tests/screenshots`. A scene fails when more than
 0.2% of its pixels changed; the new pictures and the differences (in red)
 go to `eval/report/ui`, which CI uploads when the check fails. To look the

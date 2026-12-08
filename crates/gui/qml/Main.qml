@@ -3160,7 +3160,7 @@ ApplicationWindow {
                                     font.pointSize: 9
                                     text: editor.para
                                           ? (editor.item.role ? editor.item.role + " · " : "") + "Paragraph · " + (editor.item.lines || 1) + " lines · " + (editor.item.align || "")
-                                          : (editor.item.font || "") + " · " + (editor.item.size || 0) + " pt" + (editor.item.outlined ? " · recognised from outlines" : "")
+                                          : (editor.item.font || "") + " · " + (editor.item.size || 0) + " pt" + (editor.item.scan ? " · recognised in the scan" : editor.item.outlined ? " · recognised from outlines" : "")
                                 }
                                 Label {
                                     visible: conv.previewing
@@ -3516,11 +3516,12 @@ ApplicationWindow {
                               : "Click text to change it, empty space to add text"
                     }
                     Button {
-                        text: conv.ocrBusy ? "Recognising…" : "Recognise outlined text"
-                        visible: (window.pageText.outlined || 0) > 0 && !window.pageText.recognised
+                        text: conv.ocrBusy ? "Recognising…" : window.pageText.scanned ? "Recognise scanned text" : "Recognise outlined text"
+                        visible: ((window.pageText.outlined || 0) > 0 || window.pageText.scanned === true) && !window.pageText.recognised
                         enabled: !conv.ocrBusy
                         onClicked: conv.recognizeOutlined()
-                        ToolTip.text: "Letters on this page are drawn as shapes. Recognise them (OCR) to edit them."
+                        ToolTip.text: window.pageText.scanned ? "This page is a scan. Recognise its text (OCR) to edit it: changed words are rewritten in the picture."
+                                                              : "Letters on this page are drawn as shapes. Recognise them (OCR) to edit them."
                         ToolTip.visible: hovered
                     }
                     Button {
@@ -4956,13 +4957,49 @@ ApplicationWindow {
             findDialog.search()
         }
     }
+    // "scanedit:FIND=>NEW": recognises the scanned page, rewrites the line
+    // with FIND in it as NEW, then opens the editor on it.
+    readonly property bool scanEditDemo: conv.editDemo.startsWith("scanedit:")
+    property string scanDemoOld: ""
+    function scanDemoLine() {
+        var find = conv.editDemo.substring(9).split("=>")[0]
+        for (var i = 0; i < window.textItems.length; i++)
+            if (window.textItems[i].scan && window.textItems[i].text.indexOf(find) >= 0) return i
+        return -1
+    }
+    Timer {
+        running: window.scanEditDemo
+        interval: 3500
+        onTriggered: conv.recognizeOutlined()
+    }
+    Connections {
+        target: conv
+        enabled: window.scanEditDemo
+        function onOcrBusyChanged() {
+            var i = window.scanDemoLine()
+            if (conv.ocrBusy || i < 0 || window.scanDemoOld !== "") return
+            window.scanDemoOld = window.textItems[i].text
+            conv.editRun(i, conv.editDemo.substring(9).split("=>")[1], true, "{}")
+        }
+        // The page is recognised again after the edit: the editor opens on
+        // the new line once it is there.
+        function onPageTextJsonChanged() {
+            var i = window.scanDemoLine()
+            if (window.scanDemoOld !== "" && i >= 0 && window.textItems[i].text !== window.scanDemoOld && !conv.editBusy) scanEditOpen.start()
+        }
+    }
+    Timer {
+        id: scanEditOpen
+        interval: 500
+        onTriggered: { var i = window.scanDemoLine(); if (i >= 0) window.openEditor(i) }
+    }
     // "compare:OLD": compares the file with OLD.
     Timer {
         running: conv.editDemo.startsWith("compare:")
         interval: 3000
         onTriggered: conv.compareWith(Qt.url("file://" + conv.editDemo.substring(8)))
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable):/.test(conv.editDemo)
+    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit):/.test(conv.editDemo)
     Timer {
         running: window.richDemo
         interval: 4000
@@ -5072,7 +5109,7 @@ ApplicationWindow {
     }
     Timer {
         running: conv.screenshotPath.length > 0
-        interval: conv.editDemo.startsWith("comment:") || conv.editDemo.startsWith("searchable:") ? 15000 : conv.editDemo === "history" ? 11500 : conv.editDemo === "access" ? 13000 : conv.editDemo.length > 0 ? 10500 : 6000
+        interval: conv.editDemo.startsWith("scanedit:") ? 22000 : conv.editDemo.startsWith("comment:") || conv.editDemo.startsWith("searchable:") ? 15000 : conv.editDemo === "history" ? 11500 : conv.editDemo === "access" ? 13000 : conv.editDemo.length > 0 ? 10500 : 6000
         onTriggered: conv.autoConvert ? conv.convert() : window.screenshot()
     }
     Connections {

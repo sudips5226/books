@@ -115,6 +115,14 @@ fn expected_areas(input: &Path, password: Option<&str>, page: usize, pt: &PageTe
             TextEdit::Outlined { y, h, .. } => out.push([0.0, y - h * 0.3, 1.0, h * 1.6]),
             // Invisible: nothing on the page changes.
             TextEdit::HiddenText { .. } => {}
+            TextEdit::ScanText { at, .. } => {
+                let q = at.corners(pt.width as f64, pt.height as f64, at.ascent as f64 * 0.3, at.ascent as f64 * 0.3);
+                let x0 = q.iter().map(|p| p.0).fold(f64::MAX, f64::min);
+                let (y0, y1) = (q.iter().map(|p| p.1).fold(f64::MAX, f64::min), q.iter().map(|p| p.1).fold(f64::MIN, f64::max));
+                let (w, h) = (pt.width as f64, pt.height as f64);
+                // New text may run on past the old line's end.
+                out.push([(x0 / w) as f32, (y0 / h) as f32, (1.0 - x0 / w) as f32, ((y1 - y0) / h) as f32]);
+            }
             TextEdit::Redact { x, y, w, h, .. } | TextEdit::InsertImage { x, y, w, h, .. } => out.push([*x, *y, *w, *h]),
             TextEdit::Story { frames, .. } => out.extend(frames.iter().filter(|f| f.page == page).map(|f| [f.x, f.y, f.w, f.h])),
             TextEdit::Shape { path, change, .. } => {

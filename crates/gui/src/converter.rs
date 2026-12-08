@@ -692,6 +692,8 @@ pub struct ConverterRust {
     page_lang: Option<String>,
     /// Pages whose outlines are recognised (file, page).
     ocr_pages: std::collections::HashSet<(PathBuf, i32)>,
+    /// Of those, the scanned pages: they stay scans once lines are edited.
+    scan_pages: std::collections::HashSet<(PathBuf, i32)>,
     /// Search results and the version they were found in.
     matches: Vec<pdf2word_core::edit::Match>,
     matches_source: PathBuf,
@@ -933,6 +935,7 @@ impl Default for ConverterRust {
             page_text: None,
             outlined: Vec::new(),
             ocr_pages: Default::default(),
+            scan_pages: Default::default(),
             matches: Vec::new(),
             matches_source: PathBuf::new(),
             preview_edit: None,
@@ -1318,6 +1321,17 @@ fn output_for(input: &Path, folder: Option<&Path>) -> PathBuf {
     }
 }
 
+/// The lines recognised on `page` (from 1): a scanned page's, or the text
+/// drawn as outlines on another.
+fn recognise(source: &std::path::Path, password: Option<&str>, page: i32, language: &str, scanned: bool) -> anyhow::Result<Vec<pdf2word_core::edit::TextItem>> {
+    let page = (page - 1).max(0) as usize;
+    if scanned {
+        pdf2word_core::edit::scanned_text(source, password, page, language, None)
+    } else {
+        pdf2word_core::edit::outlined_text(source, password, page, language, None)
+    }
+}
+
 /// The page's structure as JSON for the overlay.
 fn structure_json(input: &Path, password: Option<&str>, page: i32) -> Option<String> {
     let boxes = pdf2word_core::page_structure(input, password, (page - 1).max(0) as usize, None).ok()?;
@@ -1620,6 +1634,7 @@ impl qobject::Converter {
         let structure = *self.show_structure();
         let editing = *self.edit_mode();
         let ocr = self.rust().ocr_pages.contains(&(input.clone(), page));
+        let was_scan = self.rust().scan_pages.contains(&(input.clone(), page));
         let ocr_language = opt_string(self.ocr_language()).unwrap_or_else(|| "auto".into());
         self.as_mut().drop_pending();
         let qt_thread = self.qt_thread();
@@ -1629,7 +1644,8 @@ impl qobject::Converter {
             let result = pdf2word_core::render_page_png(&source, password.as_deref(), (page - 1) as usize, 1200, &out, None);
             let boxes = if structure { structure_json(&source, password.as_deref(), page) } else { None };
             let items = if editing { pdf2word_core::edit::page_text(&source, password.as_deref(), (page - 1) as usize, None).ok() } else { None };
-            let outlined = if editing && ocr { pdf2word_core::edit::outlined_text(&source, password.as_deref(), (page - 1) as usize, &ocr_language, None).ok() } else { None };
+            let scanned = was_scan || items.as_ref().is_some_and(|pt| pt.scanned);
+            let outlined = if editing && ocr { recognise(&source, password.as_deref(), page, &ocr_language, scanned).ok() } else { None };
             let annots = if editing { pdf2word_core::edit::annotation_texts(&source, password.as_deref(), Some((page - 1) as usize)).unwrap_or_default() } else { Vec::new() };
             let links = if editing { pdf2word_core::edit::page_links(&source, password.as_deref(), (page - 1) as usize).unwrap_or_default() } else { Vec::new() };
             let comments = if editing { pdf2word_core::edit::page_comments(&source, password.as_deref(), Some((page - 1) as usize)).unwrap_or_default() } else { Vec::new() };
@@ -1894,9 +1910,20 @@ impl qobject::Converter {
         self.as_mut().rust_mut().page_comments.clear();
     }
 
-    /// All runs of the page: its text, then the runs recognised in outlines.
+    /// All runs of the page: its text, then the runs recognised in outlines
+    /// or in a scan. Once a scan is recognised its invisible OCR layer and
+    /// the text written over its lines are left out: the recognised lines
+    /// stand for them.
     fn runs(&self) -> Vec<pdf2word_core::edit::TextItem> {
-        let mut v = self.rust().page_text.as_ref().map(|p| p.items.clone()).unwrap_or_default();
+        let lines: Vec<[f32; 4]> = self.rust().outlined.iter().filter(|t| t.scan.is_some()).map(|t| [t.x, t.y, t.x + t.w, t.y + t.h]).collect();
+        // Text inside a recognised line of a scan: what an earlier edit wrote
+        // there, which the line stands for now.
+        let covered = |t: &pdf2word_core::edit::TextItem| {
+            let (cx, cy) = (t.x + t.w / 2.0, t.y + t.h / 2.0);
+            lines.iter().any(|b| cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3])
+        };
+        let scan = !lines.is_empty();
+        let mut v: Vec<_> = self.rust().page_text.as_ref().map(|p| p.items.iter().filter(|t| !(scan && (t.invisible || covered(t)))).cloned().collect()).unwrap_or_default();
         v.extend(self.rust().outlined.iter().cloned());
         v
     }
@@ -1917,7 +1944,7 @@ impl qobject::Converter {
                 json!({
                     "i": i, "text": t.text, "x": t.x, "y": t.y, "w": t.w, "h": t.h,
                     "font": t.font, "size": (t.size as f64 * 10.0).round() / 10.0, "bold": t.bold, "italic": t.italic,
-                    "color": hex(t.color), "invisible": t.invisible, "rtl": t.rtl, "outlined": t.outlined,
+                    "color": hex(t.color), "invisible": t.invisible, "rtl": t.rtl, "outlined": t.outlined, "scan": t.scan.is_some(),
                     "paragraph": if t.outlined { -1 } else { t.paragraph as i64 },
                     "serif": t.font.to_ascii_lowercase().contains("serif") && !t.font.to_ascii_lowercase().contains("sans")
                         || ["times", "roman", "cmr", "georgia", "garamond", "cambria"].iter().any(|k| t.font.to_ascii_lowercase().contains(k)),
@@ -1986,7 +2013,7 @@ impl qobject::Converter {
                     "x": c.x, "y": c.y, "w": c.w, "h": c.h, "color": color, "replyTo": c.reply_to, "state": state })
             })
             .collect();
-        let v = json!({ "w": pt.width, "h": pt.height, "outlined": pt.outlined_shapes, "links": links, "comments": comments, "recognised": !self.rust().outlined.is_empty(), "items": items,
+        let v = json!({ "w": pt.width, "h": pt.height, "outlined": pt.outlined_shapes, "scanned": pt.scanned, "links": links, "comments": comments, "recognised": !self.rust().outlined.is_empty(), "items": items,
             "paragraphs": paras, "images": images, "shapes": shapes, "tables": tables, "cells": cells, "annots": annots });
         // The page's language, for checking short pieces being typed.
         let sample: String = self.runs().iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
@@ -2230,6 +2257,17 @@ impl qobject::Converter {
             } else {
                 ""
             };
+            let style = NewTextStyle { family: family.into(), bold: change.bold.unwrap_or(item.bold), italic: change.italic.unwrap_or(item.italic), ..Default::default() };
+            if let Some(at) = item.scan.clone() {
+                // A line of a scan: only the words that change are rewritten
+                // in the picture. A new style rewrites the whole line.
+                let restyled = change != pdf2word_core::edit::StyleChange::default();
+                let at = if restyled { pdf2word_core::edit::ScanBox { words: Vec::new(), ..at } } else { at };
+                if text == item.text && !restyled {
+                    return Vec::new();
+                }
+                return vec![TextEdit::ScanText { page, at, text, size: change.size.unwrap_or(item.size), color: change.color.unwrap_or(item.color), style, fit }];
+            }
             return vec![TextEdit::Outlined {
                 page,
                 x: item.x,
@@ -2240,7 +2278,7 @@ impl qobject::Converter {
                 text,
                 size: change.size.unwrap_or(item.size),
                 color: change.color.unwrap_or(item.color),
-                style: NewTextStyle { family: family.into(), bold: change.bold.unwrap_or(item.bold), italic: change.italic.unwrap_or(item.italic), ..Default::default() },
+                style,
                 fit,
             }];
         }
@@ -2356,7 +2394,9 @@ impl qobject::Converter {
             .iter()
             .filter_map(|i| runs.get(*i))
             .map(|it| {
-                if it.outlined {
+                if let Some(at) = it.scan.clone() {
+                    TextEdit::ScanText { page, at, text: String::new(), size: it.size, color: it.color, style: NewTextStyle::default(), fit: false }
+                } else if it.outlined {
                     TextEdit::Outlined {
                         page,
                         x: it.x,
@@ -2670,15 +2710,20 @@ impl qobject::Converter {
         let page = *self.preview_page();
         let password = opt_string(self.password());
         let language = opt_string(self.ocr_language()).unwrap_or_else(|| "auto".into());
+        let scanned = self.rust().page_text.as_ref().is_some_and(|pt| pt.scanned);
+        let what = if scanned { "scanned" } else { "outlined" };
         self.as_mut().rust_mut().ocr_pages.insert((input.clone(), page));
+        if scanned {
+            self.as_mut().rust_mut().scan_pages.insert((input.clone(), page));
+        }
         self.as_mut().set_ocr_busy(true);
-        self.as_mut().set_status(QString::from("Recognising outlined text…"));
+        self.as_mut().set_status(QString::from(&format!("Recognising {what} text…")));
         let qt_thread = self.qt_thread();
         std::thread::spawn(move || {
-            let result = pdf2word_core::edit::outlined_text(&source, password.as_deref(), (page - 1).max(0) as usize, &language, None);
+            let result = recognise(&source, password.as_deref(), page, &language, scanned);
             let _ = qt_thread.queue(move |mut obj| {
-                obj.as_mut().set_ocr_busy(false);
                 if *obj.preview_page() != page || obj.input_path().to_string() != input.to_string_lossy() {
+                    obj.as_mut().set_ocr_busy(false);
                     return;
                 }
                 match result {
@@ -2686,10 +2731,12 @@ impl qobject::Converter {
                         let n = items.len();
                         obj.as_mut().rust_mut().outlined = items;
                         obj.as_mut().publish_page_text();
-                        obj.as_mut().set_status(QString::from(&format!("{n} line{} of outlined text recognised", if n == 1 { "" } else { "s" })));
+                        obj.as_mut().set_status(QString::from(&format!("{n} line{} of {what} text recognised", if n == 1 { "" } else { "s" })));
                     }
-                    Err(e) => obj.as_mut().set_status(QString::from(&format!("Could not recognise the outlined text: {e:#}"))),
+                    Err(e) => obj.as_mut().set_status(QString::from(&format!("Could not recognise the {what} text: {e:#}"))),
                 }
+                // Not busy once the lines are shown.
+                obj.as_mut().set_ocr_busy(false);
             });
         });
     }

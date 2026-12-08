@@ -286,10 +286,15 @@ fn pdf_tools(args: &Args) -> anyhow::Result<()> {
         if old.is_empty() {
             bail!("--replace: nothing to find in '{pair}'");
         }
-        let matches = pdf2word_core::edit::find_text(&current, pw, old, opts, args.pdfium.as_deref())?;
-        let n = matches.len();
+        // Scanned pages: their lines are recognised and the changed words
+        // rewritten in the picture (finding in an OCR layer would only change
+        // the invisible text).
+        let (scan_edits, in_scans, scanned) = pdf2word_core::edit::scan_replace(&current, pw, old, new, opts, &[], &args.lang, args.pdfium.as_deref())?;
+        let matches: Vec<_> = pdf2word_core::edit::find_text(&current, pw, old, opts, args.pdfium.as_deref())?.into_iter().filter(|m| !scanned.contains(&m.page)).collect();
+        let n = matches.len() + in_scans;
         if n > 0 {
-            let edits = pdf2word_core::edit::match_edits(&current, pw, &matches, new, &Default::default(), args.pdfium.as_deref())?;
+            let mut edits = if matches.is_empty() { Vec::new() } else { pdf2word_core::edit::match_edits(&current, pw, &matches, new, &Default::default(), args.pdfium.as_deref())? };
+            edits.extend(scan_edits);
             let report = pdf2word_core::edit::apply_edits(&current, pw, &edits, &next, args.pdfium.as_deref())?;
             for note in report.notes {
                 log::warn!("{note}");

@@ -48,6 +48,8 @@ SCENES = [
     ("access", "report.pdf", "access", "the accessibility panel after Add tags"),
     ("compare", "report.pdf", "compare:{old}", "comparing with an older version"),
     ("searchable", "scanned.pdf", "searchable:Revenue", "a scan made searchable, with a word found in it"),
+    ("scan-edit", "scanned.pdf", "scanedit:Operating costs=>• Operating costs fell thanks to the merger of data centres.",
+     "a line of a scan rewritten in the picture, with the editor open on it"),
 ]
 
 # A pixel counts as changed when a channel differs by more than this, and a
