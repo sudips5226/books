@@ -18,9 +18,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libtesseract-dev libleptonica-dev tesseract-ocr-eng \
             qt6-base-dev qt6-declarative-dev fonts-noto-cjk
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - name: Install Rust (the release in rust-toolchain.toml)
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Fetch PDFium
         run: tools/fetch-pdfium.sh "$PWD/pdfium"
@@ -53,7 +52,8 @@ jobs:
             libtesseract-dev libleptonica-dev tesseract-ocr-eng \
             libreoffice-writer libreoffice-math poppler-utils python3-pil fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea \
             fonts-dejavu-core fonts-freefont-ttf
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust (the release in rust-toolchain.toml)
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Fetch PDFium and the corpus
         run: |

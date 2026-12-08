@@ -115,7 +115,8 @@ SmartScreen and macOS Gatekeeper warn on first start (macOS: right-click → Ope
 
 Requirements:
 
-* Rust 1.88+
+* Rust 1.88+ (`rust-toolchain.toml` pins the release CI uses, 1.100, which
+  rustup installs on the first `cargo` command; lint with it so warnings match CI)
 * PDFium shared library at **runtime** (not needed to compile): `tools/fetch-pdfium.sh` downloads build 7350 from
   [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries)
 * Tesseract 4/5 development files for OCR (`ocr` feature, on by default)
