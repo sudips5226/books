@@ -57,14 +57,35 @@ SHARE_TOLERANCE = 0.002
 
 
 def fontconfig(work):
+    """A fontconfig setup of its own (none of the system's rules, which
+    differ between machines): the fixed font folders, plain greyscale
+    antialiasing without hinting, and DejaVu for the generic families."""
     conf = work / "fonts.conf"
     dirs = "\n".join(f"  <dir>{d}</dir>" for d in TRIAL_FONT_DIRS)
+    aliases = "\n".join(f"""  <alias binding="same"><family>{generic}</family><prefer><family>{family}</family></prefer></alias>"""
+                        for generic, family in (("sans-serif", "DejaVu Sans"), ("Sans Serif", "DejaVu Sans"), ("sans", "DejaVu Sans"),
+                                                         ("serif", "DejaVu Serif"), ("monospace", "DejaVu Sans Mono")))
     conf.write_text(f"""<?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
 <fontconfig>
 {dirs}
   <cachedir>{work / "fc-cache"}</cachedir>
-  <include ignore_missing="yes">/etc/fonts/conf.d</include>
+  <match target="pattern">
+    <test qual="all" name="family" compare="not_eq"><string>sans-serif</string></test>
+    <test qual="all" name="family" compare="not_eq"><string>serif</string></test>
+    <test qual="all" name="family" compare="not_eq"><string>monospace</string></test>
+    <edit name="family" mode="append_last"><string>sans-serif</string></edit>
+  </match>
+{aliases}
+  <match target="font">
+    <edit name="antialias" mode="assign"><bool>true</bool></edit>
+    <edit name="hinting" mode="assign"><bool>false</bool></edit>
+    <edit name="hintstyle" mode="assign"><const>hintnone</const></edit>
+    <edit name="autohint" mode="assign"><bool>false</bool></edit>
+    <edit name="rgba" mode="assign"><const>none</const></edit>
+    <edit name="lcdfilter" mode="assign"><const>lcdnone</const></edit>
+    <edit name="embeddedbitmap" mode="assign"><bool>false</bool></edit>
+  </match>
 </fontconfig>
 """)
     return conf
@@ -143,6 +164,18 @@ def compare(new, ref, diff_path):
     # channel is about a third of that in the average.
     changed = d.histogram()[255]
     share = changed / (a.size[0] * a.size[1])
+    if changed and share > SHARE_TOLERANCE:
+        # Where: the box round the changes and a coarse map (8 x 6 cells,
+        # a digit 1-9 for the share of each cell that changed), for logs
+        # where the pictures cannot be seen.
+        print(f"    changes in {d.getbbox()}")
+        cw, ch = a.size[0] // 8, a.size[1] // 6
+        for row in range(6):
+            cells = ""
+            for col in range(8):
+                n = d.crop((col * cw, row * ch, (col + 1) * cw, (row + 1) * ch)).histogram()[255]
+                cells += "." if n == 0 else str(min(9, 1 + 9 * n // (cw * ch // 10 + 1)))
+            print("    " + cells)
     if changed:
         grey = b.convert("L").convert("RGB").point(lambda v: 128 + v // 2)
         red = Image.new("RGB", a.size, (230, 30, 30))
