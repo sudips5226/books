@@ -2207,7 +2207,19 @@ fn atoms_to_inlines(atoms: Vec<Atom>) -> Vec<Inline> {
             }
             Atom::Char { text, style, link, width, tracking, .. } => {
                 if pending_space {
-                    let st = prev_style.clone().unwrap_or_else(|| style.clone());
+                    let mut st = prev_style.clone().unwrap_or_else(|| style.clone());
+                    // Highlights, underlines and strike-outs end with the word.
+                    if style.highlight.is_none() {
+                        st.highlight = None;
+                    }
+                    if !style.underline {
+                        st.underline = false;
+                        st.underline_color = None;
+                        st.underline_wavy = false;
+                    }
+                    if !style.strike {
+                        st.strike = false;
+                    }
                     push(&mut out, " ", &st, None, 0.0, 0.0);
                     pending_space = false;
                 }
@@ -2341,6 +2353,7 @@ fn rotated_text_boxes(raw: &RawPage) -> Vec<TextBox> {
             height: 1.3 * size,
             rotation: (360.0 - a).rem_euclid(360.0),
             vertical: false,
+            ..Default::default()
         });
     }
     boxes
@@ -2392,6 +2405,7 @@ fn vertical_text_boxes(raw: &mut RawPage) -> Vec<TextBox> {
             height: bbox.height() * 1.04 + 2.0,
             rotation: 0.0,
             vertical: true,
+            ..Default::default()
         });
         for i in chain {
             used[i] = true;
@@ -2414,6 +2428,7 @@ pub fn analyse_page(raw_in: &RawPage, opts: &LayoutOptions) -> PageLayout {
     apply_decorations(&mut raw);
     let mut text_boxes = rotated_text_boxes(&raw);
     text_boxes.extend(vertical_text_boxes(&mut raw));
+    text_boxes.append(&mut raw.annotation_boxes);
     let segs = build_segments(&raw);
 
     let mut char_sizes: Vec<f32> = raw.glyphs.iter().map(|g| raw.styles[g.style].size).collect();

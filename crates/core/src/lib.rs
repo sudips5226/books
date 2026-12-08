@@ -349,6 +349,7 @@ pub fn convert(
         })?;
     let total = document.pages().len() as usize;
     progress(Progress::Opened { pages: total });
+    let extract_opts = with_annotation_details(&opts.extract, input, opts.password.as_deref());
 
     let selection: Vec<usize> = match &opts.pages {
         Some(spec) => parse_page_range(spec, total)?,
@@ -414,7 +415,7 @@ pub fn convert(
             }
             progress(Progress::PageStarted { page: index + 1, done, total: selection.len() });
             let page = document.pages().get(index as PdfPageIndex)?;
-            let (mut raw, stats) = extract::extract_page(&document, &page, index, &opts.extract).with_context(|| format!("page {}", index + 1))?;
+            let (mut raw, stats) = extract::extract_page(&document, &page, index, &extract_opts).with_context(|| format!("page {}", index + 1))?;
 
             // A scanned page with an invisible OCR text layer: drop the scan image, keep the text.
             if stats.invisible_chars > stats.visible_chars && stats.invisible_chars > 0 {
@@ -440,7 +441,7 @@ pub fn convert(
                         let rx = job_rx.clone();
                         let tx = done_tx.clone();
                         let settings = ocr_settings.clone();
-                        let (dpi, eopts, straighten) = (opts.ocr_dpi, &opts.extract, opts.straighten_scans);
+                        let (dpi, eopts, straighten) = (opts.ocr_dpi, &extract_opts, opts.straighten_scans);
                         scope.spawn(move || {
                             let mut engine: Option<Result<ocr::OcrEngine, String>> = None;
                             loop {
@@ -817,13 +818,23 @@ pub struct StructureBox {
     pub label: String,
 }
 
+/// Extraction options with the annotations' colours and styles read from
+/// the file (once for all pages).
+fn with_annotation_details(opts: &extract::ExtractOptions, input: &Path, password: Option<&str>) -> extract::ExtractOptions {
+    let mut o = opts.clone();
+    if o.annotations.is_none() {
+        o.annotations = annots::read_details(input, password).map(std::sync::Arc::new);
+    }
+    o
+}
+
 /// The structure the converter finds on one page (without OCR), for previews.
 pub fn page_structure(input: &Path, password: Option<&str>, page: usize, pdfium_path: Option<&Path>) -> anyhow::Result<Vec<StructureBox>> {
     let pdfium = load_pdfium(pdfium_path)?;
     let document = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
     let p = document.pages().get(page as PdfPageIndex)?;
     let opts = ConvertOptions::default();
-    let (raw, _) = extract::extract_page(&document, &p, page, &opts.extract)?;
+    let (raw, _) = extract::extract_page(&document, &p, page, &with_annotation_details(&opts.extract, input, password))?;
     let mut layouts = vec![layout::analyse_page(&raw, &opts.layout)];
     layout::detect_headings(&mut layouts);
     structure::detect_lists(&mut layouts);
@@ -888,7 +899,8 @@ pub fn page_structure(input: &Path, password: Option<&str>, page: usize, pdfium_
     }
     for tb in &l.text_boxes {
         let (w, h) = if (tb.rotation.rem_euclid(180.0) - 90.0).abs() < 2.0 { (tb.height, tb.width) } else { (tb.width, tb.height) };
-        push("textbox", model::Rect::new(tb.cx - w / 2.0, tb.cy - h / 2.0, tb.cx + w / 2.0, tb.cy + h / 2.0), "Text box".into());
+        let label = if tb.annotation { "Text box (a free-text annotation)" } else { "Text box" };
+        push("textbox", model::Rect::new(tb.cx - w / 2.0, tb.cy - h / 2.0, tb.cx + w / 2.0, tb.cy + h / 2.0), label.into());
     }
     for c in &raw.comments {
         push("comment", c.bbox, format!("Comment: {}", c.text.chars().take(60).collect::<String>()));

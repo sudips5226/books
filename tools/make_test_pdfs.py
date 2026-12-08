@@ -592,6 +592,100 @@ def annotated(path, workdir):
     os.remove(tmp)
 
 
+def markup(path, workdir):
+    """Review marks in four colours over a paragraph (a green highlight with
+    a comment, a red underline, a blue squiggly line, a red strike-out) and a
+    free-text box (blue text on pale yellow with a blue border), each with an
+    appearance stream so every viewer draws it."""
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.annotations import FreeText
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NumberObject
+    w, h = letter
+    tmp = os.path.join(workdir, "markup-base.pdf")
+    c = canvas.Canvas(tmp, pagesize=letter)
+    c.setTitle("Review marks")
+    c.setFont("Helvetica-Bold", 16)
+    c.drawString(72, h - 90, "Quarterly note")
+    lines = ["Revenue grew by twelve percent this quarter.",
+             "Costs were flat compared with last year.",
+             "The forecast assumes stable exchange rates.",
+             "Hiring will pause until the autumn."]
+    size, y0 = 12, h - 130
+    c.setFont("Helvetica", size)
+    for i, line in enumerate(lines):
+        c.drawString(72, y0 - 22 * i, line)
+    c.showPage()
+    c.save()
+
+    reader = PdfReader(tmp)
+    writer = PdfWriter(clone_from=reader)
+
+    def span(i, words):
+        line = lines[i]
+        x0 = 72 + c.stringWidth(line[:line.index(words)], "Helvetica", size)
+        x1 = x0 + c.stringWidth(words, "Helvetica", size)
+        y = y0 - 22 * i
+        return x0, y - 3, x1, y + size - 1
+
+    def appearance(box, ops, blend=False):
+        x0, y0_, x1, y1 = box
+        s = DecodedStreamObject()
+        s.set_data(ops.encode())
+        res = DictionaryObject()
+        if blend:
+            res[NameObject("/ExtGState")] = DictionaryObject({NameObject("/M"): DictionaryObject({NameObject("/BM"): NameObject("/Multiply")})})
+        s.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Form"),
+                  NameObject("/BBox"): ArrayObject([FloatObject(v) for v in (x0, y0_, x1, y1)]), NameObject("/Resources"): res})
+        return DictionaryObject({NameObject("/N"): writer._add_object(s)})
+
+    def mark(kind, box, color, ops, contents=None, blend=False):
+        x0, y0_, x1, y1 = box
+        a = DictionaryObject({
+            NameObject("/Type"): NameObject("/Annot"), NameObject("/Subtype"): NameObject(kind),
+            NameObject("/Rect"): ArrayObject([FloatObject(v) for v in box]),
+            NameObject("/QuadPoints"): ArrayObject([FloatObject(v) for v in (x0, y1, x1, y1, x0, y0_, x1, y0_)]),
+            NameObject("/C"): ArrayObject([FloatObject(v) for v in color]),
+            NameObject("/F"): NumberObject(4), NameObject("/T"): TextStringObject("Reviewer"),
+            NameObject("/AP"): appearance(box, ops, blend)})
+        if contents:
+            a[NameObject("/Contents")] = TextStringObject(contents)
+        writer.add_annotation(page_number=0, annotation=a)
+
+    rgb = lambda col: " ".join(f"{v:g}" for v in col)
+    green, red, blue = (0.55, 0.9, 0.45), (0.85, 0.1, 0.1), (0.1, 0.3, 0.85)
+    b = span(0, "twelve percent")
+    mark("/Highlight", b, green, f"/M gs {rgb(green)} rg {b[0]:.2f} {b[1]:.2f} {b[2] - b[0]:.2f} {b[3] - b[1]:.2f} re f", "Which markets?", blend=True)
+    b = span(1, "flat")
+    mark("/Underline", b, red, f"{rgb(red)} RG 1 w {b[0]:.2f} {b[1] + 1.5:.2f} m {b[2]:.2f} {b[1] + 1.5:.2f} l S")
+    b = span(2, "stable exchange rates")
+    wave = " ".join(f"{b[0] + 2 * k:.2f} {b[1] + (2 if k % 2 else 0.5):.2f} l" for k in range(1, int((b[2] - b[0]) / 2) + 1))
+    mark("/Squiggly", b, blue, f"{rgb(blue)} RG 0.8 w {b[0]:.2f} {b[1] + 0.5:.2f} m {wave} S")
+    b = span(3, "pause")
+    mid = (b[1] + b[3]) / 2
+    mark("/StrikeOut", b, red, f"{rgb(red)} RG 1 w {b[0]:.2f} {mid:.2f} m {b[2]:.2f} {mid:.2f} l S")
+
+    # The free-text box as pypdf writes it (text style in /DS, background in
+    # /C), with a drawn appearance.
+    box = (340, h - 205, 530, h - 160)
+    note = FreeText(text="Check these figures with the finance team.", rect=box, font="Helvetica", font_size="11pt",
+                    font_color="1f3a93", border_color="1f3a93", background_color="fff7cc")
+    note[NameObject("/BS")] = DictionaryObject({NameObject("/W"): NumberObject(1)})
+    note[NameObject("/T")] = TextStringObject("Reviewer")
+    font = DictionaryObject({NameObject("/Type"): NameObject("/Font"), NameObject("/Subtype"): NameObject("/Type1"),
+                             NameObject("/BaseFont"): NameObject("/Helvetica"), NameObject("/Encoding"): NameObject("/WinAnsiEncoding")})
+    ap = DecodedStreamObject()
+    ap.set_data((f"1 0.969 0.8 rg 0.122 0.227 0.576 RG 1 w {box[0] + 0.5} {box[1] + 0.5} {box[2] - box[0] - 1} {box[3] - box[1] - 1} re B "
+                 f"BT /Helv 11 Tf 0.122 0.227 0.576 rg {box[0] + 4} {box[3] - 15} Td (Check these figures with the) Tj 0 -13 Td (finance team.) Tj ET").encode())
+    ap.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Form"),
+               NameObject("/BBox"): ArrayObject([FloatObject(v) for v in box]),
+               NameObject("/Resources"): DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/Helv"): writer._add_object(font)})})})
+    note[NameObject("/AP")] = DictionaryObject({NameObject("/N"): writer._add_object(ap)})
+    writer.add_annotation(page_number=0, annotation=note)
+    with open(path, "wb") as f:
+        writer.write(f)
+    os.remove(tmp)
+
+
 def scanned(src_pdf, path, workdir):
     if not shutil.which("pdftoppm"):
         print("pdftoppm not found; skipping scanned.pdf")
@@ -714,6 +808,7 @@ def main():
     structure(os.path.join(out, "structure.pdf"))
     tables(os.path.join(out, "tables.pdf"))
     annotated(os.path.join(out, "annotated.pdf"), out)
+    markup(os.path.join(out, "markup.pdf"), out)
     rtl_office(os.path.join(out, "rtl-office.pdf"), out)
     scanned(os.path.join(out, "typography.pdf"), os.path.join(out, "typography-scan.pdf"), out)
     signed(os.path.join(out, "signed.pdf"), out)

@@ -661,6 +661,43 @@ fn outline_links_toc_comments_forms_and_shapes() {
     assert!(doc.contains(r#"relativeHeight="2517"#));
 }
 
+/// The text of the runs whose properties contain `mark`.
+fn marked_text(doc: &str, mark: &str) -> String {
+    doc.split("<w:r>")
+        .filter(|r| r.split("</w:rPr>").next().is_some_and(|p| p.contains(mark)))
+        .map(text)
+        .collect()
+}
+
+#[test]
+fn review_marks_keep_colours_and_free_text_becomes_a_text_box() {
+    if !pdfium_available() {
+        return;
+    }
+    for mode in [LayoutMode::Flow, LayoutMode::Exact] {
+        let d = run("markup.pdf", mode);
+        let doc = &d.document;
+        // Each mark in its own colour, on its words only (not the space after them).
+        assert_eq!(marked_text(doc, r#"w:fill="8CE673""#), "twelve percent", "{mode:?}");
+        assert_eq!(marked_text(doc, r#"<w:u w:val="single" w:color="D91A1A"/>"#), "flat", "{mode:?}");
+        assert_eq!(marked_text(doc, r#"<w:u w:val="wave" w:color="1A4DD9"/>"#), "stable exchange rates", "{mode:?}");
+        assert_eq!(marked_text(doc, "<w:strike/>"), "pause", "{mode:?}");
+        // The highlight's note is a comment.
+        let comments = d.part("word/comments.xml");
+        assert!(comments.contains(r#"w:author="Reviewer""#) && comments.contains("Which markets?"), "{mode:?}");
+        assert_eq!(doc.matches("<w:commentReference").count(), 1, "{mode:?}");
+        // The free-text note is an editable text box with its fill, border and wrapping, not a picture.
+        assert_eq!(d.media, 0, "{mode:?}");
+        assert!(text(doc).contains("Check these figures with the finance team."), "{mode:?}");
+        assert!(doc.contains(r#"<a:solidFill><a:srgbClr val="FFF7CC"/></a:solidFill>"#), "{mode:?}");
+        assert!(doc.contains(r#"<a:ln w="12700"><a:solidFill><a:srgbClr val="1F3A93"/></a:solidFill></a:ln>"#), "{mode:?}");
+        assert!(doc.contains(r#"wrap="square""#), "{mode:?}");
+    }
+    let boxes = pdf2word_core::page_structure(&fixture("markup.pdf"), None, 0, None).unwrap();
+    assert!(boxes.iter().any(|b| b.kind == "textbox" && b.label == "Text box (a free-text annotation)"));
+    assert!(boxes.iter().any(|b| b.kind == "comment"));
+}
+
 #[test]
 fn ocr_straightens_turned_and_skewed_scans() {
     use pdf2word_core::model::RawPage;

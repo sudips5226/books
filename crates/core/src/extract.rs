@@ -170,6 +170,10 @@ pub struct ExtractOptions {
     pub max_image_px: u32,
     /// Rebuild simple vector figures as editable shapes (the rendering stays as fallback).
     pub vector_shapes: bool,
+    /// Annotation colours and free-text styles read from the file, per page
+    /// (see [`crate::annots::read_details`]); without them highlights are
+    /// yellow and free text stays a picture.
+    pub annotations: Option<std::sync::Arc<Vec<Vec<crate::annots::AnnotDetail>>>>,
 }
 
 impl Default for ExtractOptions {
@@ -180,6 +184,7 @@ impl Default for ExtractOptions {
             graphics_dpi: 150.0,
             max_image_px: 2400,
             vector_shapes: true,
+            annotations: None,
         }
     }
 }
@@ -476,7 +481,8 @@ pub fn extract_page(
     dedupe_fake_bold(&mut raw);
 
     // ---------------------------------------------------------------- annotations
-    let annotations = crate::annots::extract_annotations(page, &tf, &mut raw);
+    let details = opts.annotations.as_ref().and_then(|a| a.get(index)).map(|v| v.as_slice());
+    let annotations = crate::annots::extract_annotations(page, &tf, &mut raw, details);
 
     // ---------------------------------------------------------------- objects
     let mut paths: Vec<PathInfo> = Vec::new();

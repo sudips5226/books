@@ -174,6 +174,10 @@ pub struct TextStyle {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    /// Colour of the underline when it is not the text's (a reviewer's mark).
+    pub underline_color: Option<Rgb>,
+    /// A wavy underline (squiggly review mark).
+    pub underline_wavy: bool,
     pub strike: bool,
     pub small_caps: bool,
     pub color: Rgb,
@@ -203,6 +207,8 @@ impl Default for TextStyle {
             bold: false,
             italic: false,
             underline: false,
+            underline_color: None,
+            underline_wavy: false,
             strike: false,
             small_caps: false,
             color: Rgb::BLACK,
@@ -227,6 +233,8 @@ impl TextStyle {
             && self.bold == o.bold
             && self.italic == o.italic
             && self.underline == o.underline
+            && self.underline_color == o.underline_color
+            && self.underline_wavy == o.underline_wavy
             && self.strike == o.strike
             && self.small_caps == o.small_caps
             && self.color == o.color
@@ -391,6 +399,8 @@ pub struct RawPage {
     pub comments: Vec<RawComment>,
     /// Form fields; each one stands in the text as the character `CONTROL_BASE + index`.
     pub fields: Vec<FormControl>,
+    /// Free-text annotations, as editable text boxes.
+    pub annotation_boxes: Vec<TextBox>,
 }
 
 impl RawPage {
@@ -824,9 +834,9 @@ impl Block {
     }
 }
 
-/// Text that is not horizontal: rotated lines and vertical (East Asian) columns,
-/// written as a positioned text box.
-#[derive(Clone, Debug)]
+/// Text that is not horizontal (rotated lines and vertical East Asian
+/// columns) or a free-text annotation, written as a positioned text box.
+#[derive(Clone, Debug, Default)]
 pub struct TextBox {
     pub inlines: Vec<Inline>,
     /// Centre of the text on the page.
@@ -840,6 +850,16 @@ pub struct TextBox {
     pub rotation: f32,
     /// Vertical East Asian layout (characters upright, top to bottom).
     pub vertical: bool,
+    /// Background and border (width in points) of the box.
+    pub fill: Option<Rgb>,
+    pub border: Option<(Rgb, f32)>,
+    /// Lines wrap at the box's width, starting at the top, `inset` points
+    /// from its edges (otherwise one line centred in the box).
+    pub wrap: bool,
+    pub inset: f32,
+    pub align: Align,
+    /// A free-text annotation of the PDF.
+    pub annotation: bool,
 }
 
 /// A fully analysed page ready for serialisation.

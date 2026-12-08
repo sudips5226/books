@@ -23,7 +23,7 @@ layout and formatting of the original, including scanned pages through OCR.
 | Styles | **paragraph styles** built from the document: Normal from the body text, Heading 1–6, Caption, Footnote Text, TOC 1–3 and recurring formats; runs only carry what differs from their style, so restyling the document in Word works |
 | Structure | multi-column layouts (recursive XY-cut, reading order preserved); **Word lists** (bullets, numbers, letters, roman numerals, nested levels) instead of typed markers; **headers and footers** from repeated page tops/bottoms, with **PAGE/NUMPAGES fields**, a distinct first page, even/odd pages of two-sided layouts, roman-numbered front matter and chapter openings without header; **footnotes** whose markers appear in the text |
 | Navigation | the **PDF outline** sets heading levels and bookmarks (Word's navigation pane mirrors it); **links inside the document** become hyperlinks to bookmarks; **tables of contents** become TOC paragraphs with dot leaders, links to the headings and a TOC field Word can update |
-| Review & forms | sticky notes and commented markup become **Word comments** (author, date); highlight, underline and strike-out annotations format the text they cover; ink, shapes and stamps are kept as transparent pictures over the page; **form fields** (text, check boxes, radio buttons, lists) become **content controls** with their values |
+| Review & forms | sticky notes and commented markup become **Word comments** (author, date); highlight, underline, squiggly and strike-out annotations format the text they cover, in **their own colours** (highlights as shading, coloured and wavy underlines); **free-text notes become text boxes** with their font, colour, fill and border, editable in Word; callouts, ink, shapes and stamps are kept as transparent pictures over the page; **form fields** (text, check boxes, radio buttons, lists) become **content controls** with their values |
 | Scripts | **right-to-left** Hebrew and Arabic (visual → logical order, mirrored brackets, Arabic presentation forms normalised, bidi paragraphs and tables); **rotated text** and **vertical East Asian text** as positioned text boxes |
 | Equations | maths fonts (TeX, Cambria Math, STIX …) become **native Word equations (OMML)**: fractions, radicals, sums/integrals with limits, super/subscripts, inline and display; **matrices** and **case distinctions** become Word matrices inside growing delimiters, and the lines of an **aligned block** (`align`) one equation with the lines lined up at their relation signs |
 | Tables | ruled tables with merged cells (row/column spans), per-edge borders, cell shading; **booktabs tables** (horizontal rules only); whitespace-aligned tables (invoices, statements) with per-column alignment; a distinct first row repeats as **header row** on every page |
@@ -797,12 +797,15 @@ table joining and the DOCX writer. Integration tests
 `pdflatex tools/math-fixture.tex`, and `cff.pdf` (two lines in Inter set as OpenType CFF and
 bare CID-keyed CFF) from `cargo run -p pdf2word-core --example make_cff_fixture`, and
 `aligned.pdf` (math.pdf's page with an `align` block added in its own fonts) from
-`cargo run -p pdf2word-core --example make_align_fixture`. The integration tests check:
+`cargo run -p pdf2word-core --example make_align_fixture`. `markup.pdf` (coloured highlight,
+underline, squiggly and strike-out marks and a free-text note) comes from `make_test_pdfs.py`. The integration tests check:
 
 * headings, merged cells, formatting, links, lists, reading order, alignment;
 * headers/footers with page fields and a blank first page, nested Word lists, footnotes, paragraph styles;
 * booktabs tables, repeated header rows, and continuous mode joining pages, columns and tables;
 * outline headings and bookmarks, the TOC field and links, comments, highlights, content controls, editable chart shapes;
+* review marks in their colours on their words only (a green highlight, a red underline, a blue wavy
+  underline, a strike-out) and a free-text note as a text box with its fill and border, in flow and exact mode;
 * exact-mode frames and page selection;
 * width compensation for condensed and letter-spaced text;
 * the embedded font: it must parse, carry the right family name and map every character;
@@ -882,8 +885,8 @@ python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pill
 python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
 ```
 
-Nineteen scenes open a fixture in the app off screen, run one of its demos
-(opening a PDF, the detected structure of a page of equations, a LaTeX paper converted with its Type 1 fonts embedded, editing a line, find and replace, a paragraph flowing around
+Twenty scenes open a fixture in the app off screen, run one of its demos
+(opening a PDF, the detected structure of a page of equations and of a page of review marks, a LaTeX paper converted with its Type 1 fonts embedded, editing a line, find and replace, a paragraph flowing around
 a table on to the next page, comments, headers and a
 watermark, a shape, the accessibility panel, a file made PDF/UA-1, form fields placed, a file made smaller, a file signed, comparing, a scan made
 searchable and searched, a line of a scan rewritten, words of a scan
@@ -1015,9 +1018,10 @@ picture.
   not apply to them.
 * **Figures** become editable shapes only when they consist of paths and
   horizontal labels (no images, shadings or rotated text); clipping is ignored.
-* **Annotations.** Highlight colours are not read (Word's yellow is used);
-  free-text annotations are kept as pictures, not editable text. Footnotes
-  are not detected in exact mode (frames cannot hold them).
+* **Annotations.** Strike-out colours are not kept (Word strikes in the text
+  colour); free-text callouts are kept as pictures, with their arrows. Some
+  viewers (LibreOffice among them) draw every underline in the text colour.
+  Footnotes are not detected in exact mode (frames cannot hold them).
 * **OCR** classifies fonts as serif, sans or monospace only, not by name.
   Very short words inherit bold or italic from their line. Automatic language
   detection chooses among the installed languages only.

@@ -247,7 +247,15 @@ impl Writer {
             let _ = write!(r, r#"<w:sz w:val="{hp}"/><w:szCs w:val="{hp}"/>"#);
         }
         if st.underline {
-            r.push_str(r#"<w:u w:val="single"/>"#);
+            let val = if st.underline_wavy { "wave" } else { "single" };
+            match st.underline_color {
+                Some(c) => {
+                    let _ = write!(r, r#"<w:u w:val="{val}" w:color="{}"/>"#, c.hex());
+                }
+                None => {
+                    let _ = write!(r, r#"<w:u w:val="{val}"/>"#);
+                }
+            }
         }
         if let Some(h) = st.highlight {
             let _ = write!(r, r#"<w:shd w:val="clear" w:color="auto" w:fill="{}"/>"#, h.hex());
@@ -849,9 +857,17 @@ impl Writer {
         self.next_drawing += 1;
         let (w, h) = (tb.width.max(1.0), tb.height.max(1.0));
         let (cx, cy) = (emu(w), emu(h));
-        let mut content = String::from(
-            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr>"#,
-        );
+        let jc = if !tb.wrap {
+            "center"
+        } else {
+            match tb.align {
+                Align::Center => "center",
+                Align::Right => "right",
+                Align::Justify => "both",
+                _ => "left",
+            }
+        };
+        let mut content = format!(r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="{jc}"/></w:pPr>"#);
         let normal = self.styles.get("Normal").cloned();
         let saved = std::mem::replace(&mut self.base, normal);
         self.inlines(&mut content, &tb.inlines);
@@ -871,11 +887,22 @@ impl Writer {
             ("horz", (r * 60000.0).round() as i64, w, h, cx, cy)
         };
         format!(
-            r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{rh}" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>{x}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="{vrel}"><wp:posOffset>{y}</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{id}" name="Text Box {id}"/><wp:cNvGraphicFramePr/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm rot="{rot}"><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></wps:spPr><wps:txbx><w:txbxContent>{content}</w:txbxContent></wps:txbx><wps:bodyPr rot="0" vert="{vert}" wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="ctr" anchorCtr="0"><a:noAutofit/></wps:bodyPr></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice></mc:AlternateContent></w:r>"#,
+            r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{rh}" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>{x}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="{vrel}"><wp:posOffset>{y}</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{id}" name="Text Box {id}"/><wp:cNvGraphicFramePr/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm rot="{rot}"><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{fill}{line}</wps:spPr><wps:txbx><w:txbxContent>{content}</w:txbxContent></wps:txbx><wps:bodyPr rot="0" vert="{vert}" wrap="{wrap}" lIns="{ins}" tIns="{ins}" rIns="{ins}" bIns="{ins}" anchor="{anchor}" anchorCtr="0"><a:noAutofit/></wps:bodyPr></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice></mc:AlternateContent></w:r>"#,
             rh = 251660000 + id,
             x = emu(tb.cx - w / 2.0),
             y = emu(dy.map(|d| d + (tb.height.max(tb.width) - h) / 2.0).unwrap_or(tb.cy - h / 2.0)),
             vrel = if dy.is_some() { "paragraph" } else { "page" },
+            fill = match tb.fill {
+                Some(c) => format!(r#"<a:solidFill><a:srgbClr val="{}"/></a:solidFill>"#, c.hex()),
+                None => "<a:noFill/>".into(),
+            },
+            line = match tb.border {
+                Some((c, w)) => format!(r#"<a:ln w="{}"><a:solidFill><a:srgbClr val="{}"/></a:solidFill></a:ln>"#, emu(w), c.hex()),
+                None => "<a:ln><a:noFill/></a:ln>".into(),
+            },
+            wrap = if tb.wrap { "square" } else { "none" },
+            ins = emu(tb.inset),
+            anchor = if tb.wrap { "t" } else { "ctr" },
         )
     }
 
