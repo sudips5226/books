@@ -61,6 +61,10 @@ pub enum Severity {
 #[derive(Clone, Debug)]
 pub struct AccessIssue {
     pub severity: Severity,
+    /// What kind of problem it is: "tagged", "marked", "title",
+    /// "display-title", "lang", "alt", "heading", "table-header",
+    /// "untagged", "tab-order" or "link-untagged".
+    pub code: &'static str,
     pub message: String,
     pub page: Option<usize>,
     /// The element it is about ([`StructElem::id`]).
@@ -129,15 +133,15 @@ pub enum AccessChange {
 }
 
 /// A structure element as walked: object, parent, depth, kids, content.
-struct Node {
-    obj: ObjectId,
-    parent: Option<usize>,
+pub(super) struct Node {
+    pub(super) obj: ObjectId,
+    pub(super) parent: Option<usize>,
     depth: usize,
-    children: Vec<usize>,
+    pub(super) children: Vec<usize>,
     /// Marked content (page, form XObject it is in, id) and annotations
     /// (page, object) it holds directly.
     mcids: Vec<(usize, Option<ObjectId>, i64)>,
-    objrs: Vec<(usize, ObjectId)>,
+    pub(super) objrs: Vec<(usize, ObjectId)>,
 }
 
 fn page_index(doc: &lopdf::Document) -> HashMap<ObjectId, usize> {
@@ -145,7 +149,7 @@ fn page_index(doc: &lopdf::Document) -> HashMap<ObjectId, usize> {
 }
 
 /// An array's items, or the object itself.
-fn as_list(doc: &lopdf::Document, o: &Object) -> Vec<Object> {
+pub(super) fn as_list(doc: &lopdf::Document, o: &Object) -> Vec<Object> {
     match deref(doc, o) {
         Object::Array(a) => a.clone(),
         _ => vec![o.clone()],
@@ -153,7 +157,7 @@ fn as_list(doc: &lopdf::Document, o: &Object) -> Vec<Object> {
 }
 
 /// The structure elements in document order.
-fn walk_tree(doc: &lopdf::Document) -> Vec<Node> {
+pub(super) fn walk_tree(doc: &lopdf::Document) -> Vec<Node> {
     let mut out = Vec::new();
     let Some(root) = tags::struct_root_id(doc) else { return out };
     let pages = page_index(doc);
@@ -329,14 +333,14 @@ fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [x0, y0, x1 - x0, y1 - y0]
 }
 
-fn text_of(doc: &lopdf::Document, d: &Dictionary, key: &[u8]) -> Option<String> {
+pub(super) fn text_of(doc: &lopdf::Document, d: &Dictionary, key: &[u8]) -> Option<String> {
     match d.get(key).ok().map(|o| deref(doc, o)) {
         Some(Object::String(b, _)) => Some(decode_text(b)),
         _ => None,
     }
 }
 
-fn info_title(doc: &lopdf::Document) -> String {
+pub(super) fn info_title(doc: &lopdf::Document) -> String {
     let info = doc.trailer.get(b"Info").ok().map(|o| deref(doc, o)).and_then(|o| o.as_dict().ok());
     info.and_then(|d| text_of(doc, d, b"Title")).map(|t| t.trim().to_string()).unwrap_or_default()
 }
@@ -419,31 +423,31 @@ pub fn accessibility(input: &Path, password: Option<&str>, pdfium_path: Option<&
     }
 
     let mut issues = Vec::new();
-    let mut issue = |severity, message: String, page, elem| issues.push(AccessIssue { severity, message, page, elem });
+    let mut issue = |severity, code, message: String, page, elem| issues.push(AccessIssue { severity, code, message, page, elem });
     if !tagged {
-        issue(Severity::Error, "The document is not tagged: screen readers cannot tell headings, paragraphs, lists, tables and pictures apart, nor the order to read them in".into(), None, None);
+        issue(Severity::Error, "tagged", "The document is not tagged: screen readers cannot tell headings, paragraphs, lists, tables and pictures apart, nor the order to read them in".into(), None, None);
     } else if !marked {
-        issue(Severity::Warning, "The document does not say that it is tagged (MarkInfo)".into(), None, None);
+        issue(Severity::Warning, "marked", "The document does not say that it is tagged (MarkInfo)".into(), None, None);
     }
     if title.is_empty() {
-        issue(Severity::Error, "The document has no title".into(), None, None);
+        issue(Severity::Error, "title", "The document has no title".into(), None, None);
     } else if !display_title {
-        issue(Severity::Warning, "Viewers show the file name instead of the title".into(), None, None);
+        issue(Severity::Warning, "display-title", "Viewers show the file name instead of the title".into(), None, None);
     }
     if lang.is_empty() {
-        issue(Severity::Error, "No language is set, so screen readers may read the text with the wrong voice".into(), None, None);
+        issue(Severity::Error, "lang", "No language is set, so screen readers may read the text with the wrong voice".into(), None, None);
     }
     for e in &elements {
         if matches!(e.role.as_str(), "Figure" | "Formula") && e.alt.as_deref().unwrap_or("").trim().is_empty() && e.actual_text.as_deref().unwrap_or("").trim().is_empty() {
             let what = if e.role == "Figure" { "A picture" } else { "A formula" };
-            issue(Severity::Error, format!("{what} has no alternative text"), e.page(), Some(e.id));
+            issue(Severity::Error, "alt", format!("{what} has no alternative text"), e.page(), Some(e.id));
         }
     }
     let mut last = 1;
     for e in &elements {
         let Some(level) = e.role.strip_prefix('H').and_then(|n| n.parse::<usize>().ok()) else { continue };
         if level > last + 1 {
-            issue(Severity::Warning, format!("Heading level skipped: H{level} after H{last}"), e.page(), Some(e.id));
+            issue(Severity::Warning, "heading", format!("Heading level skipped: H{level} after H{last}"), e.page(), Some(e.id));
         }
         last = level;
     }
@@ -455,23 +459,23 @@ pub fn accessibility(input: &Path, password: Option<&str>, pdfium_path: Option<&
             stack.extend(nodes[k].children.iter().copied());
         }
         if !has_th {
-            issue(Severity::Warning, "A table has no header cells (TH)".into(), e.page(), Some(e.id));
+            issue(Severity::Warning, "table-header", "A table has no header cells (TH)".into(), e.page(), Some(e.id));
         }
     }
     let tagged_annots: HashSet<ObjectId> = nodes.iter().flat_map(|n| n.objrs.iter().map(|o| o.1)).collect();
     for (p, &page_id) in s.page_ids.iter().enumerate() {
         if untagged[p] > 0 {
-            issue(Severity::Warning, format!("{} line{} of text {} not in the tags", untagged[p], if untagged[p] == 1 { "" } else { "s" }, if untagged[p] == 1 { "is" } else { "are" }), Some(p), None);
+            issue(Severity::Warning, "untagged", format!("{} line{} of text {} not in the tags", untagged[p], if untagged[p] == 1 { "" } else { "s" }, if untagged[p] == 1 { "is" } else { "are" }), Some(p), None);
         }
         let Ok(pd) = doc.get_dictionary(page_id) else { continue };
         let annots: Vec<ObjectId> = pd.get(b"Annots").ok().map(|o| as_list(&doc, o)).unwrap_or_default().iter().filter_map(|o| o.as_reference().ok()).collect();
         let is_link = |id: &ObjectId| doc.get_dictionary(*id).ok().and_then(|d| d.get(b"Subtype").ok()).and_then(|o| o.as_name().ok()) == Some(b"Link".as_slice());
         if tagged && !annots.is_empty() && pd.get(b"Tabs").ok().and_then(|o| o.as_name().ok()) != Some(b"S") {
-            issue(Severity::Warning, "The tab order does not follow the tags".into(), Some(p), None);
+            issue(Severity::Warning, "tab-order", "The tab order does not follow the tags".into(), Some(p), None);
         }
         let bare = annots.iter().filter(|id| is_link(id) && !tagged_annots.contains(id)).count();
         if tagged && bare > 0 {
-            issue(Severity::Warning, format!("{bare} link{} not in the tags", if bare == 1 { " is" } else { "s are" }), Some(p), None);
+            issue(Severity::Warning, "link-untagged", format!("{bare} link{} not in the tags", if bare == 1 { " is" } else { "s are" }), Some(p), None);
         }
     }
     Ok(AccessInfo { pages, tagged, title, display_title, lang, elements, issues })
@@ -546,14 +550,14 @@ fn set_xmp_title(doc: &mut lopdf::Document, title: &str) {
 }
 
 /// The catalog's viewer preferences, made inline.
-fn set_display_title(doc: &mut lopdf::Document) -> anyhow::Result<()> {
+pub(super) fn set_display_title(doc: &mut lopdf::Document) -> anyhow::Result<()> {
     let mut prefs = doc.catalog()?.get(b"ViewerPreferences").ok().map(|o| deref(doc, o)).and_then(|o| o.as_dict().ok()).cloned().unwrap_or_default();
     prefs.set("DisplayDocTitle", true);
     doc.catalog_mut()?.set("ViewerPreferences", prefs);
     Ok(())
 }
 
-fn set_title(doc: &mut lopdf::Document, title: &str) -> anyhow::Result<()> {
+pub(super) fn set_title(doc: &mut lopdf::Document, title: &str) -> anyhow::Result<()> {
     let info = match doc.trailer.get(b"Info").ok().and_then(|o| o.as_reference().ok()) {
         Some(id) => id,
         None => {

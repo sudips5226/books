@@ -1025,6 +1025,186 @@ pub(crate) fn embed_fallback(doc: &mut lopdf::Document, fb: &mut Fallback) -> an
     Ok(())
 }
 
+/// Embeds a font program for simple font `id` (Type 1 or TrueType without
+/// one, such as the standard Helvetica, Times and Courier): an installed
+/// font with the same letter widths where there is one (Liberation Sans for
+/// Helvetica …), else the one most like it. The font becomes a Type0 font
+/// in place, with a one-byte CMap, so the page content and its character
+/// codes stay as they are; the widths the text was laid out with are kept,
+/// and a ToUnicode map is added if it had none. Returns the family embedded.
+pub(crate) fn embed_simple_font(doc: &mut lopdf::Document, id: ObjectId) -> anyhow::Result<String> {
+    let dict = doc.get_dictionary(id)?.clone();
+    let meta = font_meta(doc, (id, Vec::new()), Some(id), &dict);
+    if !meta.simple || meta.subtype == b"Type3" || meta.embedded {
+        anyhow::bail!("{} is not a simple font without a program", meta.base);
+    }
+    let lower = meta.base.to_ascii_lowercase();
+    if lower.starts_with("symbol") || lower.starts_with("zapfdingbats") || (meta.symbolic && !dict.has(b"Encoding")) {
+        anyhow::bail!("no installed font has the symbols of {}", meta.base);
+    }
+    let enc = dict.get_font_encoding(doc).map_err(|e| anyhow!("the encoding of {} cannot be read ({e})", meta.base))?;
+    let chars: Vec<(u8, char)> = (0u8..=255)
+        .filter_map(|c| {
+            let s = enc.bytes_to_string(&[c]).ok()?;
+            let mut it = s.chars();
+            let ch = it.next()?;
+            (it.next().is_none() && !ch.is_control() && ch != '\u{fffd}').then_some((c, ch))
+        })
+        .collect();
+    drop(enc);
+    let text: String = chars.iter().map(|c| c.1).filter(|c| !c.is_whitespace()).collect();
+    let fd = dict.get(b"FontDescriptor").ok().and_then(|o| deref(doc, o).as_dict().ok()).cloned();
+    let flags = fd.as_ref().and_then(|f| f.get(b"Flags").ok()).and_then(|o| obj_num(doc, o)).unwrap_or(0.0) as i64;
+    let serif = flags & 2 != 0 || lower.contains("times") || lower.contains("serif") && !lower.contains("sans");
+    let mono = flags & 1 != 0 || lower.contains("courier") || lower.contains("mono");
+    // The font with the same widths first, if it has every letter.
+    // Else one that has them all, else the first (letters no installed font
+    // has are left blank).
+    let alike = fallback_font(&meta.family, &meta.base, meta.bold, meta.italic, serif, mono, "", None);
+    let pick = match alike {
+        Some(a) if a.1.covers(&text) => Some(a),
+        a => fallback_font(&meta.family, &meta.base, meta.bold, meta.italic, serif, mono, &text, None).or(a),
+    };
+    let (family, font) = pick.ok_or_else(|| anyhow!("no installed font can stand in for {}", meta.base))?;
+    let face = font.face().ok_or_else(|| anyhow!("unreadable font {family}"))?;
+    let mut remapper = subsetter::GlyphRemapper::new();
+    let glyphs: Vec<(u8, char, u16)> = chars.iter().map(|&(c, ch)| (c, ch, face.glyph_index(ch).map(|g| g.0).unwrap_or(0))).collect();
+    for g in &glyphs {
+        remapper.remap(g.2);
+    }
+    let data = subsetter::subset(font.bytes(), font.face_index(), &remapper).map_err(|e| anyhow!("could not subset {family}: {e}"))?;
+    let upem = face.units_per_em() as f64;
+    let scale = |v: f64| (v * 1000.0 / upem).round() as i64;
+    // Widths by CID (the glyph's number in the subset): those the text was laid out with.
+    let mut widths: BTreeMap<u16, i64> = BTreeMap::new();
+    let mut cids = Vec::new();
+    for &(code, _, g) in &glyphs {
+        let cid = remapper.get(g).unwrap_or(0);
+        cids.push((code, cid));
+        let w = match meta.widths.get(&(code as u32)) {
+            Some(w) if meta.has_widths => (w * 1000.0).round() as i64,
+            _ => scale(face.glyph_hor_advance(ttf_parser::GlyphId(g)).unwrap_or(0) as f64),
+        };
+        widths.entry(cid).or_insert(w);
+    }
+    let psname = ps_name(&face);
+    let base = format!("{}+{psname}", subset_tag(&format!("{}{}{}", meta.base, psname, id.0)));
+    let cff = face.tables().cff.is_some();
+    let file = if cff {
+        let sub = ttf_parser::RawFace::parse(&data, 0).map_err(|_| anyhow!("bad subset"))?;
+        let table = sub.table(ttf_parser::Tag::from_bytes(b"CFF ")).ok_or_else(|| anyhow!("subset without CFF table"))?.to_vec();
+        let mut d = Dictionary::new();
+        d.set("Subtype", Object::Name(b"CIDFontType0C".to_vec()));
+        Stream::new(d, table)
+    } else {
+        let mut d = Dictionary::new();
+        d.set("Length1", data.len() as i64);
+        Stream::new(d, data)
+    };
+    let mut file = file;
+    let _ = file.compress();
+    let file_id = doc.add_object(file);
+    let info = || {
+        let mut i = Dictionary::new();
+        i.set("Registry", Object::string_literal("Adobe"));
+        i.set("Ordering", Object::string_literal("Identity"));
+        i.set("Supplement", 0i64);
+        i
+    };
+    // The CMap: each one-byte code to its glyph's CID.
+    let cmap_name = format!("P2W-{}-H", subset_tag(&base));
+    let mut cmap = format!(
+        "%!PS-Adobe-3.0 Resource-CMap\n/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> def\n\
+         /CMapName /{cmap_name} def\n/CMapType 1 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+    );
+    for chunk in cids.chunks(100) {
+        cmap.push_str(&format!("{} begincidchar\n", chunk.len()));
+        for (code, cid) in chunk {
+            cmap.push_str(&format!("<{code:02X}> {cid}\n"));
+        }
+        cmap.push_str("endcidchar\n");
+    }
+    cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    let mut cd = Dictionary::new();
+    cd.set("Type", Object::Name(b"CMap".to_vec()));
+    cd.set("CMapName", Object::Name(cmap_name.into_bytes()));
+    cd.set("CIDSystemInfo", info());
+    cd.set("WMode", 0i64);
+    let mut cmap = Stream::new(cd, cmap.into_bytes());
+    let _ = cmap.compress();
+    let cmap_id = doc.add_object(cmap);
+
+    let bbox = face.global_bounding_box();
+    let mut fflags = 4i64;
+    if mono || face.is_monospaced() {
+        fflags |= 1;
+    }
+    if serif {
+        fflags |= 2;
+    }
+    if meta.italic || face.is_italic() {
+        fflags |= 64;
+    }
+    let mut nfd = Dictionary::new();
+    nfd.set("Type", Object::Name(b"FontDescriptor".to_vec()));
+    nfd.set("FontName", Object::Name(base.clone().into_bytes()));
+    nfd.set("Flags", fflags);
+    nfd.set("FontBBox", Object::Array([bbox.x_min, bbox.y_min, bbox.x_max, bbox.y_max].iter().map(|v| Object::Integer(scale(*v as f64))).collect()));
+    nfd.set("ItalicAngle", Object::Real(face.italic_angle()));
+    nfd.set("Ascent", scale(face.ascender() as f64));
+    nfd.set("Descent", scale(face.descender() as f64));
+    nfd.set("CapHeight", scale(face.capital_height().unwrap_or(face.ascender()) as f64));
+    nfd.set("StemV", if face.is_bold() || meta.bold { 140i64 } else { 80i64 });
+    nfd.set(if cff { "FontFile3" } else { "FontFile2" }, file_id);
+    let fd_id = doc.add_object(nfd);
+    let mut w = Vec::new();
+    for (cid, v) in &widths {
+        w.push(Object::Integer(*cid as i64));
+        w.push(Object::Array(vec![Object::Integer(*v)]));
+    }
+    let mut cid = Dictionary::new();
+    cid.set("Type", Object::Name(b"Font".to_vec()));
+    cid.set("Subtype", Object::Name(if cff { b"CIDFontType0".to_vec() } else { b"CIDFontType2".to_vec() }));
+    cid.set("BaseFont", Object::Name(base.clone().into_bytes()));
+    cid.set("CIDSystemInfo", info());
+    cid.set("FontDescriptor", fd_id);
+    if !cff {
+        cid.set("CIDToGIDMap", Object::Name(b"Identity".to_vec()));
+    }
+    cid.set("DW", scale(face.glyph_hor_advance(ttf_parser::GlyphId(0)).unwrap_or(0) as f64));
+    cid.set("W", Object::Array(w));
+    let cid_id = doc.add_object(cid);
+    let mut t0 = Dictionary::new();
+    t0.set("Type", Object::Name(b"Font".to_vec()));
+    t0.set("Subtype", Object::Name(b"Type0".to_vec()));
+    t0.set("BaseFont", Object::Name(base.into_bytes()));
+    t0.set("Encoding", cmap_id);
+    t0.set("DescendantFonts", Object::Array(vec![Object::Reference(cid_id)]));
+    match dict.get(b"ToUnicode") {
+        Ok(tu) => t0.set("ToUnicode", tu.clone()),
+        Err(_) => {
+            let mut tu = String::from(
+                "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+                 /CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n",
+            );
+            for chunk in chars.chunks(100) {
+                tu.push_str(&format!("{} beginbfchar\n", chunk.len()));
+                for (code, ch) in chunk {
+                    let hex: String = ch.encode_utf16(&mut [0; 2]).iter().map(|u| format!("{u:04X}")).collect();
+                    tu.push_str(&format!("<{code:02X}> <{hex}>\n"));
+                }
+                tu.push_str("endbfchar\n");
+            }
+            tu.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+            let mut tu = Stream::new(Dictionary::new(), tu.into_bytes());
+            let _ = tu.compress();
+            t0.set("ToUnicode", doc.add_object(tu));
+        }
+    }
+    doc.objects.insert(id, Object::Dictionary(t0));
+    Ok(family)
+}
+
 /// Adds widths and ToUnicode entries for glyphs of the PDF's own fonts that
 /// edited text uses for the first time.
 pub(crate) fn apply_additions(doc: &mut lopdf::Document, additions: &HashMap<ObjectId, Additions>) -> anyhow::Result<()> {

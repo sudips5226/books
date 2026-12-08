@@ -309,6 +309,10 @@ An untagged file can be tagged with **Add tags**: headings by size,
 paragraphs, lists, tables with header rows, pictures and charts as
 figures, captions, links, and page numbers, running headers and decoration
 as artifacts. The page itself does not change.
+Ticking **PDF/UA-1** lists the problems against PDF/UA-1, the standard for
+accessible PDF, with the ones the app fixes itself marked, and its line
+says whether the file passes and is marked. Once only those are left,
+**Make PDF/UA** fixes them and marks the file as PDF/UA-1 (a new version).
 When the open file has scanned pages, **Make searchable** (in the toolbar)
 recognises them and puts their text over the scan as an invisible layer:
 the pages look exactly the same, but their text can be found, selected and
@@ -454,6 +458,32 @@ start and end of the line are kept as they were too.
   become artifacts, so no text is left out of the tags (on the corpus, the
   untagged runs of tam-review, tracemonkey and geotopo-book went from 993,
   205 and 79 to none).
+* **PDF/UA.** `check_pdfua()` checks a PDF against the requirements of
+  PDF/UA-1 (ISO 14289-1) that a program can test: those of
+  `accessibility()` (as errors where PDF/UA requires them: the tagged mark,
+  the title shown by viewers, untagged text, skipped heading levels, the tab
+  order), the XMP metadata with its title, standard structure types or a
+  role map to them (and standard types not remapped), lists and tables
+  nested as they should be, notes with an ID, every visible annotation in
+  the tags under Link, Form or Annot with a description, form fields with a
+  name for screen readers (TU), embedded fonts whose text maps to Unicode,
+  encryption that lets assistive technology read the text, named layer
+  configurations and attached files with both names. Each problem says
+  whether `mark_pdfua()` fixes it. `mark_pdfua()` sets the marks and
+  settings, the tab order, note IDs, layer and file names, writes the
+  metadata (with a PDF/A extension schema for the identification when the
+  file is PDF/A), embeds fonts that were not, and writes the file with
+  `pdfuaid:part` 1 only if it then passes. A font without a program
+  (Helvetica, Times and Courier are rarely embedded) gets an installed font
+  with the same letter widths (Liberation Sans, Serif and Mono), as a
+  subset of the letters its encoding has: it becomes a Type 0 font with a
+  one-byte CMap in place, so the page content keeps its character codes and
+  the widths it was laid out with, and every line stays where it was. Symbol
+  and Dingbats fonts are left to the user. What only a person can judge
+  (the reading order, whether alternative text says what a picture shows,
+  whether a tag says what its content is, colour contrast) is not checked,
+  and the report says so. The fixtures were not checked with an outside
+  validator such as veraPDF.
 * **Headers, footers and watermarks.** `page_mark_edits()` turns a
   `PageMarks` (three header and three footer texts with `{page}`, `{pages}`,
   `{bates}`, `{date}` and `{file}`, the pages, the first number, `Bates`
@@ -598,6 +628,8 @@ pdf2word --compare old.pdf new.pdf          # what changed, page by page
 pdf2word --compare old.pdf new.pdf -o marked.pdf   # …and a copy with the changes as comments
 pdf2word in.pdf --accessibility             # problems a screen reader would meet
 pdf2word in.pdf --auto-tag --title "Report" --doc-lang en-US   # tag it (in-tagged.pdf)
+pdf2word in.pdf --pdfua-check               # against PDF/UA-1, and what --pdfua would fix
+pdf2word in.pdf --auto-tag --title "Report" --doc-lang en-US --alt "1=Logo" --pdfua   # marked PDF/UA-1 (in-ua.pdf)
 pdf2word scan.pdf --searchable              # invisible OCR text over the scan (scan-searchable.pdf)
 pdf2word scan.pdf --replace "2025=2026"     # rewrites the words in the scanned picture
 ```
@@ -618,7 +650,11 @@ regular expression (NEW can use its groups as `$1`), `--check` compares the
 pages before and after each edit, and `--keep-history`
 writes an incremental update instead of a compacted file. `--auto-tag`
 tags an untagged PDF (default `<input>-tagged.pdf`); `--title` and
-`--doc-lang` set its title and language, with or without `--auto-tag`.
+`--doc-lang` set its title and language, with or without `--auto-tag`,
+and `--alt N=TEXT` the alternative text of picture N (in the order
+`--accessibility` lists them). `--pdfua` then makes it a PDF/UA-1 file
+(default `<input>-ua.pdf`); it fails, listing what is left, when something
+needs a person. `--pdfua-check` fails when a file does not pass.
 `--searchable` gives the scanned pages an invisible text layer (default
 `<input>-searchable.pdf`), using `--lang`, `--ocr-dpi`, `--pages`,
 `--tessdata`, `--no-straighten` and `--threads`.
@@ -663,7 +699,10 @@ table joining and the DOCX writer. Integration tests
 * OCR: table rulings from pixels, bold/italic/font class, a sideways and skewed scan
   turned upright, parallel OCR with automatic language, and a signed letter
   (`signed.pdf`) whose signature, margin note and stamp stay pictures;
-* edits on a 1-bit CCITT scan (`scanned-bw.pdf`) keep the picture at its stored size.
+* edits on a 1-bit CCITT scan (`scanned-bw.pdf`) keep the picture at its stored size;
+* PDF/UA: the report is tagged, titled and its pictures described, then marked
+  PDF/UA-1 with its fonts embedded and every line where it was; a tag that is
+  not standard, a remapped standard tag and a list item outside a list are found.
 
 Without PDFium (or Tesseract language data), those tests are skipped.
 
@@ -678,8 +717,9 @@ would (flipped bytes, cuts, odd numbers and names, references pointed at
 missing objects or at themselves, changed content-stream operators; half
 the cases work on a decompressed copy, whose content streams are text) and
 runs the library on it: information, text, links, comments, form fields,
-accessibility, search, a replacement and compaction, and in thorough cases
-also conversion, the edit trials, tagging and comparing. The test suite
+accessibility and the PDF/UA check, search, a replacement and compaction,
+and in thorough cases also conversion, the edit trials, tagging, marking
+PDF/UA and comparing. The test suite
 runs 96 fixed cases (`tests/robustness.rs`); for longer runs:
 
 ```sh
@@ -701,9 +741,9 @@ python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pill
 python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
 ```
 
-Twelve scenes open a fixture in the app off screen, run one of its demos
+Thirteen scenes open a fixture in the app off screen, run one of its demos
 (opening a PDF, editing a line, find and replace, comments, headers and a
-watermark, a shape, the accessibility panel, comparing, a scan made
+watermark, a shape, the accessibility panel, a file made PDF/UA-1, comparing, a scan made
 searchable and searched, a line of a scan rewritten, words of a scan
 replaced in their own bold, italic and colour, a line of a signed letter
 edited) and compare the

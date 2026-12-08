@@ -2766,3 +2766,100 @@ fn black_and_white_scans_keep_their_picture() {
     assert!(sizes.contains(&(1654, 2339)), "{sizes:?}");
     assert!(changed_outside(&input, &out, [0.0, 0.0, 1.0, 0.2], 60) < 0.002);
 }
+
+#[test]
+fn pdf_ua_check_and_marking() {
+    use pdf2word_core::edit::{accessibility, apply_access, auto_tag, check_pdfua, mark_pdfua, AccessChange, Severity};
+    if !pdfium_available() {
+        return;
+    }
+    let input = fixture("report.pdf");
+    let codes = |r: &pdf2word_core::edit::UaReport| r.issues.iter().filter(|i| i.severity == Severity::Error).map(|i| i.code).collect::<Vec<_>>();
+    let before = check_pdfua(&input, None, None).unwrap();
+    assert!(!before.passes() && !before.claimed);
+    let c = codes(&before);
+    for want in ["tagged", "lang", "metadata", "font-embedded", "annot-tagged", "annot-alt"] {
+        assert!(c.contains(&want), "{want}: {}", before.report());
+    }
+    assert!(before.issues.iter().any(|i| i.code == "font-embedded" && i.fixable && i.message.contains("Helvetica")));
+    // Untagged: nothing is marked or written.
+    let out = tmp("ua.pdf");
+    let r = mark_pdfua(&input, None, &out, None).unwrap();
+    assert!(!r.passes() && !out.exists());
+
+    // Tagged, with a title and a language: only the pictures need a person.
+    let tagged = tmp("ua-tagged.pdf");
+    auto_tag(&input, None, Some("en-GB"), &tagged, None).unwrap();
+    let titled = tmp("ua-titled.pdf");
+    apply_access(&tagged, None, &[AccessChange::Title("Quarterly Business Report".into())], &titled).unwrap();
+    let r = mark_pdfua(&titled, None, &out, None).unwrap();
+    assert_eq!(codes(&r), vec!["alt", "alt"], "{}", r.report());
+    assert!(!r.claimed && !out.exists());
+    assert!(r.fixed.iter().any(|f| f.contains("Helvetica (Liberation Sans)")), "{:?}", r.fixed);
+
+    // Described: marked as PDF/UA-1, and the pages look as they did.
+    let info = accessibility(&titled, None, None).unwrap();
+    let alts: Vec<AccessChange> = info.elements.iter().filter(|e| e.role == "Figure").map(|e| AccessChange::Alt { elem: e.id, text: "A chart".into() }).collect();
+    let described = tmp("ua-described.pdf");
+    apply_access(&titled, None, &alts, &described).unwrap();
+    let r = mark_pdfua(&described, None, &out, None).unwrap();
+    assert!(r.passes() && r.claimed, "{}", r.report());
+    let after = check_pdfua(&out, None, None).unwrap();
+    assert!(after.passes() && after.claimed, "{}", after.report());
+    // The embedded fonts have the widths of the ones PDFium drew before:
+    // every line keeps its text and place (the pixels differ only in how the
+    // letters' edges are smoothed).
+    for page in 0..2 {
+        let (a, b) = (page_text(&input, None, page, None).unwrap(), page_text(&out, None, page, None).unwrap());
+        assert_eq!(a.items.len(), b.items.len());
+        for (x, y) in a.items.iter().zip(&b.items) {
+            assert_eq!(x.text, y.text);
+            assert!((x.x - y.x).abs() < 0.5 && (x.y - y.y).abs() < 0.5 && (x.w - y.w).abs() < 0.5, "{} {:?} {:?}", x.text, (x.x, x.y, x.w), (y.x, y.y, y.w));
+        }
+    }
+    assert!(changed_outside(&input, &out, [0.0, 0.0, 0.0, 0.0], 60) < 0.01);
+    let doc = Document::load(&out).unwrap();
+    for o in doc.objects.values() {
+        let Ok(d) = o.as_dict() else { continue };
+        if d.get(b"Type").ok().and_then(|t| t.as_name().ok()) == Some(b"Font".as_slice()) && d.get(b"Subtype").ok().and_then(|t| t.as_name().ok()) == Some(b"Type0".as_slice()) {
+            assert!(d.has(b"ToUnicode"));
+        }
+    }
+    // Marking again changes nothing it needs to.
+    let again = tmp("ua-again.pdf");
+    let r = mark_pdfua(&out, None, &again, None).unwrap();
+    assert!(r.passes() && r.fixed.is_empty(), "{:?}", r.fixed);
+
+    // A tag that is not standard needs the role map; standard tags must
+    // not be remapped; list items belong in lists.
+    let mut doc = Document::load(&out).unwrap();
+    let li: Vec<lopdf::ObjectId> = doc.objects.iter().filter(|(_, o)| o.as_dict().ok().and_then(|d| d.get(b"S").ok()).and_then(|s| s.as_name().ok()) == Some(b"LI".as_slice())).map(|(id, _)| *id).collect();
+    doc.get_dictionary_mut(li[0]).unwrap().set("S", Object::Name(b"Bullet".to_vec()));
+    let custom = tmp("ua-custom.pdf");
+    doc.save(&custom).unwrap();
+    let r = check_pdfua(&custom, None, None).unwrap();
+    assert!(codes(&r).contains(&"structure-type"), "{}", r.report());
+    let root = doc.catalog().unwrap().get(b"StructTreeRoot").unwrap().as_reference().unwrap();
+    doc.get_dictionary_mut(root).unwrap().set("RoleMap", dictionary! { "Bullet" => Object::Name(b"LI".to_vec()) });
+    doc.save(&custom).unwrap();
+    assert!(check_pdfua(&custom, None, None).unwrap().passes());
+    doc.get_dictionary_mut(root).unwrap().set("RoleMap", dictionary! { "Bullet" => Object::Name(b"LI".to_vec()), "P" => Object::Name(b"Span".to_vec()) });
+    let l = doc.get_dictionary(li[0]).unwrap().get(b"P").unwrap().as_reference().unwrap();
+    doc.get_dictionary_mut(l).unwrap().set("S", Object::Name(b"Div".to_vec()));
+    doc.save(&custom).unwrap();
+    let c = codes(&check_pdfua(&custom, None, None).unwrap());
+    assert!(c.contains(&"remapped") && c.contains(&"nesting"), "{c:?}");
+    // A title set on a file with no document information at all is kept
+    // (the update's trailer points at the new information).
+    let mut doc = Document::load(&input).unwrap();
+    doc.trailer.remove(b"Info");
+    let bare = tmp("ua-no-info.pdf");
+    doc.save(&bare).unwrap();
+    assert_eq!(accessibility(&bare, None, None).unwrap().title, "");
+    let named = tmp("ua-named.pdf");
+    apply_access(&bare, None, &[AccessChange::Title("Named".into())], &named).unwrap();
+    assert_eq!(accessibility(&named, None, None).unwrap().title, "Named");
+    for f in [out, tagged, titled, described, again, custom, bare, named] {
+        let _ = std::fs::remove_file(f);
+    }
+}

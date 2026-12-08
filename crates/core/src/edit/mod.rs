@@ -17,6 +17,7 @@
 //! rewrites a file without its earlier revisions.
 
 mod access;
+mod pdfua;
 mod annots;
 mod comments;
 mod compare;
@@ -49,6 +50,7 @@ use fonts::{deref, encode_in_font, fallback_pieces, fallback_text, installed_var
 use objects::{group_lines, group_lines_of, group_paragraphs, group_runs, page_objects, run_geom, run_text, Line, PObj, PageObjects, Para, RunGeom, Src};
 
 pub use access::{accessibility, apply_access, auto_tag, AccessChange, AccessInfo, AccessIssue, AutoTagReport, Severity, StructElem, ROLES};
+pub use pdfua::{check_pdfua, mark_pdfua, pdfua_report, UaIssue, UaReport, STANDARD_TYPES};
 pub use objects::{Align, ObjPath};
 pub use annots::{annotation_texts, AnnotItem, AnnotKind};
 pub use comments::{comment_summary, page_comments, CommentChange, CommentItem, CommentKind, MarkupKind, ReviewState};
@@ -1340,9 +1342,16 @@ pub(crate) fn save_incremental(bytes: Vec<u8>, prev: lopdf::Document, mut doc: l
         .map(|(id, o)| (*id, o.clone()))
         .collect();
     let max_id = doc.max_id;
+    // The document information (made new, e.g. by setting a title on a file
+    // that had none) is a trailer entry: the update's trailer starts as the
+    // old one.
+    let info = doc.trailer.get(b"Info").ok().filter(|i| prev.trailer.get(b"Info").ok() != Some(*i)).cloned();
     let mut inc = lopdf::IncrementalDocument::create_from(bytes, prev);
     for (id, o) in changed {
         inc.new_document.set_object(id, o);
+    }
+    if let Some(info) = info {
+        inc.new_document.trailer.set("Info", info);
     }
     inc.new_document.max_id = inc.new_document.max_id.max(max_id);
     if inc.save(output).is_ok() {

@@ -176,6 +176,19 @@ struct Args {
     #[arg(long)]
     auto_tag: bool,
 
+    /// Check each input against PDF/UA-1 (the accessible PDF standard): the
+    /// requirements a program can test, with what --pdfua would fix itself
+    /// (nothing is converted). Fails when a requirement is not met.
+    #[arg(long)]
+    pdfua_check: bool,
+
+    /// Make the PDF a PDF/UA-1 document: fix what needs no person (marks,
+    /// metadata, tab order, fonts not embedded …) and, if nothing is left,
+    /// write it to --output (default `<input>-ua.pdf`) marked as PDF/UA-1.
+    /// With --auto-tag, --title and --doc-lang it tags it first.
+    #[arg(long)]
+    pdfua: bool,
+
     /// Make scanned pages searchable: recognise them (OCR, with --lang,
     /// --ocr-dpi, --pages) and put the text over the scan as an invisible
     /// layer, so it can be searched, selected and copied while the pages
@@ -191,6 +204,13 @@ struct Args {
     /// With --auto-tag (or alone, writing a PDF): the document's language, e.g. en-US.
     #[arg(long, value_name = "LANG")]
     doc_lang: Option<String>,
+
+    /// Alternative text for a picture (or formula) of a tagged PDF, N
+    /// counting them from 1 in the order --accessibility lists them, e.g.
+    /// `--alt "1=Company logo"`. Repeat for more; with --auto-tag, they are
+    /// those it tagged.
+    #[arg(long, value_name = "N=TEXT")]
+    alt: Vec<String>,
 
     /// With --replace/--fill: render each edited page before and after and
     /// report anything that changed outside the edited text (and text that
@@ -414,7 +434,8 @@ fn tag_pdf(args: &Args) -> anyhow::Result<()> {
     use pdf2word_core::edit::{apply_access, auto_tag, AccessChange};
     let [input] = args.inputs.as_slice() else { bail!("this works on one PDF at a time") };
     let pw = args.password.as_deref();
-    let output = args.output.clone().unwrap_or_else(|| input.with_file_name(format!("{}-tagged.pdf", input.file_stem().unwrap_or_default().to_string_lossy())));
+    let suffix = if args.pdfua { "ua" } else { "tagged" };
+    let output = args.output.clone().unwrap_or_else(|| input.with_file_name(format!("{}-{suffix}.pdf", input.file_stem().unwrap_or_default().to_string_lossy())));
     if output.extension().is_none_or(|e| !e.eq_ignore_ascii_case("pdf")) {
         bail!("the output is a PDF file: {}", output.display());
     }
@@ -443,10 +464,36 @@ fn tag_pdf(args: &Args) -> anyhow::Result<()> {
         }
         source = output.clone();
     }
+    if !args.alt.is_empty() {
+        let info = pdf2word_core::edit::accessibility(&source, pw, args.pdfium.as_deref())?;
+        let pictures: Vec<usize> = info.elements.iter().filter(|e| matches!(e.role.as_str(), "Figure" | "Formula")).map(|e| e.id).collect();
+        for a in &args.alt {
+            let (n, text) = a.split_once('=').ok_or_else(|| anyhow::anyhow!("--alt takes N=TEXT, not {a}"))?;
+            let n: usize = n.trim().parse().map_err(|_| anyhow::anyhow!("--alt: {n} is not a picture number"))?;
+            let elem = *pictures.get(n.wrapping_sub(1)).ok_or_else(|| anyhow::anyhow!("--alt: there is no picture {n} ({} tagged)", pictures.len()))?;
+            changes.push(AccessChange::Alt { elem, text: text.to_string() });
+        }
+    }
     if !changes.is_empty() {
         let tmp = output.with_extension("access.pdf");
         apply_access(&source, pw, &changes, &tmp)?;
         std::fs::rename(&tmp, &output)?;
+        source = output.clone();
+    }
+    if args.pdfua {
+        let r = pdf2word_core::edit::mark_pdfua(&source, pw, &output, args.pdfium.as_deref())?;
+        if !r.passes() {
+            print!("{}", r.report());
+            let what = if args.auto_tag { "tagged" } else { "changed" };
+            let kept = if source == output { format!(" (the {what} PDF is in {}, not marked)", output.display()) } else { String::new() };
+            bail!("not marked as PDF/UA-1: {} problem(s) need a person (see above){kept}", r.left_for_people());
+        }
+        if !args.quiet {
+            for f in &r.fixed {
+                log::info!("Fixed: {f}");
+            }
+            log::info!("Marked as PDF/UA-1");
+        }
     }
     if !args.quiet {
         log::info!("Written to {}", output.display());
@@ -588,6 +635,21 @@ fn run(args: Args) -> anyhow::Result<()> {
     if let Some(old) = &args.compare {
         return compare(&args, old);
     }
+    if args.pdfua_check {
+        let mut failed = 0;
+        for input in &args.inputs {
+            let r = pdf2word_core::edit::check_pdfua(input, args.password.as_deref(), args.pdfium.as_deref())?;
+            if args.inputs.len() > 1 {
+                println!("== {}", input.display());
+            }
+            print!("{}", r.report());
+            failed += usize::from(!r.passes());
+        }
+        if failed > 0 {
+            bail!("{failed} file(s) do not meet PDF/UA-1");
+        }
+        return Ok(());
+    }
     if args.accessibility {
         for input in &args.inputs {
             let info = pdf2word_core::edit::accessibility(input, args.password.as_deref(), args.pdfium.as_deref())?;
@@ -601,7 +663,7 @@ fn run(args: Args) -> anyhow::Result<()> {
     if args.searchable {
         return searchable(&args);
     }
-    if args.auto_tag || args.title.is_some() || args.doc_lang.is_some() {
+    if args.auto_tag || args.pdfua || args.title.is_some() || args.doc_lang.is_some() || !args.alt.is_empty() {
         return tag_pdf(&args);
     }
     if !args.replace.is_empty() || !args.fill.is_empty() || page_tools {

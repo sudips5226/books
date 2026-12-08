@@ -46,6 +46,7 @@ SCENES = [
     ("marks", "report.pdf", "marks:DRAFT", "header, footer and watermark"),
     ("shape", "report.pdf", "shape:", "a shape drawn and selected"),
     ("access", "report.pdf", "access", "the accessibility panel after Add tags"),
+    ("pdfua", "report.pdf", "pdfua", "tagged, pictures described and Make PDF/UA: the file passes the PDF/UA-1 checks and is marked"),
     ("compare", "report.pdf", "compare:{old}", "comparing with an older version"),
     ("searchable", "scanned.pdf", "searchable:Revenue", "a scan made searchable, with a word found in it"),
     ("scan-edit", "scanned.pdf", "scanedit:Operating costs=>• Operating costs fell thanks to the merger of data centres.",

@@ -434,6 +434,12 @@ pub mod qobject {
         #[cxx_name = "changeAccess"]
         fn change_access(self: Pin<&mut Converter>, changes: &QString);
 
+        /// Fixes what PDF/UA-1 asks that needs no person and, if nothing is
+        /// left, marks the file as PDF/UA-1 (a new version).
+        #[qinvokable]
+        #[cxx_name = "markPdfua"]
+        fn mark_pdfua(self: Pin<&mut Converter>);
+
         /// Tags an untagged file (language: e.g. "en-US", or empty).
         #[qinvokable]
         #[cxx_name = "autoTag"]
@@ -1040,7 +1046,7 @@ fn opt_string(s: &QString) -> Option<String> {
 }
 
 /// Accessibility for QML.
-fn access_json(info: &pdf2word_core::edit::AccessInfo) -> Value {
+fn access_json(info: &pdf2word_core::edit::AccessInfo, ua: Option<&pdf2word_core::edit::UaReport>) -> Value {
     use pdf2word_core::edit::Severity;
     let elements: Vec<Value> = info
         .elements
@@ -1058,9 +1064,17 @@ fn access_json(info: &pdf2word_core::edit::AccessInfo) -> Value {
         .iter()
         .map(|i| serde_json::json!({ "error": i.severity == Severity::Error, "message": i.message, "page": i.page.map_or(0, |p| p + 1), "elem": i.elem }))
         .collect();
+    let ua = ua.map(|r| {
+        let issues: Vec<Value> = r
+            .issues
+            .iter()
+            .map(|i| serde_json::json!({ "error": i.severity == Severity::Error, "message": i.message, "page": i.page.map_or(0, |p| p + 1), "elem": i.elem, "fixable": i.fixable }))
+            .collect();
+        serde_json::json!({ "passes": r.passes(), "claimed": r.claimed, "errors": r.errors(), "forPeople": r.left_for_people(), "issues": issues })
+    });
     serde_json::json!({
         "tagged": info.tagged, "title": info.title, "displayTitle": info.display_title, "lang": info.lang, "pages": info.pages,
-        "errors": info.errors(), "issues": issues, "elements": elements, "roles": pdf2word_core::edit::ROLES,
+        "errors": info.errors(), "issues": issues, "elements": elements, "roles": pdf2word_core::edit::ROLES, "ua": ua,
     })
 }
 
@@ -3191,14 +3205,17 @@ impl qobject::Converter {
         self.as_mut().set_access_busy(true);
         let qt_thread = self.qt_thread();
         std::thread::spawn(move || {
-            let result = pdf2word_core::edit::accessibility(&source, password.as_deref(), None);
+            let result = pdf2word_core::edit::accessibility(&source, password.as_deref(), None).map(|info| {
+                let ua = pdf2word_core::edit::pdfua_report(&source, password.as_deref(), &info, None).ok();
+                (info, ua)
+            });
             let _ = qt_thread.queue(move |mut obj| {
                 obj.as_mut().set_access_busy(false);
                 if obj.input_path().to_string() != input {
                     return;
                 }
                 match result {
-                    Ok(info) => obj.as_mut().set_access_json(QString::from(&access_json(&info).to_string())),
+                    Ok((info, ua)) => obj.as_mut().set_access_json(QString::from(&access_json(&info, ua.as_ref()).to_string())),
                     Err(e) => obj.as_mut().set_status(QString::from(&format!("Cannot read the accessibility: {e:#}"))),
                 }
                 // Changed meanwhile: again.
@@ -3252,6 +3269,21 @@ impl qobject::Converter {
             Box::new(move |src, pw, out| {
                 pdf2word_core::edit::apply_access(src, pw, &list, out)?;
                 Ok((1, Vec::new()))
+            }),
+            None,
+        );
+    }
+
+    pub fn mark_pdfua(self: Pin<&mut Self>) {
+        self.run_edit(
+            "Marking as PDF/UA-1".to_string(),
+            Box::new(move |src, pw, out| {
+                let r = pdf2word_core::edit::mark_pdfua(src, pw, out, None)?;
+                if !r.passes() {
+                    let first = r.issues.iter().find(|i| i.severity == pdf2word_core::edit::Severity::Error).map(|i| i.message.clone()).unwrap_or_default();
+                    anyhow::bail!("not marked: {} problem(s) need a person, e.g. {first}", r.left_for_people());
+                }
+                Ok((1, r.fixed))
             }),
             None,
         );

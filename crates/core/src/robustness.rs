@@ -211,9 +211,9 @@ impl std::fmt::Display for Failure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Depth {
     /// Reading: information, text, comments, links, form fields,
-    /// accessibility, search and one replacement.
+    /// accessibility, the PDF/UA check, search and one replacement.
     Quick,
-    /// Also converting the first two pages, the edit trials, tagging and
+    /// Also converting the first two pages, the edit trials, tagging, marking PDF/UA and
     /// comparing with the original.
     Thorough,
 }
@@ -261,6 +261,7 @@ pub fn exercise(input: &Path, original: Option<&Path>, work: &Path, pdfium: Opti
     run("annotation_texts", &mut || is_ok(edit::annotation_texts(input, None, None)));
     run("document_status", &mut || is_ok(edit::document_status(input, None)));
     run("accessibility", &mut || is_ok(edit::accessibility(input, None, pdfium)));
+    run("check_pdfua", &mut || is_ok(edit::check_pdfua(input, None, pdfium)));
     run("find_text", &mut || is_ok(edit::find_text(input, None, "e", edit::FindOptions::default(), pdfium)));
     run("find_replace", &mut || is_ok(edit::find_replace(input, None, "e", "E!", edit::FindOptions::default(), &out("replaced.pdf"), pdfium)));
     run("compact", &mut || is_ok(edit::compact(input, None, &out("compact.pdf"), pdfium)));
@@ -271,6 +272,7 @@ pub fn exercise(input: &Path, original: Option<&Path>, work: &Path, pdfium: Opti
         });
         run("edit_trials", &mut || is_ok(edit::edit_trials(input, None, &out("trials"), pdfium)));
         run("auto_tag", &mut || is_ok(edit::auto_tag(input, None, Some("en"), &out("tagged.pdf"), pdfium)));
+        run("mark_pdfua", &mut || is_ok(edit::mark_pdfua(input, None, &out("ua.pdf"), pdfium)));
         if let Some(o) = original {
             run("compare_pdfs", &mut || is_ok(edit::compare_pdfs(o, None, input, None, pdfium)));
         }

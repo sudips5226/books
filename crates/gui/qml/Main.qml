@@ -35,6 +35,8 @@ ApplicationWindow {
     readonly property var comments: pageText.comments || []
     // What screen readers get from the file (read when the panel opens).
     readonly property var access: JSON.parse(conv.accessJson)
+    // The problems the accessibility panel lists: those against PDF/UA-1 when asked.
+    readonly property var accessIssues: uaCheck.checked && access.ua ? access.ua.issues : (access.issues || [])
     property int accessSel: -1
     readonly property var accessRoleColors: ({ "H": "#7b3fbf", "P": "#4a78b0", "Figure": "#d9822b", "Formula": "#d9822b", "Caption": "#8a8a3a", "TH": "#2e8b57", "TD": "#3fa36b", "LI": "#1f9e9e", "LBody": "#1f9e9e", "Lbl": "#1f9e9e" })
     function accessColor(role) {
@@ -878,17 +880,44 @@ ApplicationWindow {
                     Button { text: "Add tags"; enabled: !conv.editBusy; onClicked: conv.autoTag(accessLang.editText.trim()) }
                 }
             }
+            // PDF/UA-1, the standard for accessible PDF: its checks and the mark.
+            RowLayout {
+                Layout.fillWidth: true
+                visible: !!window.access.ua
+                CheckBox {
+                    id: uaCheck
+                    text: "PDF/UA-1"
+                    padding: 0
+                    ToolTip.text: "List the problems against PDF/UA-1, the standard for accessible PDF (what a program can check)"
+                    ToolTip.visible: hovered
+                }
+                Label {
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                    readonly property var ua: window.access.ua || {}
+                    text: ua.passes ? (ua.claimed ? "✓ passes, marked" : "✓ passes, not marked") : ua.errors === undefined ? "" : "✗ " + ua.errors + " problem" + (ua.errors === 1 ? "" : "s") + (ua.errors > ua.forPeople ? ", " + (ua.errors - ua.forPeople) + " fixed by Make" : "")
+                    color: ua.passes ? "#2e8b57" : "#c0392b"
+                }
+                Button {
+                    text: "Make PDF/UA"
+                    enabled: !conv.editBusy && window.access.tagged === true && !!window.access.ua && window.access.ua.forPeople === 0 && !(window.access.ua.passes && window.access.ua.claimed)
+                    onClicked: conv.markPdfua()
+                    ToolTip.text: window.access.ua && window.access.ua.forPeople > 0 ? "First fix the problems that need a person (tick PDF/UA-1 to list them)" : "Fixes what needs no person (marks, metadata, tab order, fonts not embedded …) and marks the file as PDF/UA-1"
+                    ToolTip.visible: hovered
+                }
+            }
             Label {
-                text: window.access.issues === undefined ? "Reading…" : window.access.issues.length === 0 ? "✓ No problems found" : "Problems (" + window.access.issues.length + ")"
+                readonly property var list: window.accessIssues
+                text: window.access.issues === undefined ? "Reading…" : list.length === 0 ? "✓ No problems found" : "Problems (" + list.length + ")"
                 font.bold: true
-                color: window.access.issues !== undefined && window.access.issues.length === 0 ? "#2e8b57" : window.palette.windowText
+                color: window.access.issues !== undefined && list.length === 0 ? "#2e8b57" : window.palette.windowText
             }
             ListView {
                 Layout.fillWidth: true
                 Layout.preferredHeight: Math.min(contentHeight, 120)
-                visible: (window.access.issues || []).length > 0
+                visible: window.accessIssues.length > 0
                 clip: true
-                model: window.access.issues || []
+                model: window.accessIssues
                 ScrollBar.vertical: ScrollBar {}
                 delegate: ItemDelegate {
                     required property var modelData
@@ -899,7 +928,7 @@ ApplicationWindow {
                         if (modelData.elem !== null && modelData.elem !== undefined) window.accessSel = modelData.elem
                     }
                     contentItem: Label {
-                        text: (modelData.error ? "✗ " : "! ") + (modelData.page > 0 ? "p. " + modelData.page + ": " : "") + modelData.message
+                        text: (modelData.error ? "✗ " : "! ") + (modelData.page > 0 ? "p. " + modelData.page + ": " : "") + modelData.message + (modelData.fixable ? " (fixed by Make PDF/UA)" : "")
                         color: modelData.error ? "#c0392b" : window.dark ? "#e0b050" : "#9a6a00"
                         wrapMode: Text.Wrap
                     }
@@ -4936,6 +4965,34 @@ ApplicationWindow {
                 if (els[i].role === "Figure") { window.accessChange([{ elem: els[i].id, alt: "Company logo" }]); window.accessSel = els[i].id; break }
         }
     }
+    // "pdfua": tags the file, describes its pictures, then marks it PDF/UA-1.
+    Timer {
+        running: conv.editDemo === "pdfua"
+        interval: 2500
+        onTriggered: { accessPanel.open(); uaCheck.checked = true }
+    }
+    Timer {
+        running: conv.editDemo === "pdfua"
+        interval: 4500
+        onTriggered: conv.autoTag("en-US")
+    }
+    Timer {
+        running: conv.editDemo === "pdfua"
+        interval: 8500
+        onTriggered: {
+            var list = [{ title: "Quarterly Business Report" }]
+            var els = window.access.elements || []
+            var alts = ["Company logo", "Bar chart of revenue by quarter"]
+            for (var i = 0, k = 0; i < els.length; i++)
+                if (els[i].role === "Figure") list.push({ elem: els[i].id, alt: alts[Math.min(k++, alts.length - 1)] })
+            window.accessChange(list)
+        }
+    }
+    Timer {
+        running: conv.editDemo === "pdfua"
+        interval: 12500
+        onTriggered: conv.markPdfua()
+    }
     // "searchable:WORD": makes the scan searchable, then finds WORD in it.
     Timer {
         running: conv.editDemo.startsWith("searchable:")
@@ -5006,7 +5063,7 @@ ApplicationWindow {
         interval: 3000
         onTriggered: conv.compareWith(Qt.url("file://" + conv.editDemo.substring(8)))
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit):/.test(conv.editDemo)
+    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "pdfua" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit):/.test(conv.editDemo)
     Timer {
         running: window.richDemo
         interval: 4000
@@ -5116,7 +5173,7 @@ ApplicationWindow {
     }
     Timer {
         running: conv.screenshotPath.length > 0
-        interval: conv.editDemo.startsWith("scanedit:") ? 22000 : conv.editDemo.startsWith("comment:") || conv.editDemo.startsWith("searchable:") ? 15000 : conv.editDemo === "history" ? 11500 : conv.editDemo === "access" ? 13000 : conv.editDemo.length > 0 ? 10500 : 6000
+        interval: conv.editDemo.startsWith("scanedit:") ? 22000 : conv.editDemo.startsWith("comment:") || conv.editDemo.startsWith("searchable:") ? 15000 : conv.editDemo === "history" ? 11500 : conv.editDemo === "access" ? 13000 : conv.editDemo === "pdfua" ? 18000 : conv.editDemo.length > 0 ? 10500 : 6000
         onTriggered: conv.autoConvert ? conv.convert() : window.screenshot()
     }
     Connections {
