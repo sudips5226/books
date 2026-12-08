@@ -686,6 +686,89 @@ def markup(path, workdir):
     os.remove(tmp)
 
 
+def book(path):
+    """A small two-sided book (A5, seven pages, two chapters) whose running
+    heads change: even pages carry the page number outside and the chapter
+    title in capitals, odd pages the current section and the page number;
+    chapter openings have no head. The outline gives the heading levels."""
+    from reportlab.lib.pagesizes import A5
+    from reportlab.lib.utils import simpleSplit
+    w, h = A5
+    left, right = 54, w - 54
+    words = ("survey station tide gauge reading benchmark level datum record season crew instrument "
+             "coast river valley ridge line error margin method value table chart week month").split()
+
+    def sentences(seed, n):
+        out = []
+        for k in range(n):
+            a = [words[(seed * 7 + k * 5 + j * 3) % len(words)] for j in range(9)]
+            out.append(f"The {a[0]} {a[1]} was checked against the {a[2]} {a[3]}, and each {a[4]} "
+                       f"of the {a[5]} kept its {a[6]} within the {a[7]} {a[8]}.")
+        return " ".join(out)
+
+    # (page, kind, text): kind 1 = chapter, 2 = section, 0 = paragraph.
+    content = {
+        1: [(1, "Early Measurements"), (0, sentences(1, 3)), (2, "Instruments"), (0, sentences(2, 5))],
+        2: [(0, sentences(3, 4)), (2, "Field Work"), (0, sentences(4, 5))],
+        3: [(0, sentences(5, 3)), (2, "Calibration"), (0, sentences(6, 5))],
+        4: [(0, sentences(7, 9))],
+        5: [(1, "Later Surveys"), (0, sentences(8, 3)), (2, "Coastal Sites"), (0, sentences(9, 5))],
+        6: [(0, sentences(10, 9))],
+        7: [(0, sentences(11, 3)), (2, "Inland Sites"), (0, sentences(12, 5))],
+    }
+    c = canvas.Canvas(path, pagesize=A5)
+    c.setTitle("Survey notes")
+    chapter, section = None, None
+    for n in range(1, 8):
+        items = content[n]
+        # Marks as LaTeX's book class sets them: the chapter (in capitals) on
+        # even pages, the first section started on the page (or the current
+        # one) on odd pages.
+        if any(k == 1 for k, _ in items):
+            chapter = next(t for k, t in items if k == 1)
+        first_section = next((t for k, t in items if k == 2), None)
+        head_section = first_section or section
+        if not any(k == 1 for k, _ in items):
+            c.setLineWidth(0.4)
+            c.line(left, h - 48, right, h - 48)
+            if n % 2 == 0:
+                c.setFont("Times-Roman", 9)
+                c.drawString(left, h - 42, str(n))
+                c.setFont("Times-Italic", 9)
+                c.drawRightString(right, h - 42, chapter.upper())
+            else:
+                c.setFont("Times-Italic", 9)
+                c.drawString(left, h - 42, head_section)
+                c.setFont("Times-Roman", 9)
+                c.drawRightString(right, h - 42, str(n))
+        y = h - 80
+        for kind, text in items:
+            if kind == 1:
+                y -= 30
+                c.setFont("Times-Bold", 20)
+                c.drawString(left, y, text)
+                c.bookmarkPage(f"ch{n}", fit="XYZ", top=y + 24)
+                c.addOutlineEntry(text, f"ch{n}", level=0)
+                y -= 30
+            elif kind == 2:
+                y -= 8
+                c.setFont("Times-Bold", 13)
+                c.drawString(left, y, text)
+                key = f"s{n}{text[:3]}"
+                c.bookmarkPage(key, fit="XYZ", top=y + 16)
+                c.addOutlineEntry(text, key, level=1)
+                section = text
+                y -= 20
+            else:
+                c.setFont("Times-Roman", 10.5)
+                for line in simpleSplit(text, "Times-Roman", 10.5, right - left):
+                    c.drawString(left, y, line)
+                    y -= 13.5
+                y -= 6
+        c.showPage()
+    c.save()
+
+
 def scanned(src_pdf, path, workdir):
     if not shutil.which("pdftoppm"):
         print("pdftoppm not found; skipping scanned.pdf")
@@ -809,6 +892,7 @@ def main():
     tables(os.path.join(out, "tables.pdf"))
     annotated(os.path.join(out, "annotated.pdf"), out)
     markup(os.path.join(out, "markup.pdf"), out)
+    book(os.path.join(out, "book.pdf"))
     rtl_office(os.path.join(out, "rtl-office.pdf"), out)
     scanned(os.path.join(out, "typography.pdf"), os.path.join(out, "typography-scan.pdf"), out)
     signed(os.path.join(out, "signed.pdf"), out)

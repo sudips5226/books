@@ -87,13 +87,41 @@ pub struct ExtractedHeaderFooter {
     pub number_offset: i64,
     /// Printed page number (value, roman numerals) by PDF page index, where found.
     pub page_numbers: HashMap<usize, (i64, bool)>,
+    /// Running titles cut out of the header / footer lines, page by page.
+    pub running_header: Vec<RunningTitle>,
+    pub running_footer: Vec<RunningTitle>,
+}
+
+/// Text that changes from page to page on the line of a header or footer
+/// (a chapter or section title beside the page number).
+pub struct RunningTitle {
+    /// PDF page index.
+    pub page: usize,
+    /// The title's glyphs (with the page's styles).
+    pub raw: RawPage,
+    pub text: String,
+    /// The page takes the even-page header/footer (two-sided layouts).
+    pub even: bool,
 }
 
 /// Finds text, rules and images repeated at the top or bottom of most pages,
 /// removes them from the pages and returns them as separate raw pages
 /// (taken from a representative page, whose index is returned).
 pub fn extract_headers_footers(raws: &mut [RawPage]) -> ExtractedHeaderFooter {
-    let none = ExtractedHeaderFooter { header: None, footer: None, header_even: None, footer_even: None, blank_first_header: false, blank_first_footer: false, pages_without_header: Vec::new(), pages_without_footer: Vec::new(), number_offset: 0, page_numbers: HashMap::new() };
+    let none = ExtractedHeaderFooter {
+        header: None,
+        footer: None,
+        header_even: None,
+        footer_even: None,
+        blank_first_header: false,
+        blank_first_footer: false,
+        pages_without_header: Vec::new(),
+        pages_without_footer: Vec::new(),
+        number_offset: 0,
+        page_numbers: HashMap::new(),
+        running_header: Vec::new(),
+        running_footer: Vec::new(),
+    };
     let n = raws.len();
     if n < 2 {
         return none;
@@ -154,6 +182,49 @@ pub fn extract_headers_footers(raws: &mut [RawPage]) -> ExtractedHeaderFooter {
         per_page.push(items);
     }
     let repeated = |key: &Key, pn: bool| counts.get(key).copied().unwrap_or(0) >= need || (pn && pn_counts.get(&key.0).copied().unwrap_or(0) >= need);
+    let same_line = |a: &Rect, b: &Rect| a.y0.max(b.y0) < a.y1.min(b.y1) - 0.3 * a.height().min(b.height());
+    // Text that varies on the line of repeated material: a running title when
+    // it is about the size of that material, at most two pieces, on pages of
+    // the document's usual size, found so on enough pages, and one title
+    // repeats (a chapter spans pages). Otherwise the line stays in the body
+    // as a whole.
+    let size_key = |r: &RawPage| ((r.width / 2.0).round() as i32, (r.height / 2.0).round() as i32);
+    let mut sizes: HashMap<(i32, i32), usize> = HashMap::new();
+    for r in raws.iter() {
+        *sizes.entry(size_key(r)).or_default() += 1;
+    }
+    let usual = sizes.iter().max_by_key(|(k, n)| (**n, std::cmp::Reverse(**k))).map(|(k, _)| *k);
+    let varying: Vec<Vec<usize>> = per_page
+        .iter()
+        .enumerate()
+        .map(|(pi, items)| {
+            if Some(size_key(&raws[pi])) != usual {
+                return Vec::new();
+            }
+            let found: Vec<usize> = (0..items.len())
+                .filter(|&i| {
+                    let (k, part, pn) = &items[i];
+                    !repeated(k, *pn)
+                        && items.iter().any(|(k2, p2, pn2)| k2.0 == k.0 && repeated(k2, *pn2) && same_line(&part.bbox, &p2.bbox) && part.bbox.height() <= 1.6 * p2.bbox.height().max(1.0))
+                })
+                .collect();
+            let per_band = |b: Band| found.iter().filter(|&&i| items[i].0 .0 == b).count();
+            found.iter().copied().filter(|&i| per_band(items[i].0 .0) <= 2).collect()
+        })
+        .collect();
+    let mut running_count: HashMap<Band, usize> = HashMap::new();
+    let mut running_texts: HashMap<(Band, String), usize> = HashMap::new();
+    for (items, v) in per_page.iter().zip(&varying) {
+        for b in [Band::Top, Band::Bottom] {
+            let text: Vec<&str> = v.iter().map(|&i| &items[i]).filter(|it| it.0 .0 == b).map(|it| it.1.text.as_str()).collect();
+            if !text.is_empty() {
+                *running_count.entry(b).or_default() += 1;
+                *running_texts.entry((b, normalise(&text.join(" ")))).or_default() += 1;
+            }
+        }
+    }
+    let running_band = |b: Band| running_count.get(&b).copied().unwrap_or(0) >= need.div_ceil(2).max(2) && running_texts.iter().any(|((band, _), n)| *band == b && *n >= 2);
+    let mut running: Vec<(Band, usize, RawPage, String)> = Vec::new();
 
     // Rules and images repeated in the bands.
     let rule_key = |r: &Rule, h: f32| band_of(&r.bbox, h).map(|b| (b, (r.bbox.cy() / 3.0).round() as i32, (r.bbox.x0 / 6.0).round() as i32, (r.bbox.width() / 6.0).round() as i32));
@@ -191,17 +262,35 @@ pub fn extract_headers_footers(raws: &mut [RawPage]) -> ExtractedHeaderFooter {
         let raw = &mut raws[pi];
         let mut remove = vec![false; raw.glyphs.len()];
         let mut found: HashMap<Band, usize> = HashMap::new();
-        // A line mixing repeated material with text that varies (a running title)
-        // stays in the body as a whole: a static header could not reproduce it.
-        let same_line = |a: &Rect, b: &Rect| a.y0.max(b.y0) < a.y1.min(b.y1) - 0.3 * a.height().min(b.height());
+        // A line mixing repeated material with text that varies stays in the
+        // body as a whole (a static header could not reproduce it), unless
+        // the band has running titles: those are cut out page by page.
         let mixed: Vec<Band> = [Band::Top, Band::Bottom]
             .into_iter()
             .filter(|&band| {
-                items.iter().any(|(k, part, pn)| {
-                    k.0 == band && !repeated(k, *pn) && items.iter().any(|(k2, p2, pn2)| k2.0 == band && repeated(k2, *pn2) && same_line(&part.bbox, &p2.bbox))
-                })
+                !running_band(band)
+                    && items.iter().any(|(k, part, pn)| {
+                        k.0 == band && !repeated(k, *pn) && items.iter().any(|(k2, p2, pn2)| k2.0 == band && repeated(k2, *pn2) && same_line(&part.bbox, &p2.bbox))
+                    })
             })
             .collect();
+        let mut title_glyphs = vec![false; raw.glyphs.len()];
+        for band in [Band::Top, Band::Bottom].into_iter().filter(|&b| running_band(b)) {
+            let mut parts: Vec<&LinePart> = varying[pi].iter().map(|&i| &items[i]).filter(|(k, _, _)| k.0 == band).map(|(_, p, _)| p).collect();
+            if parts.is_empty() {
+                continue;
+            }
+            parts.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
+            let mut title = RawPage { index: raw.index, width: raw.width, height: raw.height, styles: raw.styles.clone(), links: raw.links.clone(), ..Default::default() };
+            for p in &parts {
+                for &g in &p.glyphs {
+                    title_glyphs[g] = true;
+                    title.glyphs.push(raw.glyphs[g].clone());
+                }
+            }
+            let text = parts.iter().map(|p| p.text.trim()).collect::<Vec<_>>().join(" ");
+            running.push((band, pi, title, text));
+        }
         for (key, part, pn) in &items {
             if repeated(key, *pn) && !mixed.contains(&key.0) {
                 if *pn {
@@ -227,12 +316,15 @@ pub fn extract_headers_footers(raws: &mut [RawPage]) -> ExtractedHeaderFooter {
         if found.is_empty() {
             continue;
         }
+        for (r, t) in remove.iter_mut().zip(&title_glyphs) {
+            *r |= *t;
+        }
         // Copy the removed material into per-band raw pages.
         for band in [Band::Top, Band::Bottom] {
             let Some(&cnt) = found.get(&band) else { continue };
             let mut hf = RawPage { index: raw.index, width: raw.width, height: raw.height, styles: raw.styles.clone(), links: raw.links.clone(), ..Default::default() };
             for (i, g) in raw.glyphs.iter().enumerate() {
-                if remove[i] && band_of(&g.bbox, raw.height) == Some(band) {
+                if remove[i] && !title_glyphs[i] && band_of(&g.bbox, raw.height) == Some(band) {
                     hf.glyphs.push(g.clone());
                 }
             }
@@ -297,7 +389,157 @@ pub fn extract_headers_footers(raws: &mut [RawPage]) -> ExtractedHeaderFooter {
     };
     let pages_without_header = if header.is_some() { without(Band::Top) } else { Vec::new() };
     let pages_without_footer = if footer.is_some() { without(Band::Bottom) } else { Vec::new() };
-    ExtractedHeaderFooter { header, footer, header_even, footer_even, pages_without_header, pages_without_footer, blank_first_header, blank_first_footer, number_offset, page_numbers }
+    let (mut running_header, mut running_footer) = (Vec::new(), Vec::new());
+    for (band, pi, raw, text) in running {
+        let (list, two_sided) = match band {
+            Band::Top => (&mut running_header, header_even.is_some()),
+            Band::Bottom => (&mut running_footer, footer_even.is_some()),
+        };
+        list.push(RunningTitle { page: raws[pi].index, raw, text, even: two_sided && parity(pi) == 0 });
+    }
+    ExtractedHeaderFooter {
+        header,
+        footer,
+        header_even,
+        footer_even,
+        pages_without_header,
+        pages_without_footer,
+        blank_first_header,
+        blank_first_footer,
+        number_offset,
+        page_numbers,
+        running_header,
+        running_footer,
+    }
+}
+
+fn norm_title(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Running titles that repeat a heading (the chapter on even pages, the
+/// section on odd ones …) become STYLEREF fields: one header then serves the
+/// whole document and follows the headings when they are edited. `strict`
+/// (page-by-page layouts, where each page can have its own header) asks for
+/// every page to show what the field will; otherwise most pages suffice, and
+/// titles that follow no heading are left out. Returns what the headers
+/// follow, for the report.
+pub fn running_title_fields(pages: &[PageLayout], st: &mut DocStructure, strict: bool) -> Option<String> {
+    // Headings in reading order: (PDF page index, level, text).
+    let mut headings: Vec<(usize, u8, String)> = Vec::new();
+    for page in pages {
+        for b in &page.blocks {
+            if let Block::Paragraph(p) = b {
+                if let Some(h) = p.heading {
+                    headings.push((page.index, h, p.plain_text()));
+                }
+            }
+        }
+    }
+    // What STYLEREF shows in a page's header: the first heading of the level on
+    // the page, otherwise the last one before it.
+    let expected = |page: usize, level: u8| -> Option<&str> {
+        headings.iter().find(|h| h.0 == page && h.1 == level).or_else(|| headings.iter().rev().find(|h| h.0 < page && h.1 == level)).map(|h| h.2.as_str())
+    };
+    let mut notes = Vec::new();
+    for footer in [false, true] {
+        let running = std::mem::take(if footer { &mut st.running_footer } else { &mut st.running_header });
+        if running.pages.is_empty() {
+            continue;
+        }
+        let mut templates: Vec<(bool, Option<(HeaderFooter, u8)>)> = Vec::new();
+        for even in [false, true] {
+            let mut group: Vec<(usize, &RunningPage)> = running.pages.iter().filter(|(_, r)| r.even == even).map(|(p, r)| (*p, r)).collect();
+            if group.is_empty() {
+                continue;
+            }
+            group.sort_by_key(|g| g.0);
+            let matches = |level: u8| group.iter().filter(|(p, r)| expected(*p, level).is_some_and(|e| norm_title(e) == norm_title(&r.text))).count();
+            let level = (1..=6u8).max_by_key(|&l| (matches(l), std::cmp::Reverse(l))).filter(|&l| {
+                let n = matches(l);
+                n > 0 && if strict { n == group.len() } else { n * 5 >= group.len() * 4 }
+            });
+            let template = level.and_then(|level| {
+                // In capitals when the titles are and the headings are not.
+                let caps = |s: &str| s.chars().any(|c| c.is_alphabetic()) && !s.chars().any(|c| c.is_lowercase());
+                let upper = group.iter().filter(|(p, r)| caps(&r.text) && expected(*p, level).is_some_and(|e| !caps(e))).count() * 2 > group.len();
+                let (_, r) = group.iter().find(|(p, r)| expected(*p, level).is_some_and(|e| norm_title(e) == norm_title(&r.text)))?;
+                let mut hf = running.variants[r.variant].clone();
+                replace_with_field(&mut hf.blocks, &r.text, FieldKind::StyleRef { level, upper }).then_some((hf, level))
+            });
+            templates.push((even, template));
+        }
+        if strict && templates.iter().any(|t| t.1.is_none()) {
+            // Each page keeps its own header.
+            *(if footer { &mut st.running_footer } else { &mut st.running_header }) = running;
+            continue;
+        }
+        let two_sided = templates.len() > 1;
+        let mut levels = Vec::new();
+        for (even, t) in templates {
+            let Some((hf, level)) = t else { continue };
+            levels.push(if two_sided { format!("heading {level} on {} pages", if even { "even" } else { "odd" }) } else { format!("heading {level}") });
+            let slot = match (footer, even) {
+                (false, false) => &mut st.header,
+                (false, true) => &mut st.header_even,
+                (true, false) => &mut st.footer,
+                (true, true) => &mut st.footer_even,
+            };
+            *slot = Some(hf);
+        }
+        if !levels.is_empty() {
+            notes.push(format!("{} follow {}", if footer { "footers" } else { "headers" }, levels.join(" and ")));
+        }
+    }
+    (!notes.is_empty()).then(|| notes.join(", "))
+}
+
+/// Replaces the run(s) holding `target` by a field showing it.
+fn replace_with_field(blocks: &mut [Block], target: &str, kind: FieldKind) -> bool {
+    let want = norm_title(target);
+    for b in blocks {
+        match b {
+            Block::Paragraph(p) => {
+                for i in 0..p.inlines.len() {
+                    let mut acc = String::new();
+                    for j in i..p.inlines.len() {
+                        let Inline::Text { text, .. } = &p.inlines[j] else { break };
+                        acc.push_str(text);
+                        let have = norm_title(&acc);
+                        if have == want {
+                            let Inline::Text { style, .. } = &p.inlines[i] else { unreachable!() };
+                            let style = style.clone();
+                            let text = |s: &str| Inline::Text { text: s.into(), style: style.clone(), link: None, pdf_width: 0.0, pdf_tracking: 0.0 };
+                            let lead = &acc[..acc.len() - acc.trim_start().len()];
+                            let trail = &acc[acc.trim_end().len()..];
+                            let mut new = Vec::new();
+                            if !lead.is_empty() {
+                                new.push(text(lead));
+                            }
+                            new.push(Inline::Field { kind, text: acc.trim().into(), style: style.clone() });
+                            if !trail.is_empty() {
+                                new.push(text(trail));
+                            }
+                            p.inlines.splice(i..=j, new);
+                            return true;
+                        }
+                        if !want.starts_with(&have) {
+                            break;
+                        }
+                    }
+                }
+            }
+            Block::Table(t) => {
+                for c in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
+                    if replace_with_field(&mut c.blocks, target, kind) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Height the blocks take when written (paragraph lines, rows, pictures).
@@ -951,6 +1193,19 @@ mod tests {
         assert!(is_caption_text("Figure 1: Revenue"));
         assert!(is_caption_text("Table 2.3 Results"));
         assert!(!is_caption_text("Figures show that"));
+    }
+
+    #[test]
+    fn running_title_becomes_a_field() {
+        let st = TextStyle::default();
+        let t = |s: &str| Inline::Text { text: s.into(), style: st.clone(), link: None, pdf_width: 0.0, pdf_tracking: 0.0 };
+        let mut blocks = vec![Block::Paragraph(Paragraph { inlines: vec![t("7"), Inline::Tab, t(" EARLY "), t("MEASUREMENTS ")], ..Default::default() })];
+        assert!(replace_with_field(&mut blocks, "Early  measurements", FieldKind::StyleRef { level: 1, upper: true }));
+        let Block::Paragraph(p) = &blocks[0] else { unreachable!() };
+        assert_eq!(p.inlines.len(), 5);
+        assert!(matches!(&p.inlines[3], Inline::Field { kind: FieldKind::StyleRef { level: 1, upper: true }, text, .. } if text == "EARLY MEASUREMENTS"));
+        assert!(matches!(&p.inlines[2], Inline::Text { text, .. } if text == " "));
+        assert!(!replace_with_field(&mut blocks, "Later Surveys", FieldKind::StyleRef { level: 1, upper: false }));
     }
 
     #[test]

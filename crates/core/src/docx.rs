@@ -128,6 +128,9 @@ struct Writer {
     no_header: std::collections::HashSet<usize>,
     no_footer: std::collections::HashSet<usize>,
     blank_refs: String,
+    /// Running-title variants: their part ids (headers, footers) and each page's variant.
+    running_ids: [Vec<String>; 2],
+    running_pages: [std::collections::HashMap<usize, usize>; 2],
     page_numbers: std::collections::HashMap<usize, (i64, bool)>,
     title_page: bool,
     first_page_number: usize,
@@ -160,6 +163,8 @@ impl Writer {
             no_header: Default::default(),
             no_footer: Default::default(),
             blank_refs: String::new(),
+            running_ids: Default::default(),
+            running_pages: Default::default(),
             page_numbers: Default::default(),
             title_page: false,
             first_page_number: 1,
@@ -552,11 +557,16 @@ impl Writer {
                 inl @ (Inline::Tab | Inline::LineBreak | Inline::SoftBreak(_)) => self.break_inline(out, inl, &last_style),
                 Inline::Field { kind, text, style } => {
                     let instr = match kind {
-                        FieldKind::PageNumber => " PAGE ",
-                        FieldKind::PageCount => " NUMPAGES ",
+                        FieldKind::PageNumber => " PAGE ".to_string(),
+                        FieldKind::PageCount => " NUMPAGES ".into(),
+                        FieldKind::StyleRef { level, upper } => format!(" STYLEREF \"heading {level}\"{} ", if *upper { r" \* Upper" } else { "" }),
                     };
-                    let rpr = self.run_props(style);
-                    let _ = write!(out, r#"<w:fldSimple w:instr="{instr}"><w:r>{rpr}<w:t xml:space="preserve">{}</w:t></w:r></w:fldSimple>"#, esc(text));
+                    let mut rpr = self.run_props(style);
+                    if matches!(kind, FieldKind::StyleRef { upper: true, .. }) {
+                        // Capitals also where the switch is ignored (LibreOffice).
+                        rpr = with_caps(&rpr);
+                    }
+                    let _ = write!(out, r#"<w:fldSimple w:instr="{}"><w:r>{rpr}<w:t xml:space="preserve">{}</w:t></w:r></w:fldSimple>"#, esc(&instr), esc(text));
                     last_style = Some(style.clone());
                 }
                 Inline::FootnoteRef(id) => {
@@ -1132,6 +1142,21 @@ impl Writer {
             }
             refs = out;
         }
+        // A page with its own running title uses its own header/footer.
+        if let Some(p) = g.page {
+            let mut out = String::new();
+            for r in refs.split("/>").filter(|r| !r.is_empty()) {
+                let k = if r.starts_with("<w:headerReference") { 0 } else { 1 };
+                if let Some(&v) = self.running_pages[k].get(&p) {
+                    let ty = r.split("w:type=\"").nth(1).and_then(|t| t.split('"').next()).unwrap_or("default");
+                    let _ = write!(out, r#"<w:{}Reference w:type="{ty}" r:id="{}"/>"#, if k == 0 { "header" } else { "footer" }, self.running_ids[k][v]);
+                } else {
+                    out.push_str(r);
+                    out.push_str("/>");
+                }
+            }
+            refs = out;
+        }
         let kind = if g.continuous && !first { r#"<w:type w:val="continuous"/>"# } else { "" };
         // Each page keeps its printed number (front matter in roman numerals,
         // numbering restarted at a chapter, pages that overflowed).
@@ -1501,6 +1526,19 @@ fn core_xml(meta: &DocMeta) -> String {
 const APP_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><Application>pdf2word</Application></Properties>"#;
 
+/// Adds all capitals to run properties, in its place in the schema's order.
+fn with_caps(rpr: &str) -> String {
+    if rpr.is_empty() {
+        return "<w:rPr><w:caps/></w:rPr>".into();
+    }
+    let at = ["<w:smallCaps", "<w:strike", "<w:dstrike", "<w:color", "<w:spacing", "<w:w ", "<w:position", "<w:sz", "<w:u ", "<w:shd", "<w:vertAlign", "</w:rPr>"]
+        .iter()
+        .filter_map(|t| rpr.find(t))
+        .min()
+        .unwrap_or(rpr.len());
+    format!("{}<w:caps/>{}", &rpr[..at], &rpr[at..])
+}
+
 /// Serialises the analysed pages to a DOCX package.
 pub fn write_docx<W: Write + Seek>(out: W, pages: &[PageLayout], meta: &DocMeta, mode: LayoutMode) -> anyhow::Result<()> {
     let mut w = Writer::new(mode);
@@ -1574,6 +1612,22 @@ pub fn write_docx<W: Write + Seek>(out: W, pages: &[PageLayout], meta: &DocMeta,
             overrides.push((format!("/word/{name}"), kind));
             distance = distance.min(e.distance);
             room = room.max(e.distance + e.height + 2.0);
+        }
+        // Running titles: a part per variant (page-by-page layouts).
+        let running = if kind == "header" { &st.running_header } else { &st.running_footer };
+        if mode != LayoutMode::Continuous {
+            let k = (kind == "footer") as usize;
+            for (i, v) in running.variants.iter().enumerate() {
+                let (xml, rels) = write_part(&mut w, v);
+                let name = format!("{kind}{}.xml", 10 + i);
+                let id = w.add_rel(rel, name.clone(), false);
+                w.running_ids[k].push(id);
+                parts.push((name.clone(), xml, rels));
+                overrides.push((format!("/word/{name}"), kind));
+                distance = distance.min(v.distance);
+                room = room.max(v.distance + v.height + 2.0);
+            }
+            w.running_pages[k] = running.pages.iter().map(|(p, r)| (*p, r.variant)).collect();
         }
         if kind == "header" {
             w.header_distance = distance;

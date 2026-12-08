@@ -36,9 +36,13 @@ impl Docx {
 }
 
 fn run(name: &str, mode: LayoutMode) -> Docx {
-    let out = std::env::temp_dir().join(format!("pdf2word-test-{}-{name}-{mode:?}.docx", std::process::id()));
-    let opts = ConvertOptions { layout_mode: mode, ocr_mode: OcrMode::Never, ..Default::default() };
-    convert(&fixture(name), &out, &opts, None, &mut |_| {}).expect("conversion failed");
+    run_with(name, &ConvertOptions { layout_mode: mode, ocr_mode: OcrMode::Never, ..Default::default() })
+}
+
+fn run_with(name: &str, opts: &ConvertOptions) -> Docx {
+    let mode = opts.layout_mode;
+    let out = std::env::temp_dir().join(format!("pdf2word-test-{}-{name}-{mode:?}-{}.docx", std::process::id(), opts.detect_headings));
+    convert(&fixture(name), &out, opts, None, &mut |_| {}).expect("conversion failed");
     let file = std::fs::File::open(&out).unwrap();
     let mut zip = zip::ZipArchive::new(file).unwrap();
     let mut document = String::new();
@@ -696,6 +700,65 @@ fn review_marks_keep_colours_and_free_text_becomes_a_text_box() {
     let boxes = pdf2word_core::page_structure(&fixture("markup.pdf"), None, 0, None).unwrap();
     assert!(boxes.iter().any(|b| b.kind == "textbox" && b.label == "Text box (a free-text annotation)"));
     assert!(boxes.iter().any(|b| b.kind == "comment"));
+}
+
+/// Header parts referenced by the section of the given page (0-based), with
+/// their type (default, even, first).
+fn page_headers(d: &Docx, page: usize) -> Vec<(String, String)> {
+    let sect = d.document.split("<w:sectPr>").nth(page + 1).unwrap_or("");
+    let rels = d.part("word/_rels/document.xml.rels");
+    sect.split("<w:headerReference ")
+        .skip(1)
+        .filter_map(|r| {
+            let ty = r.split("w:type=\"").nth(1)?.split('"').next()?;
+            let id = r.split("r:id=\"").nth(1)?.split('"').next()?;
+            let target = rels.split(&format!("Id=\"{id}\"")).nth(1)?.split("Target=\"").nth(1)?.split('"').next()?;
+            Some((ty.to_string(), d.part(&format!("word/{target}")).to_string()))
+        })
+        .collect()
+}
+
+#[test]
+fn running_heads_follow_the_chapters() {
+    if !pdfium_available() {
+        return;
+    }
+    // Chapter titles in capitals on even pages, the section on odd pages: one
+    // odd and one even header, each with a field that follows the headings.
+    for mode in [LayoutMode::Flow, LayoutMode::Continuous] {
+        let d = run("book.pdf", mode);
+        let headers: Vec<&String> = d.parts.iter().filter(|(k, _)| k.starts_with("word/header")).map(|(_, v)| v).collect();
+        let field = |instr: &str| headers.iter().filter(|h| h.contains(instr)).count();
+        assert_eq!(field(r#"w:instr=" STYLEREF &quot;heading 1&quot; \* Upper ""#), 1, "{mode:?}");
+        assert_eq!(field(r#"w:instr=" STYLEREF &quot;heading 2&quot; ""#), 1, "{mode:?}");
+        assert_eq!(field("<w:caps/>"), 1, "{mode:?}");
+        assert_eq!(field(r#"w:instr=" PAGE ""#), 2, "{mode:?}");
+        assert!(d.part("word/settings.xml").contains("<w:evenAndOddHeaders/>"), "{mode:?}");
+        // The running titles left the body; the headings are there once each.
+        let body = text(&d.document);
+        assert!(!body.contains("EARLY MEASUREMENTS") && !body.contains("LATER SURVEYS"), "{mode:?}");
+        assert_eq!(body.matches("Calibration").count(), 1, "{mode:?}");
+        assert_eq!(body.matches("Inland Sites").count(), 1, "{mode:?}");
+        assert!(d.document.contains(r#"<w:pStyle w:val="Heading1"/>"#) && d.document.contains(r#"<w:pStyle w:val="Heading2"/>"#));
+    }
+    // Chapter openings (pages 1 and 5) have no header in the page-by-page layout
+    // (the first page through its own first-page header).
+    let d = run("book.pdf", LayoutMode::Flow);
+    let blank = |(ty, h): &(String, String), first: bool| (ty == "first") != first || !h.contains("<w:t");
+    assert!(page_headers(&d, 0).iter().any(|h| h.0 == "first") && page_headers(&d, 0).iter().all(|h| blank(h, true)));
+    assert!(page_headers(&d, 4).iter().all(|h| blank(h, false)));
+    assert!(page_headers(&d, 1).iter().any(|h| h.1.contains("STYLEREF &quot;heading 1&quot;")));
+
+    // Without headings to follow, each page keeps its own title.
+    let opts = ConvertOptions { layout_mode: LayoutMode::Flow, ocr_mode: OcrMode::Never, detect_headings: false, navigation: false, ..Default::default() };
+    let d = run_with("book.pdf", &opts);
+    assert!(!d.parts.values().any(|p| p.contains("STYLEREF")));
+    for (page, title) in [(1, "EARLY MEASUREMENTS"), (2, "Calibration"), (3, "EARLY MEASUREMENTS"), (5, "LATER SURVEYS"), (6, "Inland Sites")] {
+        let headers = page_headers(&d, page);
+        assert!(!headers.is_empty() && headers.iter().all(|(_, h)| text(h).contains(title) && h.contains(" PAGE ")), "page {}: {headers:?}", page + 1);
+    }
+    let body = text(&d.document);
+    assert!(!body.contains("EARLY MEASUREMENTS") && !body.contains("LATER SURVEYS"));
 }
 
 #[test]

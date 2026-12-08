@@ -45,7 +45,7 @@ pub fn for_all_paragraphs(pages: &mut [PageLayout], st: &mut DocStructure, f: &m
             tb.inlines = p.inlines;
         }
     }
-    for hf in [st.header.as_mut(), st.footer.as_mut(), st.header_even.as_mut(), st.footer_even.as_mut()].into_iter().flatten() {
+    for hf in st.headers_footers_mut() {
         for_each_paragraph(&mut hf.blocks, f);
     }
     for n in &mut st.footnotes {

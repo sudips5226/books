@@ -179,6 +179,8 @@ pub struct ConvertReport {
     pub embedded_fonts: Vec<String>,
     /// Language used for OCR, if any page was recognised.
     pub ocr_language: Option<String>,
+    /// How headers/footers with running titles (chapter, section) were written.
+    pub running_heads: Option<String>,
 }
 
 /// Cooperative cancellation flag.
@@ -511,13 +513,11 @@ pub fn convert(
     let mut structure = model::DocStructure::default();
     // Page counts are only meaningful when the whole document is converted.
     let total_pages = if selection.len() == total { total } else { 0 };
-    let mut hf_layouts: Vec<(usize, f32, f32)> = Vec::new(); // (which, margin_left, margin_right)
     let mut number_offset = 0i64;
     if opts.headers_footers {
         let hf = structure::extract_headers_footers(&mut raws);
         number_offset = hf.number_offset;
-        let mut build = |(raw, src): (model::RawPage, usize), which: usize| {
-            let footer = which % 2 == 1;
+        let build = |(raw, src): (model::RawPage, usize), footer: bool| {
             let l = layout::analyse_page(&raw, &opts.layout);
             let mut blocks = l.blocks;
             let printed = (src as i64 + 1 + hf.number_offset).max(1) as usize;
@@ -528,13 +528,31 @@ pub fn convert(
             structure::unwrap_single_cell_tables(&mut blocks);
             let height = (content_bottom - content_top).max(0.0).max(structure::blocks_height(&blocks));
             let distance = if footer { (raw.height - content_bottom).max(0.0) } else { l.margin_top };
-            hf_layouts.push((which, l.margin_left, l.margin_right));
-            model::HeaderFooter { blocks, distance, height }
+            model::HeaderFooter { blocks, distance, height, margins: (l.margin_left, l.margin_right) }
         };
-        structure.header = hf.header.map(|h| build(h, 0));
-        structure.footer = hf.footer.map(|f| build(f, 1));
-        structure.header_even = hf.header_even.map(|h| build(h, 2));
-        structure.footer_even = hf.footer_even.map(|f| build(f, 3));
+        // Running titles: the header/footer of the page's side with the page's title.
+        for (footer, titles) in [(false, &hf.running_header), (true, &hf.running_footer)] {
+            let (main, even_template) = if footer { (&hf.footer, &hf.footer_even) } else { (&hf.header, &hf.header_even) };
+            let heads = if footer { &mut structure.running_footer } else { &mut structure.running_header };
+            let mut seen: std::collections::HashMap<(bool, String), usize> = Default::default();
+            for t in titles {
+                let even = t.even && even_template.is_some();
+                let Some((template, src)) = (if even { even_template } else { main }) else { continue };
+                let variant = *seen.entry((even, t.text.clone())).or_insert_with(|| {
+                    let mut raw = template.clone();
+                    let base = raw.styles.len();
+                    raw.styles.extend(t.raw.styles.iter().cloned());
+                    raw.glyphs.extend(t.raw.glyphs.iter().map(|g| model::Glyph { style: g.style + base, link: None, ..g.clone() }));
+                    heads.variants.push(build((raw, *src), footer));
+                    heads.variants.len() - 1
+                });
+                heads.pages.insert(t.page, model::RunningPage { variant, text: t.text.clone(), even });
+            }
+        }
+        structure.header = hf.header.map(|h| build(h, false));
+        structure.footer = hf.footer.map(|f| build(f, true));
+        structure.header_even = hf.header_even.map(|h| build(h, false));
+        structure.footer_even = hf.footer_even.map(|f| build(f, true));
         structure.pages_without_header = hf.pages_without_header.clone();
         structure.page_numbers = hf.page_numbers.clone();
         structure.pages_without_footer = hf.pages_without_footer.clone();
@@ -565,16 +583,9 @@ pub fn convert(
         };
         let ml = median(layouts.iter().map(|l| l.margin_left).collect());
         let mr = median(layouts.iter().map(|l| l.margin_right).collect());
-        for (which, l, r) in hf_layouts {
-            let target = match which {
-                0 => structure.header.as_mut(),
-                1 => structure.footer.as_mut(),
-                2 => structure.header_even.as_mut(),
-                _ => structure.footer_even.as_mut(),
-            };
-            if let Some(hf) = target {
-                structure::shift_blocks(&mut hf.blocks, l - ml, r - mr);
-            }
+        for hf in structure.headers_footers_mut() {
+            let (l, r) = hf.margins;
+            structure::shift_blocks(&mut hf.blocks, l - ml, r - mr);
         }
     }
 
@@ -589,6 +600,13 @@ pub fn convert(
         }
     }
     structure::mark_header_rows(&mut layouts);
+    report.running_heads = structure::running_title_fields(&layouts, &mut structure, opts.layout_mode != LayoutMode::Continuous);
+    if report.running_heads.is_none() && opts.layout_mode != LayoutMode::Continuous {
+        let n = structure.running_header.variants.len() + structure.running_footer.variants.len();
+        if n > 0 {
+            report.running_heads = Some(format!("running titles kept page by page ({n} header/footer variants)"));
+        }
+    }
     navigate::insert_controls(&mut layouts, &fields);
     if opts.annotations {
         navigate::attach_comments(&mut layouts, comments, &mut structure);
@@ -636,7 +654,7 @@ pub fn convert(
             }
         }
         metrics::compensate(&mut layouts, &library);
-        for hf in [structure.header.as_mut(), structure.footer.as_mut(), structure.header_even.as_mut(), structure.footer_even.as_mut()].into_iter().flatten() {
+        for hf in structure.headers_footers_mut() {
             metrics::compensate_blocks(&mut hf.blocks, &library);
         }
         for f in &mut structure.footnotes {

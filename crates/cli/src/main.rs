@@ -959,7 +959,7 @@ fn run(args: Args) -> anyhow::Result<()> {
             Ok(r) => {
                 if !quiet {
                     log::info!(
-                        "wrote {} ({} pages, {} paragraphs, {} tables, {} images{}{}) in {:.1}s",
+                        "wrote {} ({} pages, {} paragraphs, {} tables, {} images{}{}{}) in {:.1}s",
                         output.display(),
                         r.pages,
                         r.paragraphs,
@@ -967,6 +967,7 @@ fn run(args: Args) -> anyhow::Result<()> {
                         r.images,
                         if r.ocr_pages.is_empty() { String::new() } else { format!(", OCR on {} page(s)", r.ocr_pages.len()) },
                         if r.embedded_fonts.is_empty() { String::new() } else { format!(", embedded fonts: {}", r.embedded_fonts.join(", ")) },
+                        r.running_heads.as_ref().map(|h| format!(", {h}")).unwrap_or_default(),
                         start.elapsed().as_secs_f32()
                     );
                 }

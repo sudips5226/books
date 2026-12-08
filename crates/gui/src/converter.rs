@@ -1852,6 +1852,7 @@ impl qobject::Converter {
             let (mut ok, mut failed) = (0usize, 0usize);
             // The fonts copied into the Word files, for the summary.
             let mut fonts: Vec<String> = Vec::new();
+            let mut heads: Vec<String> = Vec::new();
             let started = std::time::Instant::now();
             for (k, (index, input, output)) in jobs.into_iter().enumerate() {
                 if token.is_cancelled() {
@@ -1913,7 +1914,11 @@ impl qobject::Converter {
                             }
                         }
                         let embedded = if r.embedded_fonts.is_empty() { String::new() } else { format!(", embedded fonts: {}", r.embedded_fonts.join(", ")) };
-                        (ItemStatus::Done, format!("{} page(s), {} paragraphs, {} tables, {} images{ocr}{embedded} in {secs:.1}s", r.pages, r.paragraphs, r.tables, r.images))
+                        let running = r.running_heads.as_ref().map(|h| format!(", {h}")).unwrap_or_default();
+                        if let Some(h) = &r.running_heads {
+                            heads.push(h.clone());
+                        }
+                        (ItemStatus::Done, format!("{} page(s), {} paragraphs, {} tables, {} images{ocr}{embedded}{running} in {secs:.1}s", r.pages, r.paragraphs, r.tables, r.images))
                     }
                     Err(e) => {
                         failed += 1;
@@ -1952,7 +1957,12 @@ impl qobject::Converter {
                         1..=6 => format!("; fonts embedded: {}", fonts.join(", ")),
                         n => format!("; fonts embedded: {} and {} more", fonts[..5].join(", "), n - 5),
                     };
-                    format!("{ok} Word document{} created in {secs:.1}s{embedded}", if ok == 1 { "" } else { "s" })
+                    let running = match heads.len() {
+                        0 => String::new(),
+                        1 if ok == 1 => format!("; {}", heads[0]),
+                        n => format!("; running heads kept in {n} of them"),
+                    };
+                    format!("{ok} Word document{} created in {secs:.1}s{embedded}{running}", if ok == 1 { "" } else { "s" })
                 } else {
                     format!("{ok} converted, {failed} failed")
                 };

@@ -453,6 +453,8 @@ pub enum Inline {
 pub enum FieldKind {
     PageNumber,
     PageCount,
+    /// The text of the nearest heading of this level (1-based), in capitals if `upper`.
+    StyleRef { level: u8, upper: bool },
 }
 
 /// Numbering format of a list level.
@@ -501,6 +503,29 @@ pub struct HeaderFooter {
     pub distance: f32,
     /// Height of the content on the source page, points.
     pub height: f32,
+    /// Left and right margins of the page it was laid out on (its indents
+    /// are moved onto the body margins).
+    pub margins: (f32, f32),
+}
+
+/// Running heads: header (or footer) text that changes through the document,
+/// such as the chapter and section titles of a book.
+#[derive(Clone, Debug, Default)]
+pub struct RunningHeads {
+    /// Complete header/footer variants, one per running title (and side).
+    pub variants: Vec<HeaderFooter>,
+    /// The variant each page uses, by PDF page index.
+    pub pages: std::collections::HashMap<usize, RunningPage>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RunningPage {
+    /// Index into [`RunningHeads::variants`].
+    pub variant: usize,
+    /// The running title as printed.
+    pub text: String,
+    /// The page uses the even-page header/footer (two-sided layouts).
+    pub even: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -538,12 +563,27 @@ pub struct DocStructure {
     pub pages_without_footer: Vec<usize>,
     /// Printed page numbers (value, roman numerals) by PDF page index.
     pub page_numbers: std::collections::HashMap<usize, (i64, bool)>,
+    /// Headers/footers whose running title changes from page to page (page-by-page
+    /// layouts). Empty when the titles became fields that follow the headings.
+    pub running_header: RunningHeads,
+    pub running_footer: RunningHeads,
     pub lists: Vec<ListDef>,
     pub footnotes: Vec<Footnote>,
     /// Paragraph styles; the first one is "Normal".
     pub styles: Vec<StyleDef>,
     /// Review comments; paragraphs refer to them by index.
     pub comments: Vec<RawComment>,
+}
+
+impl DocStructure {
+    /// Every header and footer, running-title variants included.
+    pub fn headers_footers_mut(&mut self) -> impl Iterator<Item = &mut HeaderFooter> {
+        [self.header.as_mut(), self.footer.as_mut(), self.header_even.as_mut(), self.footer_even.as_mut()]
+            .into_iter()
+            .flatten()
+            .chain(self.running_header.variants.iter_mut())
+            .chain(self.running_footer.variants.iter_mut())
+    }
 }
 
 /// A node of an equation tree (serialised as OMML).

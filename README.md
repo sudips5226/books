@@ -21,7 +21,7 @@ layout and formatting of the original, including scanned pages through OCR.
 | Fonts | the PDF's own fonts are **embedded** into the DOCX when their licence allows: TrueType as it is (subset fonts get a rebuilt Unicode map), Type 1 and CFF (LaTeX, print) **rebuilt as TrueType** with the same outlines; otherwise each run gets **character spacing / scaling** so that it keeps its PDF width with the font Word substitutes (built-in metrics of Word's core fonts plus installed system fonts) |
 | Paragraphs | left/centre/right/justified alignment, left/right indents, first-line and hanging indents, exact line pitch, original vertical spacing, tab stops (including right tabs for page numbers), hyphenation joined in flowing text, intentional line breaks (addresses, titles) kept |
 | Styles | **paragraph styles** built from the document: Normal from the body text, Heading 1–6, Caption, Footnote Text, TOC 1–3 and recurring formats; runs only carry what differs from their style, so restyling the document in Word works |
-| Structure | multi-column layouts (recursive XY-cut, reading order preserved); **Word lists** (bullets, numbers, letters, roman numerals, nested levels) instead of typed markers; **headers and footers** from repeated page tops/bottoms, with **PAGE/NUMPAGES fields**, a distinct first page, even/odd pages of two-sided layouts, roman-numbered front matter and chapter openings without header; **footnotes** whose markers appear in the text |
+| Structure | multi-column layouts (recursive XY-cut, reading order preserved); **Word lists** (bullets, numbers, letters, roman numerals, nested levels) instead of typed markers; **headers and footers** from repeated page tops/bottoms, with **PAGE/NUMPAGES fields**, a distinct first page, even/odd pages of two-sided layouts, roman-numbered front matter and chapter openings without header; **running heads** (the chapter or section title beside the page number) become **STYLEREF fields** that follow the headings, or else headers of their own page by page; **footnotes** whose markers appear in the text |
 | Navigation | the **PDF outline** sets heading levels and bookmarks (Word's navigation pane mirrors it); **links inside the document** become hyperlinks to bookmarks; **tables of contents** become TOC paragraphs with dot leaders, links to the headings and a TOC field Word can update |
 | Review & forms | sticky notes and commented markup become **Word comments** (author, date); highlight, underline, squiggly and strike-out annotations format the text they cover, in **their own colours** (highlights as shading, coloured and wavy underlines); **free-text notes become text boxes** with their font, colour, fill and border, editable in Word; callouts, ink, shapes and stamps are kept as transparent pictures over the page; **form fields** (text, check boxes, radio buttons, lists) become **content controls** with their values |
 | Scripts | **right-to-left** Hebrew and Arabic (visual → logical order, mirrored brackets, Arabic presentation forms normalised, bidi paragraphs and tables); **rotated text** and **vertical East Asian text** as positioned text boxes |
@@ -798,10 +798,14 @@ table joining and the DOCX writer. Integration tests
 bare CID-keyed CFF) from `cargo run -p pdf2word-core --example make_cff_fixture`, and
 `aligned.pdf` (math.pdf's page with an `align` block added in its own fonts) from
 `cargo run -p pdf2word-core --example make_align_fixture`. `markup.pdf` (coloured highlight,
-underline, squiggly and strike-out marks and a free-text note) comes from `make_test_pdfs.py`. The integration tests check:
+underline, squiggly and strike-out marks and a free-text note) and `book.pdf` (seven A5
+pages, two chapters, running heads on the outer side) come from `make_test_pdfs.py`. The integration tests check:
 
 * headings, merged cells, formatting, links, lists, reading order, alignment;
 * headers/footers with page fields and a blank first page, nested Word lists, footnotes, paragraph styles;
+* running heads: the chapter (in capitals) on even pages and the section on odd pages become
+  `STYLEREF` fields in flow and continuous mode, chapter openings keep no header, and without
+  headings each page gets a header with its own title;
 * booktabs tables, repeated header rows, and continuous mode joining pages, columns and tables;
 * outline headings and bookmarks, the TOC field and links, comments, highlights, content controls, editable chart shapes;
 * review marks in their colours on their words only (a green highlight, a red underline, a blue wavy
@@ -885,8 +889,8 @@ python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pill
 python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
 ```
 
-Twenty scenes open a fixture in the app off screen, run one of its demos
-(opening a PDF, the detected structure of a page of equations and of a page of review marks, a LaTeX paper converted with its Type 1 fonts embedded, editing a line, find and replace, a paragraph flowing around
+Twenty-one scenes open a fixture in the app off screen, run one of its demos
+(opening a PDF, the detected structure of a page of equations and of a page of review marks, a LaTeX paper converted with its Type 1 fonts embedded, a small book converted with headers that follow its chapters, editing a line, find and replace, a paragraph flowing around
 a table on to the next page, comments, headers and a
 watermark, a shape, the accessibility panel, a file made PDF/UA-1, form fields placed, a file made smaller, a file signed, comparing, a scan made
 searchable and searched, a line of a scan rewritten, words of a scan
@@ -999,9 +1003,13 @@ picture.
   back to another font. LibreOffice applies kerning by default, so line breaks
   can differ slightly there. Word does not kern unless told to.
 * **Headers and footers** are taken from one representative page (two for
-  two-sided layouts). Running titles that change from chapter to chapter stay
-  in the page body, and a footer is moved towards the page edge where it would
-  otherwise take room the body text needs.
+  two-sided layouts). A running title is recognised only on the line of the
+  page number or other repeated header text; one alone on its line stays in
+  the page body. Titles that repeat a heading (matched by its text, also in
+  capitals) become `STYLEREF` fields; others are kept page by page, and in
+  continuous mode, where pages are not kept, they are left out. A footer is
+  moved towards the page edge where it would otherwise take room the body
+  text needs.
 * **Continuous mode** joins paragraphs on textual evidence (no sentence end,
   lower-case continuation); floating pictures are anchored to the nearest
   paragraph, so they move with the text.
