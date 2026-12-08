@@ -755,6 +755,152 @@ fn text_flows_into_the_next_column_and_a_new_page() {
     assert!(!words(0).iter().any(|w| w == "c1l39"));
 }
 
+/// Lines of `n` numbered words-lines starting at baseline `y`, 14 pt apart.
+fn numbered_lines(tag: &str, n: usize, y: usize) -> String {
+    (0..n).map(|i| format!("BT /F1 10 Tf 72 {} Td ({tag}{i:02} alpha beta gamma delta eps) Tj ET\n", y - i * 14)).collect()
+}
+
+/// The words of a page in reading order (one column, top to bottom).
+fn column_words(path: &Path, page: usize) -> Vec<String> {
+    let pt = page_text(path, None, page, None).unwrap();
+    let mut items = pt.items.clone();
+    items.sort_by_key(|i| ((i.baseline * 1000.0).round() as i64, (i.x * 1000.0).round() as i64));
+    items.iter().flat_map(|i| i.text.split_whitespace().map(str::to_string).collect::<Vec<_>>()).collect()
+}
+
+#[test]
+fn flowing_text_goes_around_pictures() {
+    if !pdfium_available() {
+        return;
+    }
+    // A paragraph, a picture below it, and text below the picture that
+    // reaches the bottom of the page.
+    let content = format!("{}q 300 0 0 100 72 470 cm /Im1 Do Q\n{}", numbered_lines("p", 10, 720), numbered_lines("t", 26, 450));
+    let input = make_pdf_with_image("flow-pic.pdf", &content, 6, 2);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let p = pt.paragraphs.iter().find(|p| p.text.starts_with("p00")).expect("paragraph");
+    let objects: Vec<_> = p.items.iter().flat_map(|i| pt.items[*i].objects.clone()).collect();
+    let extra = "added words ".repeat(24);
+    let text = format!("{} {}", p.text, extra.trim());
+    let out = tmp("flow-pic-out.pdf");
+    let format = ParagraphFormat { align: Some(Align::Left), ..Default::default() };
+    apply_edits(&input, None, &[TextEdit::Paragraph { page: 0, objects, text, fit: false, push_down: true, flow: true, spans: Vec::new(), format }], &out, None).unwrap();
+    assert_eq!(pdf2word_core::inspect(&out, None, None).unwrap().pages, 2, "the text at the bottom moves to a new page");
+    // No text covers the picture (72..372 x 470..570 in PDF points).
+    let after = page_text(&out, None, 0, None).unwrap();
+    let (pl, pr, pt_, pb) = (72.0 / 612.0, 372.0 / 612.0, (792.0 - 570.0) / 792.0, (792.0 - 470.0) / 792.0);
+    for i in &after.items {
+        let hit = i.x < pr - 0.002 && i.x + i.w > pl + 0.002 && i.y < pb - 0.002 && i.y + i.h > pt_ + 0.002;
+        assert!(!hit, "{:?} is drawn over the picture", i.text);
+    }
+    // The picture is still there, where it was.
+    let im = &after.images[0];
+    assert!((im.x - pl).abs() < 0.002 && (im.y - pt_).abs() < 0.002, "{im:?}");
+    // Every word is still there, in order.
+    let mut expect: Vec<String> = Vec::new();
+    for i in 0..10 {
+        expect.extend(format!("p{i:02} alpha beta gamma delta eps").split_whitespace().map(str::to_string));
+    }
+    expect.extend(extra.split_whitespace().map(str::to_string));
+    for i in 0..26 {
+        expect.extend(format!("t{i:02} alpha beta gamma delta eps").split_whitespace().map(str::to_string));
+    }
+    let all: Vec<String> = column_words(&out, 0).into_iter().chain(column_words(&out, 1)).collect();
+    assert_eq!(all, expect);
+    assert!(column_words(&out, 1).iter().any(|w| w == "t25"));
+    // The text below the picture keeps its distance to the text above it
+    // (it does not keep the picture's height as well).
+    let bottom_of_added = after.items.iter().filter(|i| i.text.contains("added") || i.text.contains("words")).map(|i| (i.y + i.h) * after.height).fold(0.0f32, f32::max);
+    let t00 = after.items.iter().find(|i| i.text.starts_with("t00")).map(|i| i.y * after.height).unwrap();
+    assert!(t00 > bottom_of_added && t00 - bottom_of_added < 40.0, "added text ends at {bottom_of_added}, t00 starts at {t00}");
+}
+
+#[test]
+fn tables_stay_in_place_while_text_flows_around_them() {
+    if !pdfium_available() {
+        return;
+    }
+    // A paragraph, a ruled 3 x 2 table, and text below it down to the footer band.
+    let mut grid = String::from("0.5 w\n");
+    for y in [570, 550, 530, 510] {
+        grid.push_str(&format!("72 {y} m 372 {y} l S\n"));
+    }
+    for x in [72, 222, 372] {
+        grid.push_str(&format!("{x} 510 m {x} 570 l S\n"));
+    }
+    for (r, y) in [556, 536, 516].iter().enumerate() {
+        for (c, x) in [78, 228].iter().enumerate() {
+            grid.push_str(&format!("BT /F1 10 Tf {x} {y} Td (cell{r}{c}) Tj ET\n"));
+        }
+    }
+    let content = format!("{}{grid}{}", numbered_lines("p", 10, 720), numbered_lines("t", 30, 480));
+    let input = make_pdf("flow-table.pdf", &content, 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let cells_before: Vec<(String, f32, f32)> = pt.items.iter().filter(|i| i.text.starts_with("cell")).map(|i| (i.text.clone(), i.x, i.y)).collect();
+    assert_eq!(cells_before.len(), 6);
+    let p = pt.paragraphs.iter().find(|p| p.text.starts_with("p00")).expect("paragraph");
+    let objects: Vec<_> = p.items.iter().flat_map(|i| pt.items[*i].objects.clone()).collect();
+    let extra = "added words ".repeat(12);
+    let text = format!("{} {}", p.text, extra.trim());
+    let out = tmp("flow-table-out.pdf");
+    let format = ParagraphFormat { align: Some(Align::Left), ..Default::default() };
+    apply_edits(&input, None, &[TextEdit::Paragraph { page: 0, objects, text, fit: false, push_down: true, flow: true, spans: Vec::new(), format }], &out, None).unwrap();
+    let after = page_text(&out, None, 0, None).unwrap();
+    // The cells keep their text and place.
+    let cells_after: Vec<(String, f32, f32)> = after.items.iter().filter(|i| i.text.starts_with("cell")).map(|i| (i.text.clone(), i.x, i.y)).collect();
+    assert_eq!(cells_after.len(), 6, "{cells_after:?}");
+    for (b, a) in cells_before.iter().zip(&cells_after) {
+        assert!(b.0 == a.0 && (b.1 - a.1).abs() < 0.002 && (b.2 - a.2).abs() < 0.002, "{b:?} moved to {a:?}");
+    }
+    // Nothing else is drawn over the table (72..372 x 510..570).
+    let (tl, tr, tt, tb) = (72.0 / 612.0, 372.0 / 612.0, (792.0 - 570.0) / 792.0, (792.0 - 510.0) / 792.0);
+    for i in after.items.iter().filter(|i| !i.text.starts_with("cell")) {
+        let hit = i.x < tr - 0.002 && i.x + i.w > tl + 0.002 && i.y < tb - 0.002 && i.y + i.h > tt + 0.002;
+        assert!(!hit, "{:?} is drawn over the table", i.text);
+    }
+    // The other words are all there, in order, on the two pages.
+    let mut expect: Vec<String> = Vec::new();
+    for i in 0..10 {
+        expect.extend(format!("p{i:02} alpha beta gamma delta eps").split_whitespace().map(str::to_string));
+    }
+    expect.extend(extra.split_whitespace().map(str::to_string));
+    for i in 0..30 {
+        expect.extend(format!("t{i:02} alpha beta gamma delta eps").split_whitespace().map(str::to_string));
+    }
+    let all: Vec<String> = column_words(&out, 0).into_iter().chain(column_words(&out, 1)).filter(|w| !w.starts_with("cell")).collect();
+    assert_eq!(all, expect);
+}
+
+#[test]
+fn text_below_moves_up_when_a_paragraph_gets_shorter() {
+    if !pdfium_available() {
+        return;
+    }
+    let content = format!("{}{}", numbered_lines("p", 10, 720), numbered_lines("t", 5, 570));
+    let input = make_pdf("shorter.pdf", &content, 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let p = pt.paragraphs.iter().find(|p| p.text.starts_with("p00")).expect("paragraph");
+    let objects: Vec<_> = p.items.iter().flat_map(|i| pt.items[*i].objects.clone()).collect();
+    let top_of = |pt: &pdf2word_core::edit::PageText, w: &str| pt.items.iter().find(|i| i.text.starts_with(w)).map(|i| i.baseline * pt.height).unwrap();
+    let before = top_of(&pt, "t00");
+    let p_before = top_of(&pt, "p00");
+    for (push, moved) in [(true, true), (false, false)] {
+        let out = tmp(&format!("shorter-{push}.pdf"));
+        let edit = TextEdit::Paragraph { page: 0, objects: objects.clone(), text: "p00 short now".into(), fit: false, push_down: push, flow: false, spans: Vec::new(), format: Default::default() };
+        apply_edits(&input, None, &[edit], &out, None).unwrap();
+        let after = page_text(&out, None, 0, None).unwrap();
+        let t = top_of(&after, "t00");
+        if moved {
+            // Nine lines fewer: the text below moves up by nine lines, keeping its distance.
+            assert!((before - t - 9.0 * 14.0).abs() < 1.5, "t00 moved from {before} to {t}");
+            assert!((top_of(&after, "t04") - t - 4.0 * 14.0).abs() < 0.5);
+            assert!((t - top_of(&after, "p00") - (before - p_before - 9.0 * 14.0)).abs() < 1.5);
+        } else {
+            assert!((before - t).abs() < 0.5, "without push-down the text stays: {before} -> {t}");
+        }
+    }
+}
+
 fn para_objects(pt: &pdf2word_core::edit::PageText, start: &str) -> Vec<Vec<usize>> {
     let para = pt.paragraphs.iter().find(|p| p.text.starts_with(start)).unwrap_or_else(|| panic!("no paragraph {start:?}"));
     para.items.iter().flat_map(|i| pt.items[*i].objects.clone()).collect()

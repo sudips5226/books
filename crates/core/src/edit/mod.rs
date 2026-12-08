@@ -3813,6 +3813,19 @@ impl<'a, 'b> Session<'a, 'b> {
                 }
                 None => self.ctx.note(format!("Page {}: the paragraph is now longer and may overlap what follows it.", page + 1)),
             }
+        } else if (opt.push_down || opt.flow) && w.grown < -0.3 * w.pitch.abs() {
+            // Fewer lines: the text below in the column moves up to close
+            // the gap (as far as the next picture or a wide gap).
+            let (vp, _) = Self::wrapped_shift(a, &w, -w.grown);
+            let pitch_d = Self::wrapped_shift(a, &w, -w.pitch).1.abs();
+            for r in self.text_below(a, para, &w.runs, 0.0, pitch_d.max(1.0)).unwrap_or_default() {
+                let paths = a.run_paths(r);
+                if paths.iter().any(|p| touched.contains(p)) {
+                    continue;
+                }
+                touched.extend(paths.iter().cloned());
+                self.move_objects(plan, a, &paths, vp)?;
+            }
         }
         self.place_wrapped(plan, &w)
     }

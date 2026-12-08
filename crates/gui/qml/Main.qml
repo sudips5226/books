@@ -3759,8 +3759,11 @@ ApplicationWindow {
                                 CheckBox {
                                     id: pushBox
                                     visible: editor.para
-                                    text: "Move the text below down"
+                                    text: "Move the text below with it"
                                     checked: true
+                                    ToolTip.visible: hovered
+                                    ToolTip.delay: 600
+                                    ToolTip.text: "Text below in the column moves down when the paragraph gets longer and up when it gets shorter"
                                     onToggled: editor.schedulePreview()
                                 }
                                 CheckBox {
@@ -3768,6 +3771,9 @@ ApplicationWindow {
                                     visible: editor.para
                                     text: "Flow on to the next column and page"
                                     checked: false
+                                    ToolTip.visible: hovered
+                                    ToolTip.delay: 600
+                                    ToolTip.text: "What no longer fits moves to the next column or page (a page is added at the end if needed); pictures, tables and framed text stay where they are and the text goes around them"
                                     onToggled: editor.schedulePreview()
                                 }
                                 Item { Layout.fillWidth: true }
@@ -4881,7 +4887,15 @@ ApplicationWindow {
         interval: 2500
         onTriggered: conv.enableEditing(true)
     }
-    readonly property bool paraDemo: conv.editDemo.startsWith("para:")
+    readonly property bool paraDemo: conv.editDemo.startsWith("para:") || conv.editDemo.startsWith("flow:")
+    // "flow:text" adds text to the first long paragraph with Flow on ticked
+    // and applies it: what follows moves around the table and onto the next page.
+    readonly property bool flowDemo: conv.editDemo.startsWith("flow:")
+    Timer {
+        running: window.flowDemo
+        interval: 5500
+        onTriggered: editor.apply(-1)
+    }
     readonly property bool ocrDemo: conv.editDemo === "ocr"
     readonly property bool findDemo: conv.editDemo.startsWith("find:")
     readonly property bool pageDemo: conv.editDemo.startsWith("page:")
@@ -5474,7 +5488,7 @@ ApplicationWindow {
         interval: 3000
         onTriggered: conv.compareWith(Qt.url("file://" + conv.editDemo.substring(8)))
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "pdfua" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit|sign):/.test(conv.editDemo) || conv.editDemo === "fields" || conv.editDemo === "shrink"
+    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "pdfua" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit|sign|flow):/.test(conv.editDemo) || conv.editDemo === "fields" || conv.editDemo === "shrink"
     Timer {
         running: window.richDemo
         interval: 4000
@@ -5564,8 +5578,12 @@ ApplicationWindow {
             var k = 0
             for (var i = 0; i < window.paragraphs.length; i++)
                 if (window.paragraphs[i].lines > window.paragraphs[k].lines) k = i
+            if (window.flowDemo)
+                for (i = 0; i < window.paragraphs.length; i++)
+                    if (window.paragraphs[i].lines >= 3) { k = i; break }
             window.openEditor(k)
             paraField.insert(paraField.length, " " + conv.editDemo.substring(5))
+            if (window.flowDemo) flowBox.checked = true
             editor.schedulePreview()
         }
     }

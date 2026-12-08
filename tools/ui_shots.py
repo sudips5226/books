@@ -42,6 +42,8 @@ SCENES = [
     ("start", "report.pdf", "", "a PDF opened, with the conversion settings"),
     ("edit-text", "report.pdf", "text", "a line replaced and the text editor open on another"),
     ("find", "report.pdf", "find:Revenue", "find and replace with its matches marked"),
+    ("flow", "report.pdf", "flow:This paragraph has grown by several lines, so the text below it moves down: it goes around the table, which stays where it is, and what no longer fits on the page goes on to the next one, as in a word processor.",
+     "a paragraph made longer with Flow on: the text below moves around the table and on to the next page"),
     ("comment", "report.pdf", "comment:Check these figures", "comments: a note, marked text and the list"),
     ("marks", "report.pdf", "marks:DRAFT", "header, footer and watermark"),
     ("shape", "report.pdf", "shape:", "a shape drawn and selected"),

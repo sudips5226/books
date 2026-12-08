@@ -217,7 +217,10 @@ bold, italic or underlined (Ctrl+B/I/U), struck through, raised or lowered,
 another size, font or colour, and set the paragraph's alignment, line
 spacing, indents, space before and after, or a list marker. It wraps over as
 many lines as it needs (the editor grows with it), and the text below moves down (or the paragraph gets
-smaller to fit); drag the
+smaller to fit), or up when it gets shorter. With **Flow on to the next
+column and page** ticked, what no longer fits goes on in the next column and
+then the next page (a page is added at the end when needed), around
+pictures, tables and framed text, which stay where they are; drag the
 handles on its sides to change the width it wraps in, or the one on top to
 move it. Click empty space to add text (several lines, any installed font,
 bold, italic, underline, strike-through, any colour), or drag a box there
@@ -401,6 +404,16 @@ start and end of the line are kept as they were too.
   letters closer and narrower, and only then reduces the size. When text
   flows on to the next column or page, a paragraph never leaves a single
   first line (orphan) or last line (widow) alone.
+* **Text flow.** With `TextEdit::Paragraph { flow: true, .. }` the lines below
+  a paragraph that grew move down its column, past the pictures in their
+  way (keeping their distance to the text above, not the picture's height
+  as well), and what passes the bottom of the body text moves to the top of
+  the next column, then to the next page, whose text moves down in turn;
+  pages are added at the end when needed. Drawings that touch each other
+  count as one block (a table's grid and shading, a frame, a chart): over two
+  or more lines of text they keep those lines in place, and flowing text goes
+  around them. A paragraph that got shorter (with `push_down` or `flow`)
+  pulls the text below it in its column up, as far as the next picture.
 * **Text boxes.** New text with `NewTextStyle::width` wraps at word
   boundaries inside a box of that width, its lines aligned by
   `NewTextStyle::align`; new lines in the text start new paragraphs.
@@ -817,7 +830,13 @@ table joining and the DOCX writer. Integration tests
   the photo to its largest use at 150 dpi as JPEG and the drawing losslessly,
   keeps the annotation's picture's size, and the page stays within 0.2% of
   its pixels; strong is smaller still; a signed file is told its signature
-  breaks.
+  breaks;
+* text flow: a paragraph that grows above a picture, and above a ruled table,
+  sends the text below around it (nothing drawn over it, the table's cells in
+  place, the text below the picture at its old distance) and on to a new page
+  with every word in order; a paragraph that gets shorter pulls the text
+  below up by the lines it lost, keeping its spacing, and leaves it alone
+  without push-down.
 
 Without PDFium (or Tesseract language data), those tests are skipped.
 
@@ -856,8 +875,9 @@ python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pill
 python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
 ```
 
-Sixteen scenes open a fixture in the app off screen, run one of its demos
-(opening a PDF, editing a line, find and replace, comments, headers and a
+Seventeen scenes open a fixture in the app off screen, run one of its demos
+(opening a PDF, editing a line, find and replace, a paragraph flowing around
+a table on to the next page, comments, headers and a
 watermark, a shape, the accessibility panel, a file made PDF/UA-1, form fields placed, a file made smaller, a file signed, comparing, a scan made
 searchable and searched, a line of a scan rewritten, words of a scan
 replaced in their own bold, italic and colour, a line of a signed letter
@@ -991,8 +1011,11 @@ picture.
   an installed font, so they can look different (Arabic and other scripts
   that join letters always use an installed font). Paragraph detection is
   heuristic: lines of one paragraph that are far apart or in different sizes
-  are edited separately. Pushing text down when a paragraph grows moves only
-  the text of its column, and only when there is room above the next picture
-  or the page margin. Outlined text is recognised by OCR: the font is chosen
+  are edited separately. Moving text when a paragraph grows or shrinks moves
+  only the text of its column; without *Flow on* only when there is room
+  above the next picture or the page margin, and text pulled up stops at the
+  next picture. Text that flowed on to the next page does not come back when
+  the paragraph is later shortened. Pictures and tables stay where they are
+  rather than moving with the text. Outlined text is recognised by OCR: the font is chosen
   by style (serif, sans, monospace), not by name. Vertical text is not
   edited. Editing invalidates digital signatures.
