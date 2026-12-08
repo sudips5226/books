@@ -2120,6 +2120,17 @@ ApplicationWindow {
                                 ToolTip.visible: hover.containsMouse
                                 ToolTip.text: modelData.label
                                 ToolTip.delay: 300
+                                // Equations say what they were rebuilt as.
+                                Rectangle {
+                                    visible: modelData.kind === "equation" && modelData.label !== "Equation"
+                                    anchors.left: parent.left
+                                    anchors.bottom: parent.top
+                                    width: eqCaption.implicitWidth + 8
+                                    height: eqCaption.implicitHeight + 2
+                                    color: parent.kindColor
+                                    radius: 2
+                                    Label { id: eqCaption; anchors.centerIn: parent; text: modelData.label; color: "white"; font.pixelSize: 10 }
+                                }
                             }
                         }
                     }
@@ -4886,7 +4897,8 @@ ApplicationWindow {
     // PDF2WORD_EDIT_DEMO="text": turns on editing, replaces the first text run
     // and opens the editor on the second.
     Timer {
-        running: conv.editDemo.length > 0
+        // Every demo but the structure view edits.
+        running: conv.editDemo.length > 0 && conv.editDemo !== "structure"
         interval: 2500
         onTriggered: conv.enableEditing(true)
     }
@@ -5357,6 +5369,12 @@ ApplicationWindow {
         interval: 12500
         onTriggered: conv.markPdfua()
     }
+    // "structure": the detected structure shown over the page.
+    Timer {
+        running: conv.editDemo === "structure"
+        interval: 2500
+        onTriggered: conv.setStructureVisible(true)
+    }
     // "shrink": makes the file smaller (medium), the dialog showing how much.
     Timer {
         running: conv.editDemo === "shrink"
@@ -5491,7 +5509,7 @@ ApplicationWindow {
         interval: 3000
         onTriggered: conv.compareWith(Qt.url("file://" + conv.editDemo.substring(8)))
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "pdfua" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit|sign|flow):/.test(conv.editDemo) || conv.editDemo === "fields" || conv.editDemo === "shrink"
+    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "pdfua" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit|sign|flow):/.test(conv.editDemo) || conv.editDemo === "fields" || conv.editDemo === "shrink" || conv.editDemo === "structure"
     Timer {
         running: window.richDemo
         interval: 4000

@@ -547,6 +547,12 @@ pub enum MathNode {
     Radical { degree: Option<Vec<MathNode>>, body: Vec<MathNode> },
     /// Big operator (∑, ∫, ∏ …) with limits above/below.
     Nary { op: char, sub: Option<Vec<MathNode>>, sup: Option<Vec<MathNode>>, body: Vec<MathNode> },
+    /// Delimiters that grow with what they enclose; `None` is an invisible
+    /// side (the open right side of a case distinction).
+    Delim { open: Option<char>, close: Option<char>, body: Vec<MathNode> },
+    /// Rows of cells. `align` has one letter per column (`l`, `c`, `r`);
+    /// `gap` is a fixed space between columns in points (Word's default when None).
+    Matrix { rows: Vec<Vec<Vec<MathNode>>>, align: String, gap: Option<f32> },
 }
 
 impl MathNode {
@@ -594,6 +600,15 @@ impl MathNode {
                         s.push_str(&Self::plain(p));
                     }
                     s.push_str(&Self::plain(body));
+                }
+                MathNode::Delim { open, close, body } => {
+                    s.extend(open);
+                    s.push_str(&Self::plain(body));
+                    s.extend(close);
+                }
+                MathNode::Matrix { rows, .. } => {
+                    let rows: Vec<String> = rows.iter().map(|r| r.iter().map(|c| Self::plain(c)).collect::<Vec<_>>().join("&")).collect();
+                    s.push_str(&rows.join(";"));
                 }
             }
         }

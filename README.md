@@ -25,7 +25,7 @@ layout and formatting of the original, including scanned pages through OCR.
 | Navigation | the **PDF outline** sets heading levels and bookmarks (Word's navigation pane mirrors it); **links inside the document** become hyperlinks to bookmarks; **tables of contents** become TOC paragraphs with dot leaders, links to the headings and a TOC field Word can update |
 | Review & forms | sticky notes and commented markup become **Word comments** (author, date); highlight, underline and strike-out annotations format the text they cover; ink, shapes and stamps are kept as transparent pictures over the page; **form fields** (text, check boxes, radio buttons, lists) become **content controls** with their values |
 | Scripts | **right-to-left** Hebrew and Arabic (visual → logical order, mirrored brackets, Arabic presentation forms normalised, bidi paragraphs and tables); **rotated text** and **vertical East Asian text** as positioned text boxes |
-| Equations | maths fonts (TeX, Cambria Math, STIX …) become **native Word equations (OMML)**: fractions, radicals, sums/integrals with limits, super/subscripts, inline and display; matrices and case distinctions are kept as pictures |
+| Equations | maths fonts (TeX, Cambria Math, STIX …) become **native Word equations (OMML)**: fractions, radicals, sums/integrals with limits, super/subscripts, inline and display; **matrices** and **case distinctions** become Word matrices inside growing delimiters, and the lines of an **aligned block** (`align`) one equation with the lines lined up at their relation signs |
 | Tables | ruled tables with merged cells (row/column spans), per-edge borders, cell shading; **booktabs tables** (horizontal rules only); whitespace-aligned tables (invoices, statements) with per-column alignment; a distinct first row repeats as **header row** on every page |
 | Graphics | embedded raster images (PNG/JPEG); **simple vector charts and diagrams as editable shapes and text boxes** (with the picture as fallback), other figures rasterised with their labels; background images/watermarks behind text; pictures with text flowing beside them; text inside pictures becomes their **alternative text** |
 | Pages | page size and orientation per page, margins derived from content, one section per page so pages stay aligned (or one continuous flow, see below) |
@@ -184,7 +184,8 @@ each shows its progress and result, and its document can be opened from
 there. The Word documents go next to each PDF or into a chosen **output
 folder**. Page through the preview of the selected file; **Show detected
 structure** draws the headings, paragraphs, lists, tables, columns,
-pictures, editable figures and comments the converter finds on the page.
+pictures, editable figures, equations and comments the converter finds on the page;
+an equation says what it becomes (a matrix, a case distinction, aligned lines).
 Choose the layout mode and the content, structure and OCR options; they are
 remembered for the next start. Conversions run in the background and can be
 cancelled.
@@ -794,7 +795,9 @@ table joining and the DOCX writer. Integration tests
 `python3 tools/make_test_pdfs.py DIR`, which needs `reportlab`, `pypdf`,
 `fonttools`, `python-bidi` and `arabic-reshaper`. `math.pdf` comes from
 `pdflatex tools/math-fixture.tex`, and `cff.pdf` (two lines in Inter set as OpenType CFF and
-bare CID-keyed CFF) from `cargo run -p pdf2word-core --example make_cff_fixture`. The integration tests check:
+bare CID-keyed CFF) from `cargo run -p pdf2word-core --example make_cff_fixture`, and
+`aligned.pdf` (math.pdf's page with an `align` block added in its own fonts) from
+`cargo run -p pdf2word-core --example make_align_fixture`. The integration tests check:
 
 * headings, merged cells, formatting, links, lists, reading order, alignment;
 * headers/footers with page fields and a blank first page, nested Word lists, footnotes, paragraph styles;
@@ -807,7 +810,8 @@ bare CID-keyed CFF) from `cargo run -p pdf2word-core --example make_cff_fixture`
   the PDF's outline (its box within 4% of the size), widths and a space;
 * right-to-left order with numbers and Latin runs;
 * rotated and vertical text boxes;
-* equations (fractions, radicals, n-ary operators, scripts) and the matrix pictures;
+* equations (fractions, radicals, n-ary operators, scripts), a matrix and a case
+  distinction as Word matrices, and three aligned lines as one two-column array;
 * OCR: table rulings from pixels, bold/italic/font class, a sideways and skewed scan
   turned upright, parallel OCR with automatic language, and a signed letter
   (`signed.pdf`) whose signature, margin note and stamp stay pictures;
@@ -878,8 +882,8 @@ python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pill
 python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
 ```
 
-Eighteen scenes open a fixture in the app off screen, run one of its demos
-(opening a PDF, a LaTeX paper converted with its Type 1 fonts embedded, editing a line, find and replace, a paragraph flowing around
+Nineteen scenes open a fixture in the app off screen, run one of its demos
+(opening a PDF, the detected structure of a page of equations, a LaTeX paper converted with its Type 1 fonts embedded, editing a line, find and replace, a paragraph flowing around
 a table on to the next page, comments, headers and a
 watermark, a shape, the accessibility panel, a file made PDF/UA-1, form fields placed, a file made smaller, a file signed, comparing, a scan made
 searchable and searched, a line of a scan rewritten, words of a scan
@@ -1001,9 +1005,14 @@ picture.
 * **Rotated and vertical text** use standard DrawingML text boxes.
   LibreOffice ignores shape rotation (30° text shows horizontally) and turns
   vertical CJK glyphs sideways. This has not been checked in Word.
-* **Equations** are rebuilt from geometry. Matrices, case distinctions and
-  other two-dimensional layouts are kept as pictures, not editable maths.
-  Multi-line aligned equations become one equation per line.
+* **Equations** are rebuilt from geometry. Matrices and case distinctions
+  set on a line of their own become Word matrices; other two-dimensional
+  layouts (commutative diagrams, a matrix whose rows sit in lines of text)
+  are kept as pictures or read line by line. Aligned lines are joined when
+  their relation signs stand one under the other; a continuation line
+  without one stays an equation of its own. Aligned blocks are written as a
+  two-column matrix, not Word's equation array, so Word's alignment tools do
+  not apply to them.
 * **Figures** become editable shapes only when they consist of paths and
   horizontal labels (no images, shadings or rotated text); clipping is ignored.
 * **Annotations.** Highlight colours are not read (Word's yellow is used);

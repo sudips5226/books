@@ -71,6 +71,19 @@ fn text(doc: &str) -> String {
     out
 }
 
+/// The text of the maths runs (m:t) in a piece of OMML.
+fn math_text(xml: &str) -> String {
+    let mut out = String::new();
+    let mut rest = xml;
+    while let Some(i) = rest.find("<m:t xml:space=\"preserve\">") {
+        rest = &rest[i + 26..];
+        let end = rest.find("</m:t>").unwrap();
+        out.push_str(&rest[..end].replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"));
+        rest = &rest[end..];
+    }
+    out
+}
+
 #[test]
 fn report_structure_and_formatting() {
     if !pdfium_available() {
@@ -442,10 +455,53 @@ fn equations_become_office_math() {
     }
     // Fraction of the quadratic formula: numerator with a radical, denominator 2a.
     assert!(doc.contains(r#"<m:den><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/>"#));
-    // Matrix and case distinction are kept as pictures.
-    assert_eq!(d.media, 2);
+    // The matrix and the case distinction are Word structures, not pictures,
+    // on one line as in the PDF: (1 2; 3 4) and an open brace with its
+    // columns flush left.
+    assert_eq!(d.media, 0);
+    let line = doc.split("<m:oMath>").find(|m| m.contains("<m:m>")).expect("matrix");
+    assert_eq!(line.matches("<m:m>").count(), 2, "{line}");
+    assert!(line.contains(r#"<m:begChr m:val="("/><m:endChr m:val=")"/>"#));
+    assert!(line.contains(r#"<m:begChr m:val="{"/><m:endChr m:val=""/>"#));
+    assert_eq!(line.matches("<m:mr>").count(), 4);
+    assert!(line.contains(r#"<m:mcJc m:val="left"/>"#));
+    let cells: Vec<String> = line.split("<m:e>").skip(1).map(math_text).collect();
+    for c in ["1", "2", "3", "4", "x≥0", "−x", "x<0"] {
+        assert!(cells.iter().any(|t| t.starts_with(c)), "cell {c} in {cells:?}");
+    }
     // Surrounding text is untouched.
     assert!(text(doc).contains("Normal text continues after the equations."));
+}
+
+#[test]
+fn aligned_lines_become_one_equation() {
+    if !pdfium_available() {
+        return;
+    }
+    // math.pdf with an align block added below.
+    let d = run("aligned.pdf", LayoutMode::Flow);
+    let doc = &d.document;
+    // Three lines with their relations one under the other: one equation,
+    // a two-column array with the left sides flush right.
+    let block: Vec<&str> = doc.split("<m:oMath>").filter(|m| m.contains(r#"<m:mcJc m:val="right"/>"#)).collect();
+    assert_eq!(block.len(), 1);
+    let block = block[0].split("</m:oMath>").next().unwrap();
+    assert_eq!(block.matches("<m:mr>").count(), 3);
+    assert!(block.contains(r#"<m:mcJc m:val="right"/></m:mcPr></m:mc><m:mc><m:mcPr><m:count m:val="1"/><m:mcJc m:val="left"/>"#));
+    let rows: Vec<String> = block.split("<m:mr>").skip(1).map(math_text).collect();
+    assert!(rows[0].starts_with("f(x)=(x+1"), "{rows:?}");
+    assert!(rows[1].starts_with("=x2+2x+1"), "{rows:?}");
+    assert!(rows[2].starts_with("≥2x+1"), "{rows:?}");
+    let t = text(doc);
+    assert!(t.contains("Aligned lines:") && t.contains("That is all."));
+    // The structure view names what the equations become.
+    let boxes = pdf2word_core::page_structure(&fixture("aligned.pdf"), None, 0, None).unwrap();
+    let labels: Vec<&str> = boxes.iter().filter(|b| b.kind == "equation").map(|b| b.label.as_str()).collect();
+    assert_eq!(labels.len(), 5, "{labels:?}");
+    assert!(labels.contains(&"Equation with a matrix and a case distinction"), "{labels:?}");
+    assert!(labels.contains(&"Equation, 3 aligned lines"), "{labels:?}");
+    // The rest of the page is as in math.pdf: the matrix line is not joined in.
+    assert_eq!(doc.matches("<m:oMath>").count(), run("math.pdf", LayoutMode::Flow).document.matches("<m:oMath>").count() + 1);
 }
 
 #[cfg(feature = "ocr")]

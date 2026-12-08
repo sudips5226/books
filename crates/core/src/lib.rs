@@ -839,11 +839,17 @@ pub fn page_structure(input: &Path, password: Option<&str>, page: usize, pdfium_
         for b in blocks {
             match b {
                 model::Block::Paragraph(p) => {
-                    let math = p.inlines.iter().any(|i| matches!(i, model::Inline::Math(_))) && p.plain_text().trim().len() < 3;
+                    // Maths with at most punctuation around it.
+                    let math = p.inlines.iter().any(|i| matches!(i, model::Inline::Math(_)))
+                        && p.inlines.iter().all(|i| match i {
+                            model::Inline::Math(_) => true,
+                            model::Inline::Text { text, .. } => text.trim().chars().count() < 3,
+                            _ => false,
+                        });
                     let (kind, label) = match (p.heading, p.list, math) {
                         (Some(h), _, _) => ("heading", format!("Heading {h}")),
                         (_, Some(l), _) => ("list", format!("List item (level {})", l.level + 1)),
-                        (_, _, true) => ("equation", "Equation".to_string()),
+                        (_, _, true) => ("equation", p.inlines.iter().find_map(|i| if let model::Inline::Math(m) = i { Some(math::describe(m)) } else { None }).unwrap_or_default()),
                         _ => ("paragraph", format!("Paragraph, {} line{}", p.n_lines, if p.n_lines == 1 { "" } else { "s" })),
                     };
                     push(kind, p.bbox, label);

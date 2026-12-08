@@ -360,6 +360,45 @@ impl Writer {
                     Self::math_nodes(s, body);
                     s.push_str("</m:e></m:nary>");
                 }
+                MathNode::Delim { open, close, body } => {
+                    let side = |c: &Option<char>| c.map(|c| esc(&c.to_string())).unwrap_or_default();
+                    let _ = write!(s, r#"<m:d><m:dPr><m:begChr m:val="{}"/><m:endChr m:val="{}"/></m:dPr><m:e>"#, side(open), side(close));
+                    Self::math_nodes(s, body);
+                    s.push_str("</m:e></m:d>");
+                }
+                MathNode::Matrix { rows, align, gap } => {
+                    s.push_str("<m:m><m:mPr>");
+                    if let Some(g) = gap {
+                        // Rule 3: exactly cGp twentieths of a point.
+                        let _ = write!(s, r#"<m:cGpRule m:val="3"/><m:cGp m:val="{}"/>"#, (g * 20.0).round().max(0.0) as i64);
+                    }
+                    s.push_str("<m:mcs>");
+                    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+                    for k in 0..cols {
+                        let jc = match align.as_bytes().get(k) {
+                            Some(b'l') => "left",
+                            Some(b'r') => "right",
+                            _ => "center",
+                        };
+                        let _ = write!(s, r#"<m:mc><m:mcPr><m:count m:val="1"/><m:mcJc m:val="{jc}"/></m:mcPr></m:mc>"#);
+                    }
+                    s.push_str("</m:mcs></m:mPr>");
+                    for r in rows {
+                        s.push_str("<m:mr>");
+                        for k in 0..cols {
+                            match r.get(k) {
+                                Some(c) if !c.is_empty() => {
+                                    s.push_str("<m:e>");
+                                    Self::math_nodes(s, c);
+                                    s.push_str("</m:e>");
+                                }
+                                _ => s.push_str("<m:e/>"),
+                            }
+                        }
+                        s.push_str("</m:mr>");
+                    }
+                    s.push_str("</m:m>");
+                }
             }
         }
     }

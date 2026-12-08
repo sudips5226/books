@@ -330,6 +330,12 @@ pub fn extract_page(
                 if bbox.height() > 3.0 * size.max(tb.height()) || bbox.is_empty() {
                     bbox = Rect::new(tb.x0, tb.y1 - size * 0.8, tb.x1, tb.y1 + size * 0.2);
                 }
+                // Large delimiters of maths fonts get the font's whole height
+                // as their box; how far they reach is what tells which rows
+                // they enclose.
+                if crate::math::is_delimiter(c) && crate::math::is_math_font(&font_name) && tb.height() > 0.5 {
+                    bbox = Rect::new(bbox.x0, tb.y0, bbox.x1, tb.y1);
+                }
             }
             if !(size.is_finite()) || size <= 0.5 || size > 500.0 {
                 size = bbox.height().max(1.0) / 1.15;

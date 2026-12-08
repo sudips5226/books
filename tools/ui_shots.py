@@ -41,6 +41,7 @@ WORK = Path("/tmp/pdf2word-ui")
 # with PDF2WORD_AUTOCONVERT), what it shows
 SCENES = [
     ("start", "report.pdf", "", "a PDF opened, with the conversion settings"),
+    ("equations", "aligned.pdf", "structure", "the detected structure of a LaTeX page: equations labelled with the matrix, case distinction and aligned lines they become in Word"),
     ("convert-fonts", "math.pdf", "convert", "a LaTeX paper converted: its Type 1 fonts (CMR10, CMBX12, …) rebuilt as TrueType and embedded, as the queue says"),
     ("edit-text", "report.pdf", "text", "a line replaced and the text editor open on another"),
     ("find", "report.pdf", "find:Revenue", "find and replace with its matches marked"),
