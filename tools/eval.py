@@ -318,6 +318,25 @@ def cmd_compare(args):
     sys.exit(1 if problems else 0)
 
 
+# The edit trials redraw text with installed fonts where a PDF's own lack
+# letters, so their results depend on the fonts a machine has. They only see
+# these folders: the Ubuntu 24.04 packages fonts-dejavu-core,
+# fonts-liberation, fonts-crosextra-carlito, fonts-crosextra-caladea,
+# fonts-freefont-ttf and fonts-ipafont-gothic, which CI installs (set
+# PDF2WORD_FONT_DIRS to override).
+TRIAL_FONT_DIRS = ["/usr/share/fonts/truetype/" + d for d in ("dejavu", "liberation", "crosextra", "freefont")] + [
+    "/usr/share/fonts/opentype/ipafont-gothic"]
+
+
+def trial_env():
+    env = dict(os.environ)
+    env.setdefault("PDF2WORD_FONT_DIRS", os.pathsep.join(TRIAL_FONT_DIRS))
+    missing = [d for d in env["PDF2WORD_FONT_DIRS"].split(os.pathsep) if d and not Path(d).is_dir()]
+    if missing:
+        print("warning: font folders missing, results will differ from the baseline: " + ", ".join(missing))
+    return env
+
+
 def cmd_edits(args):
     """Edit quality: `pdf2word --edit-trials` on every document (a fixed set of
     edits, each on a copy), with its score (100 = nothing outside the edit
@@ -326,6 +345,7 @@ def cmd_edits(args):
     work = out / "edits"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
+    env = trial_env()
     results = []
     for d in load_corpus():
         if args.only and args.only not in d["name"]:
@@ -335,7 +355,7 @@ def cmd_edits(args):
             print(f"{d['name']}: missing (run fetch)")
             continue
         t0 = time.time()
-        p = subprocess.run([args.bin, "--edit-trials", "-q", "-o", str(work), str(pdf)], capture_output=True, text=True, timeout=600)
+        p = subprocess.run([args.bin, "--edit-trials", "-q", "-o", str(work), str(pdf)], capture_output=True, text=True, timeout=600, env=env)
         lines = [json.loads(l) for l in p.stdout.splitlines() if l.startswith("{")]
         if p.returncode != 0 and not lines:
             lines = [{"error": (p.stderr.strip().splitlines() or ["failed"])[-1]}]

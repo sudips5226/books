@@ -38,11 +38,12 @@ jobs:
 
   # Conversion quality on real PDFs (see tools/eval.py): converts the corpus,
   # renders the DOCX files with LibreOffice and compares with eval/baseline.json.
-  # Informational: LibreOffice versions differ between machines, so a drop is
-  # reported (and the report uploaded) without failing the build.
+  # That comparison is informational: LibreOffice versions differ between
+  # machines, so a drop is reported (and the report uploaded) without failing
+  # the build. The edit trials only use fonts from the packages installed
+  # below, so their results are the same on every run and a regression fails it.
   quality:
     runs-on: ubuntu-24.04
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - name: Install Tesseract, LibreOffice and Poppler
@@ -51,7 +52,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libtesseract-dev libleptonica-dev tesseract-ocr-eng \
             libreoffice-writer libreoffice-math poppler-utils python3-pil fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea \
-            fonts-dejavu-core fonts-freefont-ttf
+            fonts-dejavu-core fonts-freefont-ttf fonts-ipafont-gothic
       - name: Install Rust (the release in rust-toolchain.toml)
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -66,6 +67,7 @@ jobs:
           PDFIUM_DYNAMIC_LIB_PATH: ${{ github.workspace }}/pdfium
         run: python3 -W ignore tools/eval.py run --bin target/release/pdf2word
       - name: Compare with the baseline
+        continue-on-error: true
         run: python3 tools/eval.py compare eval/report/results.json eval/baseline.json --tolerance 0.05
       # Edit quality: a fixed set of edits on every document, each checked
       # for changes outside the edit and read back (see eval/edit-baseline.json).

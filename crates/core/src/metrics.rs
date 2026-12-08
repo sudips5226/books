@@ -258,7 +258,13 @@ impl FontLibrary {
 // System fonts
 // ---------------------------------------------------------------------------
 
+/// The folders searched for installed fonts. `PDF2WORD_FONT_DIRS` (a list
+/// separated like PATH) replaces them, so results that depend on installed
+/// fonts can be made the same on every machine (the edit trials use it).
 fn font_dirs() -> Vec<PathBuf> {
+    if let Some(v) = std::env::var_os("PDF2WORD_FONT_DIRS") {
+        return std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()).collect();
+    }
     let mut v = Vec::new();
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
     if cfg!(windows) {

@@ -618,8 +618,17 @@ python3 tools/eval.py edits --bin target/release/pdf2word   # eval/report/edits.
 python3 tools/eval.py compare-edits eval/report/edits.json eval/edit-baseline.json
 ```
 
-On the corpus and the fixtures 295 of 298 edits pass. The CI reports any
-edit that passed in `eval/edit-baseline.json` and no longer does. Known
+Where a PDF's own font lacks a letter, the edit draws it with an installed
+font, so results depend on the fonts a machine has. `eval.py edits`
+therefore only lets the trials see the Ubuntu 24.04 packages
+fonts-dejavu-core, fonts-liberation, fonts-crosextra-carlito,
+fonts-crosextra-caladea, fonts-freefont-ttf and fonts-ipafont-gothic
+(through `PDF2WORD_FONT_DIRS`, a PATH-style list of folders that replaces
+the installed-font search; set it yourself to use others), and the CI
+installs exactly those.
+
+On the corpus and the fixtures 295 of 298 edits pass. Any edit that passed
+in `eval/edit-baseline.json` and no longer does fails the CI. Known
 shortfalls: on `google-docs`, PDFium draws the footnotes' letters slightly
 differently once the same font has been drawn as synthetic bold (the file is
 unchanged there; Poppler renders it identically), and `arabic-rotated` has
