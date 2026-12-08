@@ -28,6 +28,8 @@ pub(crate) struct FontSig {
     pub ink: HashMap<char, f64>,
     /// x-height over cap height.
     pub x_over_cap: Option<f64>,
+    /// Width class (1 ultra-condensed … 5 normal … 9 ultra-expanded).
+    pub stretch: Option<u16>,
 }
 
 impl FontSig {
@@ -193,6 +195,7 @@ fn sig_of_face(face: &ttf_parser::Face, family: &str) -> FontSig {
         italic: face.is_italic(),
         serif,
         mono: face.is_monospaced(),
+        stretch: Some(face.width().to_number()),
     }
 }
 
@@ -257,16 +260,19 @@ fn installed_sigs() -> &'static Mutex<Vec<FaceSig>> {
             }
             let Ok(data) = std::fs::read(&path) else { continue };
             let Ok(face) = ttf_parser::Face::parse(&data, index) else { continue };
-            let shown = face
+            // The family's name as the font writes it (typographic or
+            // legacy: "DejaVu Serif Condensed" is the legacy one).
+            let mut shown: Vec<(bool, bool, String)> = face
                 .names()
                 .into_iter()
                 .filter(|n| n.name_id == ttf_parser::name_id::TYPOGRAPHIC_FAMILY || n.name_id == ttf_parser::name_id::FAMILY)
                 .filter(|n| n.is_unicode())
-                .min_by_key(|n| (n.name_id != ttf_parser::name_id::TYPOGRAPHIC_FAMILY, n.language_id != 0x409))
-                .and_then(|n| n.to_string());
+                .filter_map(|n| n.to_string().map(|t| (n.name_id != ttf_parser::name_id::TYPOGRAPHIC_FAMILY, n.language_id != 0x409, t)))
+                .collect();
+            shown.sort();
             for (family, bold, italic) in names {
                 let sig = sig_of_face(&face, &family);
-                let name = shown.clone().filter(|n| n.to_lowercase() == family).unwrap_or_else(|| family.clone());
+                let name = shown.iter().find(|n| n.2.to_lowercase() == family).map(|n| n.2.clone()).unwrap_or_else(|| family.clone());
                 out.push((family, bold, italic, sig, name));
             }
         }
@@ -295,9 +301,12 @@ pub(crate) fn ranked_faces(like: &FontSig, bold: bool, italic: bool) -> Vec<(Str
         if *i != italic {
             continue;
         }
-        // Very heavy and very light faces are rare in documents.
+        // Very heavy and very light faces are rare in documents, and so are
+        // condensed and expanded ones (a condensed face's letters, scaled,
+        // can pass for a narrow font's: DejaVu Serif Condensed for Times).
         let extreme = sig.weight.is_some_and(|w| !(301.0..800.0).contains(&w));
-        let d = want.distance(sig) + if *b == bold { 0.0 } else if bold { 0.3 } else { 0.15 } + if extreme { 0.25 } else { 0.0 };
+        let stretched = sig.stretch.is_some_and(|w| w != 5);
+        let d = want.distance(sig) + if *b == bold { 0.0 } else if bold { 0.3 } else { 0.15 } + if extreme { 0.25 } else { 0.0 } + if stretched { 0.3 } else { 0.0 };
         let e = best.entry((family.as_str(), *b)).or_insert(f64::MAX);
         *e = e.min(d);
     }

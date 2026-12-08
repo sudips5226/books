@@ -486,7 +486,9 @@ start and end of the line are kept as they were too.
   word's blobs and letters agree), and the widths of the letters and the
   x-height, over the cap height, are compared with every installed face's
   glyphs (bold and regular faces alike, so a page all in bold is told
-  too), line by line with the lines round it in the same style. A scan of
+  too), line by line with the lines round it in the same style; very heavy
+  or light, condensed and expanded faces, rare in documents, count a little
+  against. A scan of
   Times gives Liberation Serif or another Times clone, Helvetica a
   Helvetica clone; the new words are written in that font.
   `TextEdit::ScanText` rewrites such a line (an empty text removes it): the
