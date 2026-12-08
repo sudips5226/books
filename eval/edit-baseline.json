@@ -3366,5 +3366,131 @@
   "score": 100.0,
   "text_ok": true,
   "name": "fixture-typography"
+ },
+ {
+  "edit": "replace-word",
+  "error": "",
+  "notes": [
+   "This PDF is digitally signed (Signature1): the signatures do not cover the edits, so checking them will report that the document was changed after signing."
+  ],
+  "ok": true,
+  "page": 1,
+  "passed": true,
+  "score": 100.0,
+  "seconds": 0.02,
+  "text_ok": true,
+  "name": "fixture-digitally-signed"
+ },
+ {
+  "edit": "longer-line",
+  "error": "",
+  "notes": [
+   "This PDF is digitally signed (Signature1): the signatures do not cover the edits, so checking them will report that the document was changed after signing."
+  ],
+  "ok": true,
+  "page": 1,
+  "passed": true,
+  "score": 100.0,
+  "seconds": 0.02,
+  "text_ok": true,
+  "name": "fixture-digitally-signed"
+ },
+ {
+  "edit": "bold",
+  "error": "",
+  "notes": [
+   "This PDF is digitally signed (Signature1): the signatures do not cover the edits, so checking them will report that the document was changed after signing."
+  ],
+  "ok": true,
+  "page": 1,
+  "passed": true,
+  "score": 100.0,
+  "seconds": 0.03,
+  "text_ok": true,
+  "name": "fixture-digitally-signed"
+ },
+ {
+  "edit": "move",
+  "error": "",
+  "notes": [
+   "This PDF is digitally signed (Signature1): the signatures do not cover the edits, so checking them will report that the document was changed after signing."
+  ],
+  "ok": true,
+  "page": 1,
+  "passed": true,
+  "score": 100.0,
+  "seconds": 0.02,
+  "text_ok": true,
+  "name": "fixture-digitally-signed"
+ },
+ {
+  "edit": "delete",
+  "error": "",
+  "notes": [
+   "This PDF is digitally signed (Signature1): the signatures do not cover the edits, so checking them will report that the document was changed after signing."
+  ],
+  "ok": true,
+  "page": 1,
+  "passed": true,
+  "score": 100.0,
+  "seconds": 0.02,
+  "text_ok": true,
+  "name": "fixture-digitally-signed"
+ },
+ {
+  "edit": "insert",
+  "error": "",
+  "notes": [
+   "This PDF is digitally signed (Signature1): the signatures do not cover the edits, so checking them will report that the document was changed after signing."
+  ],
+  "ok": true,
+  "page": 1,
+  "passed": true,
+  "score": 100.0,
+  "seconds": 0.02,
+  "text_ok": true,
+  "name": "fixture-digitally-signed"
+ },
+ {
+  "edit": "footer",
+  "error": "",
+  "notes": [
+   "This PDF is digitally signed (Signature1): the signatures do not cover the edits, so checking them will report that the document was changed after signing."
+  ],
+  "ok": true,
+  "page": 1,
+  "passed": true,
+  "score": 100.0,
+  "seconds": 0.02,
+  "text_ok": true,
+  "name": "fixture-digitally-signed"
+ },
+ {
+  "edit": "highlight",
+  "error": "",
+  "notes": [
+   "This PDF is digitally signed (Signature1): the signatures do not cover the edits, so checking them will report that the document was changed after signing."
+  ],
+  "ok": true,
+  "page": 1,
+  "passed": true,
+  "score": 100.0,
+  "seconds": 0.02,
+  "text_ok": true,
+  "name": "fixture-digitally-signed"
+ },
+ {
+  "edit": "paragraph",
+  "error": "",
+  "notes": [
+   "This PDF is digitally signed (Signature1): the signatures do not cover the edits, so checking them will report that the document was changed after signing."
+  ],
+  "ok": true,
+  "page": 1,
+  "passed": true,
+  "score": 100.0,
+  "seconds": 0.02,
+  "text_ok": true,
+  "name": "fixture-digitally-signed"
  }
 ]

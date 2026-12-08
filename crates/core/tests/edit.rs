@@ -2950,3 +2950,103 @@ fn pdfs_are_signed_and_signatures_checked() {
         assert_eq!(annot(&after), annot(&before), "{}", after.report());
     }
 }
+
+#[test]
+fn form_fields_are_created_filled_and_signed() {
+    use pdf2word_core::edit::{add_form_fields, auto_tag, check_pdfua, sign_pdf, verify_signatures, FieldKind, NewField, SignOptions};
+    if !pdfium_available() {
+        return;
+    }
+    let input = fixture("report.pdf");
+    let field = |kind, name: &str, rect: [f32; 4], value: &str| NewField { kind, name: name.into(), page: 0, rect, value: value.into(), ..Default::default() };
+    let mut fields = vec![
+        field(FieldKind::Text, "Name", [0.1, 0.80, 0.35, 0.03], "Ada Lovelace"),
+        NewField { multiline: true, tooltip: "Anything we should know".into(), ..field(FieldKind::Text, "Notes", [0.1, 0.84, 0.35, 0.06], "") },
+        NewField { read_only: true, ..field(FieldKind::Text, "Ref", [0.5, 0.80, 0.15, 0.03], "R-1") },
+        field(FieldKind::CheckBox, "Agree", [0.7, 0.80, 0.025, 0.018], "on"),
+        NewField { export: "S".into(), ..field(FieldKind::Radio, "Size", [0.7, 0.84, 0.025, 0.018], "") },
+        NewField { export: "M".into(), ..field(FieldKind::Radio, "Size", [0.75, 0.84, 0.025, 0.018], "on") },
+        NewField { options: vec!["UK".into(), "France".into(), "Japan".into()], ..field(FieldKind::ComboBox, "Country", [0.5, 0.84, 0.15, 0.03], "France") },
+        NewField { options: vec!["Red".into(), "Green".into(), "Blue".into()], ..field(FieldKind::ListBox, "Colour", [0.5, 0.88, 0.15, 0.06], "Green") },
+        field(FieldKind::Signature, "Approver", [0.7, 0.88, 0.25, 0.06], ""),
+    ];
+    let out = tmp("fields.pdf");
+    let names = add_form_fields(&input, None, &fields, &out, None).unwrap();
+    assert_eq!(names.len(), 9);
+    // An update: the original bytes are kept.
+    let (orig, made) = (std::fs::read(&input).unwrap(), std::fs::read(&out).unwrap());
+    assert_eq!(&made[..orig.len()], &orig[..]);
+
+    let items = annotation_texts(&out, None, None).unwrap();
+    let get = |name: &str| items.iter().find(|i| i.name == name).unwrap_or_else(|| panic!("{name}: {items:?}"));
+    assert_eq!((get("Name").kind, get("Name").value.as_str()), (AnnotKind::TextField, "Ada Lovelace"));
+    assert!(get("Notes").multiline && get("Ref").read_only && get("Ref").value == "R-1");
+    assert_eq!((get("Agree").kind, get("Agree").value.as_str()), (AnnotKind::CheckBox, "Yes"));
+    let sizes: Vec<_> = items.iter().filter(|i| i.name == "Size").collect();
+    assert_eq!(sizes.len(), 2);
+    assert!(sizes.iter().all(|s| s.kind == AnnotKind::RadioButton && s.value == "M"));
+    assert_eq!(sizes.iter().map(|s| s.on_state.clone().unwrap()).collect::<Vec<_>>(), ["S", "M"]);
+    assert_eq!((get("Country").kind, get("Country").value.as_str(), get("Country").options.len()), (AnnotKind::ComboBox, "France", 3));
+    assert_eq!((get("Colour").kind, get("Colour").value.as_str()), (AnnotKind::ListBox, "Green"));
+    // Drawn in their boxes, the page itself untouched.
+    let boxes = [[0.09, 0.79, 0.88, 0.16]];
+    assert!(changed_outside_with(&input, &out, boxes[0], 60, true) < 0.0005);
+    assert!(darkest_in_with_annots(&out, [0.1, 0.80, 0.35, 0.03]) < 100, "the name is drawn");
+    assert!(darkest_in_with_annots(&out, [0.7, 0.80, 0.025, 0.018]) < 100, "the tick is drawn");
+
+    // Filled like any form; the read-only one is not.
+    let edit = |name: &str, text: &str| {
+        let i = get(name);
+        TextEdit::AnnotationText { page: i.page, annot: i.annot, text: text.into() }
+    };
+    let filled = tmp("fields-filled.pdf");
+    apply_edits(&out, None, &[edit("Name", "Grace Hopper"), edit("Size", "S"), edit("Agree", "off")], &filled, None).unwrap();
+    let after = annotation_texts(&filled, None, None).unwrap();
+    let value = |name: &str| after.iter().find(|i| i.name == name).unwrap().value.clone();
+    assert_eq!((value("Name"), value("Size"), value("Agree")), ("Grace Hopper".to_string(), "S".to_string(), "Off".to_string()));
+    assert!(apply_edits(&out, None, &[edit("Ref", "R-2")], &tmp("x.pdf"), None).is_err());
+
+    // A name that is taken; another button joins its radio group.
+    assert!(add_form_fields(&out, None, &[field(FieldKind::Text, "Name", [0.1, 0.1, 0.2, 0.03], "")], &tmp("x.pdf"), None).is_err());
+    let more = tmp("fields-more.pdf");
+    add_form_fields(&out, None, &[NewField { export: "L".into(), ..field(FieldKind::Radio, "Size", [0.8, 0.84, 0.025, 0.018], "on") }], &more, None).unwrap();
+    let sizes: Vec<_> = annotation_texts(&more, None, None).unwrap().into_iter().filter(|i| i.name == "Size").collect();
+    assert!(sizes.len() == 3 && sizes.iter().all(|s| s.value == "L"));
+
+    // The empty signature field is signed in place.
+    let signed = tmp("fields-signed.pdf");
+    let opts = SignOptions { certificate: fixture("signer-rsa.p12"), certificate_password: "test".into(), field: Some("Approver".into()), ..Default::default() };
+    let c = sign_pdf(&out, None, &signed, &opts).unwrap();
+    assert!(c.valid() && c.covers_whole && c.field == "Approver" && c.page == Some(0), "{}", c.summary());
+    assert_eq!(verify_signatures(&signed, None).unwrap().len(), 1);
+    assert!(sign_pdf(&signed, None, &tmp("x.pdf"), &opts).unwrap_err().to_string().contains("already signed"));
+    assert!(sign_pdf(&out, None, &tmp("x.pdf"), &SignOptions { field: Some("Name".into()), ..opts.clone() }).is_err());
+    if let Some(s) = pdfsig(&signed) {
+        assert!(s.contains("Signature is Valid"), "{s}");
+    }
+
+    // In a tagged file each field is tagged and described.
+    let tagged = tmp("fields-tagged-in.pdf");
+    auto_tag(&input, None, Some("en-GB"), &tagged, None).unwrap();
+    let tagged_out = tmp("fields-tagged.pdf");
+    fields.truncate(4);
+    add_form_fields(&tagged, None, &fields, &tagged_out, None).unwrap();
+    let count = |p: &Path| check_pdfua(p, None, None).unwrap().issues.iter().filter(|i| i.code.starts_with("annot") || i.code == "field-name").count();
+    assert_eq!(count(&tagged_out), count(&tagged));
+}
+
+/// The darkest pixel in `rect`, annotations and fields drawn.
+fn darkest_in_with_annots(pdf: &Path, rect: [f32; 4]) -> u8 {
+    let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+    let doc = pdfium.load_pdf_from_file(pdf, None).unwrap();
+    let page = doc.pages().get(0).unwrap();
+    let img = pdf2word_core::extract::PageTransform::for_text(&page).render_with(&page, 150.0 / 72.0, true).unwrap().to_luma8();
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let mut min = 255;
+    for y in (rect[1] * h) as u32..((rect[1] + rect[3]) * h) as u32 {
+        for x in (rect[0] * w) as u32..((rect[0] + rect[2]) * w) as u32 {
+            min = min.min(img.get_pixel(x.min(img.width() - 1), y.min(img.height() - 1)).0[0]);
+        }
+    }
+    min
+}

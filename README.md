@@ -257,6 +257,13 @@ mirror, fade or delete it; drag it to move it, its corner to resize it.
 its fill, outline colour or width or to delete it, drag it to move it.
 **Draw ▾** draws a rectangle, ellipse, line or arrow (choose its fill,
 outline and width in the same menu) where you drag.
+**Draw ▾ → Form field** places a text box, check box, radio button,
+drop-down list, list box or signature place: drag its box (a click is
+enough for a check box or radio button), then give it a name (or leave the
+automatic one), a description for screen readers, its choices and the
+value it starts with, and whether it is required. Radio buttons with the
+same group name are one choice. A signature place is signed later with
+**Signatures…**, in its own box.
 Links are outlined in blue with a 🔗 badge: click it to send the link
 elsewhere or remove it. Select lines or paragraphs and **Link…** makes them
 a link: type a page number, a web address (https:// is added) or an e-mail
@@ -596,6 +603,18 @@ start and end of the line are kept as they were too.
   background and border; a callout keeps its frame and line). Values are
   checked (read-only fields, maximum length, choices). On the command
   line: `pdf2word form.pdf --fill name=Ada --fill agree=on`.
+* **Creating form fields.** `add_form_fields()` adds `NewField`s: text
+  fields (multi-line, maximum length), check boxes, radio buttons (a group
+  per name, joined by later buttons with the same name), combo boxes
+  (editable or not) and list boxes with their choices, and empty signature
+  fields that `sign_pdf()` signs in place (`SignOptions::field`). Each gets
+  a name (automatic when none is given: Text1, Check1 …), a description
+  for screen readers (/TU), the required and read-only flags, a border and
+  background, and an appearance: text and choices are drawn as filling them
+  draws them (an embedded font), check marks and radio dots as shapes. On a
+  turned page they stand upright; in a tagged file each is tagged as a Form
+  and the page's tab order follows the structure. The fields are written as
+  an update, so they can be filled like any form afterwards.
 * **Vertical text** (CJK columns in -V fonts) is replaced down its column:
   in the PDF's font when it has the characters, else in an installed font
   set vertically with its vertical forms; `fit` keeps the column's length,
@@ -650,6 +669,10 @@ pdf2word in.pdf --replace "2023=2024" --replace "Acme=Acme Ltd" -o fixed.pdf
                                             # correct the PDF's text (no conversion)
 pdf2word in.pdf --regex --replace '(\d{4})-(\d\d)-(\d\d)=$3/$2/$1'
 pdf2word form.pdf --fill name=Ada --fill agree=on   # fill in form fields
+pdf2word in.pdf --add-field "text+required:Name@1:0.1,0.8,0.35,0.03" --add-field "check:Agree@1:0.1,0.85,0.025,0.018"   # in-form.pdf
+pdf2word in.pdf --add-field "combo:Country@1:0.5,0.8,0.2,0.03=France" --field-choices "Country=UK|France|Japan"
+pdf2word in.pdf --add-field "signature:Approver@1:0.55,0.85,0.3,0.06" -o place.pdf
+pdf2word place.pdf --sign me.p12 --sign-field Approver   # signed in its place
 pdf2word in.pdf --replace "Acme=Acme Ltd" --check   # …and verify nothing else changed
 pdf2word in.pdf --spell-check               # list unknown words with suggestions
 pdf2word --compare old.pdf new.pdf          # what changed, page by page
@@ -685,9 +708,17 @@ and `--alt N=TEXT` the alternative text of picture N (in the order
 `--accessibility` lists them). `--pdfua` then makes it a PDF/UA-1 file
 (default `<input>-ua.pdf`); it fails, listing what is left, when something
 needs a person. `--pdfua-check` fails when a file does not pass.
+`--add-field KIND[+FLAGS]:NAME[/EXPORT]@PAGE:X,Y,W,H[=VALUE]` (repeatable)
+adds form fields (default `<input>-form.pdf`): KIND is text, check, radio,
+combo, list or signature; FLAGS are multiline, required, readonly and
+editable; EXPORT is a check box's or radio button's value when selected;
+the box is in fractions of the page from its top left; VALUE is the
+starting text or choice (`on` selects a button). `--field-choices
+NAME=A|B|C` gives a combo or list box its choices.
 `--sign FILE.p12` signs the PDF (default `<input>-signed.pdf`) with
 `--sign-password` (or `PDF2WORD_SIGN_PASSWORD`), `--sign-reason`,
-`--sign-location`, `--sign-field` and `--sign-box N:X,Y,W,H` (page, then
+`--sign-location`, `--sign-field` (a new field's name, or an empty
+signature field to sign in its place) and `--sign-box N:X,Y,W,H` (page, then
 fractions of the page from its top left) to show it; without a box it is
 invisible. `--verify-signatures` lists each signature and fails when one is
 not valid.
@@ -744,7 +775,13 @@ table joining and the DOCX writer. Integration tests
   covering the whole file, the appearance drawn only in its box, the original
   bytes kept; a changed byte, an edit after signing, a taken field name and a
   wrong password; poppler's `pdfsig` agrees where it is installed; damaged
-  copies of a signature never check as valid.
+  copies of a signature never check as valid;
+* form fields: a text, multi-line and read-only text field, a check box, a
+  radio group, a combo and a list box and a signature place are added to the
+  report (their values read back, drawn only in their boxes, the original
+  bytes kept), filled like any form (not the read-only one), joined by
+  another radio button, the signature place signed in its box, and tagged
+  and described in a tagged file.
 
 Without PDFium (or Tesseract language data), those tests are skipped.
 
@@ -761,7 +798,7 @@ the cases work on a decompressed copy, whose content streams are text) and
 runs the library on it: information, text, links, comments, form fields,
 accessibility and the PDF/UA check, signatures, search, a replacement and compaction,
 and in thorough cases also conversion, the edit trials, tagging, marking
-PDF/UA and comparing. The test suite
+PDF/UA, adding a form field and comparing. The test suite
 runs 108 fixed cases (`tests/robustness.rs`, twelve of them on a signed file); for longer runs:
 
 ```sh
@@ -783,9 +820,9 @@ python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pill
 python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
 ```
 
-Fourteen scenes open a fixture in the app off screen, run one of its demos
+Fifteen scenes open a fixture in the app off screen, run one of its demos
 (opening a PDF, editing a line, find and replace, comments, headers and a
-watermark, a shape, the accessibility panel, a file made PDF/UA-1, a file signed, comparing, a scan made
+watermark, a shape, the accessibility panel, a file made PDF/UA-1, form fields placed, a file signed, comparing, a scan made
 searchable and searched, a line of a scan rewritten, words of a scan
 replaced in their own bold, italic and colour, a line of a signed letter
 edited) and compare the

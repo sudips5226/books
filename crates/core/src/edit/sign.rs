@@ -24,7 +24,7 @@ use sha2::Digest;
 use super::annots::{decode_text, text_string};
 use super::fonts::deref;
 use super::links::Geometry;
-use super::{conform, load_lopdf, tags};
+use super::{conform, load_lopdf};
 
 // ---------------------------------------------------------------------------
 // DER
@@ -816,17 +816,18 @@ pub fn sign_pdf(input: &Path, password: Option<&str>, output: &Path, opts: &Sign
     let mut doc = prev.clone();
     let page_ids: Vec<ObjectId> = doc.get_pages().into_values().collect();
 
-    // The field's name: free in the form.
-    let taken: Vec<String> = signature_fields(&doc).into_iter().map(|f| f.0).collect();
-    let all_names: Vec<String> = doc.objects.values().filter_map(|o| o.as_dict().ok()).filter_map(|d| d.get(b"T").ok().and_then(|t| t.as_str().ok()).map(decode_text)).collect();
-    let field = match &opts.field {
-        Some(f) if !f.trim().is_empty() => {
-            if all_names.iter().any(|n| n == f.trim()) {
-                bail!("there is already a field named {}", f.trim());
-            }
-            f.trim().to_string()
-        }
-        _ => (1..).map(|n| format!("Signature{n}")).find(|n| !all_names.contains(n) && !taken.contains(n)).unwrap_or_else(|| "Signature".into()),
+    // An empty signature field named by the caller, or a new field.
+    let all = super::fields::form_fields(&doc);
+    let wanted = opts.field.as_deref().map(str::trim).filter(|f| !f.is_empty());
+    let empty_field = match wanted.and_then(|f| all.iter().find(|e| e.0 == f)) {
+        Some(e) if e.2 != b"Sig" => bail!("there is already a field named {} (not a signature field)", e.0),
+        Some(e) if doc.get_dictionary(e.1).is_ok_and(|d| d.has(b"V")) => bail!("{} is already signed", e.0),
+        Some(e) => Some(e.1),
+        None => None,
+    };
+    let field = match wanted {
+        Some(f) => f.to_string(),
+        None => (1..).map(|n| format!("Signature{n}")).find(|n| !all.iter().any(|e| &e.0 == n)).unwrap_or_else(|| "Signature".into()),
     };
 
     // The signature dictionary, with room for the signature.
@@ -846,110 +847,95 @@ pub fn sign_pdf(input: &Path, password: Option<&str>, output: &Path, opts: &Sign
     }
     let v_id = doc.add_object(v);
 
-    // The field and its widget (one object), on the page.
-    let (page, rect, ap) = match opts.visible {
-        Some((p, r)) => {
-            let pid = *page_ids.get(p).ok_or_else(|| anyhow!("there is no page {}", p + 1))?;
-            let g = Geometry::of(&doc, pid);
-            let u = g.to_user(r);
-            let (w, h) = (u[2] - u[0], u[3] - u[1]);
-            if w < 4.0 || h < 4.0 {
-                bail!("the signature box is too small");
-            }
-            let rot = g.rotation();
-            let (bw, bh) = if rot == 90 || rot == 270 { (h, w) } else { (w, h) };
-            let mut lines = vec![format!("Digitally signed by {}", info.subject)];
-            if !info.organization.is_empty() && info.organization != info.subject {
-                lines.push(info.organization.clone());
-            }
-            lines.push(format!("Date: {}", pdf_date(&pdf_now())));
-            if !opts.reason.trim().is_empty() {
-                lines.push(format!("Reason: {}", opts.reason.trim()));
-            }
-            if !opts.location.trim().is_empty() {
-                lines.push(format!("Location: {}", opts.location.trim()));
-            }
-            let ap = appearance(&mut doc, &lines, bw, bh, rot)?;
-            (p, u, Some(ap))
-        }
-        None => (0, [0.0; 4], None),
-    };
-    let page_id = *page_ids.get(page).ok_or_else(|| anyhow!("the document has no pages"))?;
-    let mut w = Dictionary::new();
-    w.set("Type", Object::Name(b"Annot".to_vec()));
-    w.set("Subtype", Object::Name(b"Widget".to_vec()));
-    w.set("FT", Object::Name(b"Sig".to_vec()));
-    w.set("T", text_string(&field));
-    w.set("TU", text_string(&format!("Digital signature of {}", info.subject)));
-    w.set("V", v_id);
-    w.set("Rect", Object::Array(rect.iter().map(|x| Object::Real(*x as f32)).collect()));
-    w.set("P", page_id);
-    // Printed and locked; an invisible one is also hidden.
-    w.set("F", if ap.is_some() { 132i64 } else { 134i64 });
-    if let Some(ap) = ap {
-        let mut apd = Dictionary::new();
-        apd.set("N", ap);
-        w.set("AP", apd);
-    } else {
+    // What a visible signature says.
+    let mut lines = vec![format!("Digitally signed by {}", info.subject)];
+    if !info.organization.is_empty() && info.organization != info.subject {
+        lines.push(info.organization.clone());
+    }
+    lines.push(format!("Date: {}", pdf_date(&pdf_now())));
+    if !opts.reason.trim().is_empty() {
+        lines.push(format!("Reason: {}", opts.reason.trim()));
+    }
+    if !opts.location.trim().is_empty() {
+        lines.push(format!("Location: {}", opts.location.trim()));
+    }
+    let invisible = |doc: &mut lopdf::Document| {
         let mut empty = Stream::new(Dictionary::new(), Vec::new());
         empty.dict.set("Type", Object::Name(b"XObject".to_vec()));
         empty.dict.set("Subtype", Object::Name(b"Form".to_vec()));
         empty.dict.set("BBox", Object::Array(vec![0.into(), 0.into(), 0.into(), 0.into()]));
-        let mut apd = Dictionary::new();
-        apd.set("N", doc.add_object(empty));
-        w.set("AP", apd);
-    }
-    let w_id = doc.add_object(w);
-    {
-        let pd = doc.get_dictionary_mut(page_id)?;
-        match pd.get(b"Annots").ok().cloned() {
-            Some(Object::Reference(r)) => {
-                if let Ok(Object::Array(a)) = doc.get_object_mut(r) {
-                    a.push(Object::Reference(w_id));
-                }
-            }
-            Some(Object::Array(mut a)) => {
-                a.push(Object::Reference(w_id));
-                pd.set("Annots", Object::Array(a));
-            }
-            _ => pd.set("Annots", Object::Array(vec![Object::Reference(w_id)])),
-        }
-        if tags::is_tagged(&doc) {
-            doc.get_dictionary_mut(page_id)?.set("Tabs", Object::Name(b"S".to_vec()));
-        }
-    }
-    if tags::is_tagged(&doc) {
-        tags::add_annot(&mut doc, page_id, w_id, "Form");
-    }
+        doc.add_object(empty)
+    };
 
-    // In the form (made when there is none), as a signed document.
-    let cat = doc.catalog()?.clone();
-    match cat.get(b"AcroForm").ok().cloned() {
-        Some(Object::Reference(fid)) => {
-            let f = doc.get_dictionary_mut(fid)?;
-            add_field(f, w_id);
-        }
-        Some(Object::Dictionary(mut f)) => {
-            add_field(&mut f, w_id);
-            doc.catalog_mut()?.set("AcroForm", f);
-        }
-        _ => {
-            let mut f = Dictionary::new();
-            add_field(&mut f, w_id);
-            let fid = doc.add_object(f);
-            doc.catalog_mut()?.set("AcroForm", fid);
-        }
-    }
-    // A Fields array kept as its own object.
-    if let Some(Object::Reference(fid)) = doc.catalog()?.get(b"AcroForm").ok().cloned() {
-        if let Ok(Object::Reference(arr)) = doc.get_dictionary(fid)?.get(b"Fields").cloned() {
-            if let Ok(Object::Array(a)) = doc.get_object_mut(arr) {
-                if !a.iter().any(|x| x.as_reference().ok() == Some(w_id)) {
-                    a.push(Object::Reference(w_id));
-                }
+    if let Some(fid) = empty_field {
+        // Signed in place: its widget (the field itself or its first kid) keeps its box.
+        let fd = doc.get_dictionary(fid)?.clone();
+        let widget = if fd.has(b"Rect") { fid } else { fd.get(b"Kids").ok().map(|k| deref(&doc, k)).and_then(|k| k.as_array().ok()).and_then(|k| k.first()).and_then(|k| k.as_reference().ok()).ok_or_else(|| anyhow!("{field} has no place on a page"))? };
+        let wd = doc.get_dictionary(widget)?.clone();
+        let rect: Vec<f64> = wd.get(b"Rect").ok().map(|o| deref(&doc, o)).and_then(|o| o.as_array().ok()).map(|a| a.iter().filter_map(|x| super::fonts::obj_num(&doc, x)).collect()).unwrap_or_default();
+        let page_id = wd.get(b"P").ok().and_then(|o| o.as_reference().ok()).filter(|p| page_ids.contains(p)).or_else(|| {
+            page_ids.iter().copied().find(|p| doc.get_dictionary(*p).ok().and_then(|d| d.get(b"Annots").ok()).map(|a| deref(&doc, a)).and_then(|a| a.as_array().ok()).is_some_and(|a| a.iter().any(|x| x.as_reference().ok() == Some(widget))))
+        });
+        let (w, h) = if rect.len() == 4 { ((rect[2] - rect[0]).abs(), (rect[3] - rect[1]).abs()) } else { (0.0, 0.0) };
+        let ap = match page_id {
+            Some(pid) if w >= 4.0 && h >= 4.0 => {
+                let rot = Geometry::of(&doc, pid).rotation();
+                let (bw, bh) = if rot == 90 || rot == 270 { (h, w) } else { (w, h) };
+                appearance(&mut doc, &lines, bw, bh, rot)?
             }
+            _ => invisible(&mut doc),
+        };
+        doc.get_dictionary_mut(fid)?.set("V", v_id);
+        let wm = doc.get_dictionary_mut(widget)?;
+        let mut apd = Dictionary::new();
+        apd.set("N", ap);
+        wm.set("AP", apd);
+        let flags = wm.get(b"F").ok().and_then(|o| o.as_i64().ok()).unwrap_or(4);
+        wm.set("F", flags | 128);
+        if !fd.has(b"TU") {
+            doc.get_dictionary_mut(fid)?.set("TU", text_string(&format!("Digital signature of {}", info.subject)));
         }
+    } else {
+        // A new field and its widget (one object), on the page.
+        let (page, rect, ap) = match opts.visible {
+            Some((p, r)) => {
+                let pid = *page_ids.get(p).ok_or_else(|| anyhow!("there is no page {}", p + 1))?;
+                let g = Geometry::of(&doc, pid);
+                let u = g.to_user(r);
+                let (w, h) = (u[2] - u[0], u[3] - u[1]);
+                if w < 4.0 || h < 4.0 {
+                    bail!("the signature box is too small");
+                }
+                let rot = g.rotation();
+                let (bw, bh) = if rot == 90 || rot == 270 { (h, w) } else { (w, h) };
+                (p, u, appearance(&mut doc, &lines, bw, bh, rot)?)
+            }
+            None => (0, [0.0; 4], invisible(&mut doc)),
+        };
+        let page_id = *page_ids.get(page).ok_or_else(|| anyhow!("the document has no pages"))?;
+        let mut w = Dictionary::new();
+        w.set("Type", Object::Name(b"Annot".to_vec()));
+        w.set("Subtype", Object::Name(b"Widget".to_vec()));
+        w.set("FT", Object::Name(b"Sig".to_vec()));
+        w.set("T", text_string(&field));
+        w.set("TU", text_string(&format!("Digital signature of {}", info.subject)));
+        w.set("V", v_id);
+        w.set("Rect", Object::Array(rect.iter().map(|x| Object::Real(*x as f32)).collect()));
+        w.set("P", page_id);
+        // Printed and locked; an invisible one is also hidden.
+        w.set("F", if opts.visible.is_some() { 132i64 } else { 134i64 });
+        let mut apd = Dictionary::new();
+        apd.set("N", ap);
+        w.set("AP", apd);
+        let w_id = doc.add_object(w);
+        super::fields::add_to_page(&mut doc, page_id, w_id)?;
+        super::fields::with_form(&mut doc, |doc, form| super::fields::add_to_fields(doc, form, w_id))?;
     }
+    // A signed document: appended to only.
+    super::fields::with_form(&mut doc, |_, form| {
+        let flags = form.get(b"SigFlags").ok().and_then(|o| o.as_i64().ok()).unwrap_or(0);
+        form.set("SigFlags", flags | 3);
+    })?;
     conform::touch(&mut doc);
 
     // Written as an update, then the byte range and the signature filled in.
@@ -973,16 +959,6 @@ pub fn sign_pdf(input: &Path, password: Option<&str>, output: &Path, opts: &Sign
     std::fs::write(output, &out).with_context(|| format!("could not write {}", output.display()))?;
     let checks = verify_signatures(output, password)?;
     checks.into_iter().find(|c| c.field == field).ok_or_else(|| anyhow!("the new signature cannot be read back"))
-}
-
-fn add_field(form: &mut Dictionary, w: ObjectId) {
-    match form.get_mut(b"Fields") {
-        Ok(Object::Array(a)) => a.push(Object::Reference(w)),
-        Ok(Object::Reference(_)) => {}
-        _ => form.set("Fields", Object::Array(vec![Object::Reference(w)])),
-    }
-    let flags = form.get(b"SigFlags").ok().and_then(|o| o.as_i64().ok()).unwrap_or(0);
-    form.set("SigFlags", flags | 3);
 }
 
 /// The update as bytes: only an incremental update keeps earlier signatures.

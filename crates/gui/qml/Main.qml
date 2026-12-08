@@ -30,6 +30,10 @@ ApplicationWindow {
     // the next drag draws ("" for none), with these colours and width.
     property bool shapeMode: false
     property string drawShape: ""
+    // A form field to place: its kind ("text", "check", "radio", "combo",
+    // "list", "signature") while the box is dragged on the page.
+    property string drawField: ""
+    readonly property var fieldKinds: [["text", "Text box"], ["check", "Check box"], ["radio", "Radio button"], ["combo", "Drop-down list"], ["list", "List box"], ["signature", "Signature place"]]
     // Click the page to put a sticky note there.
     property bool noteMode: false
     readonly property var comments: pageText.comments || []
@@ -1015,6 +1019,80 @@ ApplicationWindow {
         function onEditCountChanged() { if (accessPanel.visible) conv.refreshAccess() }
         function onRedoCountChanged() { if (accessPanel.visible) conv.refreshAccess() }
         function onInputPathChanged() { if (accessPanel.visible) conv.refreshAccess() }
+    }
+
+    // A new form field's name and settings, once its box is placed.
+    Popup {
+        id: fieldPopup
+        parent: editOverlay.parent
+        width: 330
+        modal: false
+        closePolicy: Popup.CloseOnEscape
+        padding: 10
+        property string kind: "text"
+        property var box: [0, 0, 0, 0]
+        readonly property bool choice: kind === "combo" || kind === "list"
+        readonly property bool button: kind === "check" || kind === "radio"
+        onOpened: { fieldName.text = ""; fieldTip.text = ""; fieldValue.text = ""; fieldChoices.text = ""; fieldRequired.checked = false; fieldMultiline.checked = false; fieldOn.checked = false; fieldName.forceActiveFocus() }
+        onClosed: window.drawField = ""
+        function add() {
+            var options = fieldChoices.text.split(/[\n,]/).map(function (o) { return o.trim() }).filter(function (o) { return o !== "" })
+            conv.addFormField(JSON.stringify({
+                kind: kind, name: fieldName.text.trim(), page: conv.previewPage, x: box[0], y: box[1], w: box[2], h: box[3],
+                tooltip: fieldTip.text.trim(), value: button ? (fieldOn.checked ? "on" : "") : fieldValue.text,
+                options: options, export: button ? fieldValue.text.trim() : "", multiline: fieldMultiline.checked, required: fieldRequired.checked }))
+            close()
+        }
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 6
+            Label {
+                font.bold: true
+                text: { for (var i = 0; i < window.fieldKinds.length; i++) if (window.fieldKinds[i][0] === fieldPopup.kind) return window.fieldKinds[i][1]; return "" }
+            }
+            GridLayout {
+                Layout.fillWidth: true
+                columns: 2
+                columnSpacing: 6
+                rowSpacing: 4
+                Label { text: fieldPopup.kind === "radio" ? "Group" : "Name" }
+                TextField {
+                    id: fieldName
+                    Layout.fillWidth: true
+                    placeholderText: fieldPopup.kind === "radio" ? "Buttons with one group name are one choice" : "Automatic (e.g. Text1)"
+                }
+                Label { text: "Description" }
+                TextField { id: fieldTip; Layout.fillWidth: true; placeholderText: "What screen readers say (default: the name)" }
+                Label { text: "Choices"; visible: fieldPopup.choice }
+                TextArea { id: fieldChoices; visible: fieldPopup.choice; Layout.fillWidth: true; Layout.preferredHeight: 70; placeholderText: "One per line (or separated by commas)" }
+                Label { text: fieldPopup.button ? "Value" : fieldPopup.choice ? "Chosen" : "Text"; visible: fieldPopup.kind !== "signature" }
+                TextField {
+                    id: fieldValue
+                    visible: fieldPopup.kind !== "signature"
+                    Layout.fillWidth: true
+                    placeholderText: fieldPopup.button ? "When selected (default Yes, or 1, 2 … in a group)" : fieldPopup.choice ? "The choice it starts with" : "The text it starts with"
+                }
+            }
+            RowLayout {
+                CheckBox { id: fieldOn; visible: fieldPopup.button; text: "Selected"; padding: 0 }
+                CheckBox { id: fieldMultiline; visible: fieldPopup.kind === "text"; text: "Several lines"; padding: 0 }
+                CheckBox { id: fieldRequired; visible: fieldPopup.kind !== "signature"; text: "Required"; padding: 0 }
+            }
+            Label {
+                visible: fieldPopup.kind === "signature"
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                opacity: 0.7
+                font.pixelSize: 12
+                text: "An empty place for a digital signature: sign it with Document ▾ → Signatures…, or in another program."
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                Button { text: "Cancel"; onClicked: fieldPopup.close() }
+                Button { text: "Add"; highlighted: true; enabled: !fieldPopup.choice || fieldChoices.text.trim() !== ""; onClicked: fieldPopup.add() }
+            }
+        }
     }
 
     // Digital signatures: the file's, checked, and signing it.
@@ -3058,6 +3136,52 @@ ApplicationWindow {
                         }
                     }
 
+                    // A new form field: drag its box (a click gives a check box or
+                    // radio button its usual size), then name it.
+                    MouseArea {
+                        id: fieldArea
+                        visible: conv.editMode && window.drawField !== "" && preview.status === Image.Ready
+                        x: editOverlay.x
+                        y: editOverlay.y
+                        width: editOverlay.width
+                        height: editOverlay.height
+                        z: 16
+                        cursorShape: Qt.CrossCursor
+                        enabled: !conv.editBusy
+                        property point start
+                        property rect box: Qt.rect(0, 0, 0, 0)
+                        onPressed: (m) => { start = Qt.point(m.x, m.y); box = Qt.rect(m.x, m.y, 0, 0) }
+                        onPositionChanged: (m) => {
+                            if (pressed)
+                                box = Qt.rect(Math.min(start.x, m.x), Math.min(start.y, m.y), Math.abs(m.x - start.x), Math.abs(m.y - start.y))
+                        }
+                        onReleased: {
+                            var b = box
+                            var small = window.drawField === "check" || window.drawField === "radio"
+                            if (small && (b.width < 6 || b.height < 6)) {
+                                var side = Math.max(10, width * 0.022)
+                                b = Qt.rect(start.x - side / 2, start.y - side / 2, side, side)
+                            }
+                            box = Qt.rect(0, 0, 0, 0)
+                            if (b.width < 6 || b.height < 6)
+                                return
+                            fieldPopup.kind = window.drawField
+                            fieldPopup.box = [b.x / width, b.y / height, b.width / width, b.height / height]
+                            fieldPopup.x = Math.min(editOverlay.x + b.x, editOverlay.width - fieldPopup.width)
+                            fieldPopup.y = editOverlay.y + b.y + b.height + 6
+                            fieldPopup.open()
+                        }
+                        Rectangle {
+                            x: fieldArea.box.x
+                            y: fieldArea.box.y
+                            width: fieldArea.box.width
+                            height: fieldArea.box.height
+                            color: Qt.rgba(0.27, 0.45, 0.75, 0.12)
+                            border.color: "#4a73b5"
+                            border.width: 1.5
+                        }
+                    }
+
                     // The on-page editor, next to the text being changed.
                     Pane {
                         id: editor
@@ -3736,6 +3860,21 @@ ApplicationWindow {
                                     onTriggered: { window.closeEditor(true); window.drawShape = modelData[0]; conv.status = "Drag on the page to draw the " + modelData[1].toLowerCase() + " — Esc cancels" }
                                 }
                             }
+                            Menu {
+                                title: "Form field"
+                                Repeater {
+                                    model: window.fieldKinds
+                                    delegate: MenuItem {
+                                        required property var modelData
+                                        text: modelData[1]
+                                        onTriggered: {
+                                            window.closeEditor(true)
+                                            window.drawField = modelData[0]
+                                            conv.status = (modelData[0] === "check" || modelData[0] === "radio" ? "Click or drag" : "Drag") + " on the page where the " + modelData[1].toLowerCase() + " goes — Esc cancels"
+                                        }
+                                    }
+                                }
+                            }
                             MenuSeparator {}
                             Menu {
                                 title: "Fill"
@@ -3967,10 +4106,10 @@ ApplicationWindow {
                 }
                 Shortcut {
                     sequence: "Esc"
-                    enabled: conv.editMode && window.editIndex < 0 && (window.selection.length > 0 || window.painting || window.linking || window.drawShape !== "" || window.cropIndex >= 0 || window.noteMode)
+                    enabled: conv.editMode && window.editIndex < 0 && (window.selection.length > 0 || window.painting || window.linking || window.drawShape !== "" || window.drawField !== "" || window.cropIndex >= 0 || window.noteMode)
                     onActivated: {
                         window.selection = []; window.painting = false
-                        window.drawShape = ""; window.cropIndex = -1; window.noteMode = false
+                        window.drawShape = ""; window.drawField = ""; window.cropIndex = -1; window.noteMode = false
                         if (window.linking) { window.linking = false; window.linkPara = -1; conv.status = "No box linked" }
                     }
                 }
@@ -5142,6 +5281,42 @@ ApplicationWindow {
         interval: 12500
         onTriggered: conv.markPdfua()
     }
+    // "fields": a small form under the table: name, country, a check box
+    // and a signature place, with the popup open on another.
+    Timer {
+        running: conv.editDemo === "fields"
+        interval: 3000
+        onTriggered: conv.addFormField(JSON.stringify({ kind: "text", name: "Name", tooltip: "Your full name", page: 1, x: 0.1, y: 0.8, w: 0.36, h: 0.03, value: "Ada Lovelace", required: true }))
+    }
+    Timer {
+        running: conv.editDemo === "fields"
+        interval: 5500
+        onTriggered: conv.addFormField(JSON.stringify({ kind: "combo", name: "Country", page: 1, x: 0.5, y: 0.8, w: 0.2, h: 0.03, options: ["United Kingdom", "France", "Japan"], value: "France" }))
+    }
+    Timer {
+        running: conv.editDemo === "fields"
+        interval: 8000
+        onTriggered: conv.addFormField(JSON.stringify({ kind: "check", name: "Agree", tooltip: "I agree to the terms", page: 1, x: 0.1, y: 0.845, w: 0.025, h: 0.018, value: "on" }))
+    }
+    Timer {
+        running: conv.editDemo === "fields"
+        interval: 10500
+        onTriggered: conv.addFormField(JSON.stringify({ kind: "signature", name: "Approver", page: 1, x: 0.55, y: 0.845, w: 0.3, h: 0.06 }))
+    }
+    Timer {
+        running: conv.editDemo === "fields"
+        interval: 13000
+        onTriggered: {
+            window.drawField = "list"
+            fieldPopup.kind = "list"
+            fieldPopup.box = [0.1, 0.875, 0.2, 0.05]
+            fieldPopup.x = editOverlay.x + 0.15 * editOverlay.width
+            fieldPopup.y = editOverlay.y + 0.08 * editOverlay.height
+            fieldPopup.open()
+            fieldName.text = "Colour"
+            fieldChoices.text = "Red\nGreen\nBlue"
+        }
+    }
     // "sign:P12": signs the file with P12 (password "test"), shown on the page.
     Timer {
         running: conv.editDemo.startsWith("sign:")
@@ -5229,7 +5404,7 @@ ApplicationWindow {
         interval: 3000
         onTriggered: conv.compareWith(Qt.url("file://" + conv.editDemo.substring(8)))
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "pdfua" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit|sign):/.test(conv.editDemo)
+    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "pdfua" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit|sign):/.test(conv.editDemo) || conv.editDemo === "fields"
     Timer {
         running: window.richDemo
         interval: 4000
@@ -5339,7 +5514,7 @@ ApplicationWindow {
     }
     Timer {
         running: conv.screenshotPath.length > 0
-        interval: conv.editDemo.startsWith("scanedit:") ? 22000 : conv.editDemo.startsWith("comment:") || conv.editDemo.startsWith("searchable:") ? 15000 : conv.editDemo === "history" ? 11500 : conv.editDemo === "access" ? 13000 : conv.editDemo === "pdfua" ? 18000 : conv.editDemo.length > 0 ? 10500 : 6000
+        interval: conv.editDemo.startsWith("scanedit:") ? 22000 : conv.editDemo.startsWith("comment:") || conv.editDemo.startsWith("searchable:") ? 15000 : conv.editDemo === "history" ? 11500 : conv.editDemo === "access" ? 13000 : conv.editDemo === "pdfua" ? 18000 : conv.editDemo === "fields" ? 15500 : conv.editDemo.length > 0 ? 10500 : 6000
         onTriggered: conv.autoConvert ? conv.convert() : window.screenshot()
     }
     Connections {

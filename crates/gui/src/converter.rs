@@ -454,6 +454,14 @@ pub mod qobject {
         #[cxx_name = "signPdf"]
         fn sign_pdf(self: Pin<&mut Converter>, certificate: &QUrl, password: &QString, details: &QString);
 
+        /// Adds a form field: JSON `{"kind": "text"|"check"|"radio"|"combo"|
+        /// "list"|"signature", "name", "page" (from 1), "x", "y", "w", "h"
+        /// (fractions of the page), "tooltip", "value", "options": [..],
+        /// "export", "multiline", "required", "readOnly", "editable"}`.
+        #[qinvokable]
+        #[cxx_name = "addFormField"]
+        fn add_form_field(self: Pin<&mut Converter>, spec: &QString);
+
         /// Tags an untagged file (language: e.g. "en-US", or empty).
         #[qinvokable]
         #[cxx_name = "autoTag"]
@@ -3379,6 +3387,39 @@ impl qobject::Converter {
             Box::new(move |src, pw, out| {
                 let c = pdf2word_core::edit::sign_pdf(src, pw, out, &opts)?;
                 Ok((1, vec![c.summary()]))
+            }),
+            None,
+        );
+    }
+
+    pub fn add_form_field(self: Pin<&mut Self>, spec: &QString) {
+        use pdf2word_core::edit::{FieldKind, NewField};
+        let d: Value = serde_json::from_str(&spec.to_string()).unwrap_or(Value::Null);
+        let text = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+        let num = |k: &str| d.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let flag = |k: &str| d.get(k).and_then(Value::as_bool).unwrap_or(false);
+        let Some(kind) = FieldKind::parse(&text("kind")) else { return };
+        let field = NewField {
+            kind,
+            name: text("name"),
+            page: (d.get("page").and_then(Value::as_u64).unwrap_or(1).max(1) - 1) as usize,
+            rect: [num("x"), num("y"), num("w"), num("h")],
+            tooltip: text("tooltip"),
+            value: text("value"),
+            options: d.get("options").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|o| !o.is_empty()).map(str::to_string).collect()).unwrap_or_default(),
+            export: text("export"),
+            multiline: flag("multiline"),
+            max_len: None,
+            required: flag("required"),
+            read_only: flag("readOnly"),
+            editable: flag("editable"),
+            font_size: 0.0,
+        };
+        self.run_edit(
+            format!("Adding a {} field", kind.name()),
+            Box::new(move |src, pw, out| {
+                let names = pdf2word_core::edit::add_form_fields(src, pw, &[field], out, None)?;
+                Ok((1, names.iter().map(|n| format!("Added the field {n}")).collect()))
             }),
             None,
         );

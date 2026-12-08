@@ -196,6 +196,22 @@ struct Args {
     #[arg(long, value_name = "P12")]
     sign: Option<PathBuf>,
 
+    /// Add a form field (repeatable), written to --output (default
+    /// `<input>-form.pdf`): KIND[+FLAGS]:NAME[/EXPORT]@PAGE:X,Y,W,H[=VALUE].
+    /// KIND is text, check, radio, combo, list or signature (an empty field
+    /// to sign later, e.g. with --sign and --sign-field); FLAGS are multiline,
+    /// required, readonly and editable; EXPORT is a check box's or radio
+    /// button's value when selected (radio buttons with one NAME are one
+    /// choice); the box is in fractions of the page from its top left; VALUE
+    /// is the starting text or choice ("on" selects a button). Example:
+    /// text+required:Name@1:0.1,0.8,0.35,0.03
+    #[arg(long = "add-field", value_name = "FIELD")]
+    add_field: Vec<String>,
+
+    /// With --add-field: the choices of a combo or list box (repeatable).
+    #[arg(long = "field-choices", value_name = "NAME=A|B|C")]
+    field_choices: Vec<String>,
+
     /// With --sign: the PKCS #12 file's password (or set PDF2WORD_SIGN_PASSWORD).
     #[arg(long, value_name = "PASSWORD")]
     sign_password: Option<String>,
@@ -462,6 +478,60 @@ fn check(before: &Path, after: &Path, pw: Option<&str>, edits: &[pdf2word_core::
     if q.score < 99.0 {
         bail!("{what}: the edit changed more than the edited text (score {:.1})", q.score);
     }
+    Ok(())
+}
+
+/// "KIND[+FLAGS]:NAME[/EXPORT]@PAGE:X,Y,W,H[=VALUE]" → a field.
+fn parse_field(spec: &str) -> anyhow::Result<pdf2word_core::edit::NewField> {
+    use pdf2word_core::edit::{FieldKind, NewField};
+    let bad = |why: &str| anyhow::anyhow!("--add-field {spec}: {why} (KIND[+FLAGS]:NAME[/EXPORT]@PAGE:X,Y,W,H[=VALUE])");
+    let (head, value) = match spec.split_once('=') {
+        Some((h, v)) => (h, v.to_string()),
+        None => (spec, String::new()),
+    };
+    let (kind, rest) = head.split_once(':').ok_or_else(|| bad("no kind"))?;
+    let mut parts = kind.split('+');
+    let kind = FieldKind::parse(parts.next().unwrap_or_default()).ok_or_else(|| bad("the kind is text, check, radio, combo, list or signature"))?;
+    let mut f = NewField { kind, value, ..Default::default() };
+    for flag in parts {
+        match flag.trim().to_lowercase().as_str() {
+            "multiline" => f.multiline = true,
+            "required" => f.required = true,
+            "readonly" | "read-only" => f.read_only = true,
+            "editable" => f.editable = true,
+            other => return Err(bad(&format!("unknown flag {other}"))),
+        }
+    }
+    let (name, place) = rest.rsplit_once('@').ok_or_else(|| bad("no @PAGE:X,Y,W,H"))?;
+    let (name, export) = name.split_once('/').unwrap_or((name, ""));
+    f.name = name.trim().to_string();
+    f.export = export.trim().to_string();
+    let (page, rect) = place.split_once(':').ok_or_else(|| bad("no page"))?;
+    let page: usize = page.trim().parse().ok().filter(|p| *p > 0).ok_or_else(|| bad("pages count from 1"))?;
+    let v: Vec<f32> = rect.split(',').map(|x| x.trim().parse::<f32>()).collect::<Result<_, _>>().map_err(|_| bad("the box is four numbers"))?;
+    if v.len() != 4 || v.iter().any(|x| !(0.0..=1.0).contains(x)) {
+        return Err(bad("the box is four fractions of the page"));
+    }
+    f.page = page - 1;
+    f.rect = [v[0], v[1], v[2], v[3]];
+    Ok(f)
+}
+
+fn add_fields(args: &Args) -> anyhow::Result<()> {
+    let [input] = args.inputs.as_slice() else { bail!("this works on one PDF at a time") };
+    let output = args.output.clone().unwrap_or_else(|| input.with_file_name(format!("{}-form.pdf", input.file_stem().unwrap_or_default().to_string_lossy())));
+    if output.extension().is_none_or(|e| !e.eq_ignore_ascii_case("pdf")) {
+        bail!("the output is a PDF file: {}", output.display());
+    }
+    let mut fields = args.add_field.iter().map(|s| parse_field(s)).collect::<anyhow::Result<Vec<_>>>()?;
+    for c in &args.field_choices {
+        let (name, list) = c.split_once('=').ok_or_else(|| anyhow::anyhow!("--field-choices takes NAME=A|B|C, not {c}"))?;
+        let f = fields.iter_mut().find(|f| f.name == name.trim()).ok_or_else(|| anyhow::anyhow!("--field-choices {name}: no --add-field with that name"))?;
+        f.options = list.split('|').map(|o| o.trim().to_string()).filter(|o| !o.is_empty()).collect();
+    }
+    let names = pdf2word_core::edit::add_form_fields(input, args.password.as_deref(), &fields, &output, args.pdfium.as_deref())?;
+    println!("added {} field(s): {}", names.len(), names.join(", "));
+    println!("wrote {}", output.display());
     Ok(())
 }
 
@@ -749,6 +819,9 @@ fn run(args: Args) -> anyhow::Result<()> {
             bail!("{bad} signature(s) are not valid");
         }
         return Ok(());
+    }
+    if !args.add_field.is_empty() {
+        return add_fields(&args);
     }
     if args.sign.is_some() {
         return sign(&args);
