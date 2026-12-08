@@ -429,7 +429,13 @@ start and end of the line are kept as they were too.
   title (Info, XMP and DisplayDocTitle) and language, changes roles and
   alternative text and moves tags. `auto_tag()` tags an untagged PDF by
   marking its content and building the structure tree, parent tree, MCRs
-  and link OBJRs; the page renders exactly as before.
+  and link OBJRs; the page renders exactly as before. Text in form
+  XObjects is marked inside the form; where it cannot be (a form inside a
+  form, or one shown again after its content was tagged) the `Do` that
+  shows the form is marked instead, and later showings of a tagged form
+  become artifacts, so no text is left out of the tags (on the corpus, the
+  untagged runs of tam-review, tracemonkey and geotopo-book went from 993,
+  205 and 79 to none).
 * **Headers, footers and watermarks.** `page_mark_edits()` turns a
   `PageMarks` (three header and three footer texts with `{page}`, `{pages}`,
   `{bates}`, `{date}` and `{file}`, the pages, the first number, `Bates`

@@ -2265,3 +2265,61 @@ fn untagged_pdfs_are_tagged_and_tags_edited() {
     assert_eq!(b[moved - 1].text, next.text, "moved after the next block");
     assert!(auto_tag(&tagged, None, None, &tmp("again.pdf"), None).is_err(), "already tagged");
 }
+
+/// Text inside a form inside a form, and a form shown on two pages: all
+/// of it ends up in the tags (the repeat as an artifact), and the pages
+/// look the same.
+#[test]
+fn text_in_nested_and_repeated_forms_is_tagged() {
+    use lopdf::ObjectId;
+    use pdf2word_core::edit::{accessibility, auto_tag, compare_pdfs};
+    if !pdfium_available() {
+        return;
+    }
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
+    let form = |doc: &mut Document, content: &str, xobjects: lopdf::Dictionary| -> ObjectId {
+        doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id }, "XObject" => xobjects },
+            },
+            content.as_bytes().to_vec(),
+        ))
+    };
+    let inner = form(&mut doc, "BT /F1 12 Tf 72 500 Td (Text in a form inside a form) Tj ET", lopdf::Dictionary::new());
+    let outer = form(&mut doc, "q /Inner Do Q BT /F1 12 Tf 72 560 Td (Text in the outer form) Tj ET", dictionary! { "Inner" => inner });
+    let shared = form(&mut doc, "BT /F1 12 Tf 72 600 Td (A note shown on both pages) Tj ET", lopdf::Dictionary::new());
+    let mut kids = Vec::new();
+    for (content, xobjects) in [
+        ("/Shared Do BT /F1 12 Tf 72 650 Td (Body text on the first page) Tj ET /Outer Do", dictionary! { "Shared" => shared, "Outer" => outer }),
+        ("/Shared Do BT /F1 12 Tf 72 650 Td (Body text on the second page) Tj ET", dictionary! { "Shared" => shared }),
+    ] {
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+        kids.push(Object::from(doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => content_id,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id }, "XObject" => xobjects },
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        })));
+    }
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 2 }));
+    let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog_id);
+    let input = tmp("nested-forms.pdf");
+    doc.save(&input).unwrap();
+
+    let tagged = tmp("nested-forms-tagged.pdf");
+    let r = auto_tag(&input, None, Some("en"), &tagged, None).unwrap();
+    assert_eq!(r.skipped, 0, "{r:?}");
+    let info = accessibility(&tagged, None, None).unwrap();
+    let all: Vec<&str> = info.elements.iter().map(|e| e.text.as_str()).collect();
+    let text = all.join(" | ");
+    for t in ["Body text on the first page", "Text in the outer form", "Text in a form inside a form", "Body text on the second page"] {
+        assert!(text.contains(t), "{t:?} not tagged: {text}");
+    }
+    // The note is tagged once; its showing on page 2 is a repeat.
+    assert_eq!(text.matches("A note shown on both pages").count(), 1, "{text}");
+    assert!(!info.issues.iter().any(|i| i.message.contains("not in the tags") || i.message.contains("untagged")), "{}", info.report());
+    assert_eq!(compare_pdfs(&input, None, &tagged, None, None).unwrap().change_count(), 0);
+}

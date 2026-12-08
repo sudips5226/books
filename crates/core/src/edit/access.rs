@@ -250,7 +250,7 @@ fn page_content(s: &mut Session, page: usize) -> anyhow::Result<PageContent> {
     // Forms on the page holding text: their own marked content, and that around their Do.
     let mut forms: HashMap<usize, (usize, Option<usize>)> = HashMap::new();
     for (rank, f) in top.map(|ci| ci.forms.clone()).unwrap_or_default().into_iter().enumerate() {
-        if !a.runs.iter().any(|g| a.po.objs[g[0]].path.len() == 2 && a.po.objs[g[0]].path[0] == f) {
+        if !a.runs.iter().any(|g| a.po.objs[g[0]].path.len() >= 2 && a.po.objs[g[0]].path[0] == f) {
             continue;
         }
         if let Ok(ci) = s.container(&mut plan, &a.po, &[f]) {
@@ -281,6 +281,16 @@ fn page_content(s: &mut Session, page: usize) -> anyhow::Result<PageContent> {
                 let Some(&(m, art)) = states[&ci].get(cp.scan.shows[si].op) else { continue };
                 let outer = do_op.and_then(|o| states[&c].get(o)).copied().unwrap_or((None, false));
                 (m.map(|m| (cp.xobject, m)).or(outer.0.map(|m| (None, m))), art || outer.1)
+            }
+            // Deeper: the marked content around the inner form's Do in the
+            // outer form, else around the outer form's Do on the page.
+            [f, g, _, ..] => {
+                let Some(&(ci, do_op)) = forms.get(f) else { continue };
+                let cp = &plan.containers[ci];
+                let rank = a.po.containers.iter().find(|x| x.path.as_slice() == [*f]).and_then(|x| x.forms.iter().position(|y| y == g));
+                let inner = rank.and_then(|r| cp.scan.form_dos.get(r)).and_then(|o| states[&ci].get(*o)).copied().unwrap_or((None, false));
+                let outer = do_op.and_then(|o| states[&c].get(o)).copied().unwrap_or((None, false));
+                (inner.0.map(|m| (cp.xobject, m)).or(outer.0.map(|m| (None, m))), inner.1 || outer.1)
             }
             _ => continue,
         };
@@ -799,12 +809,15 @@ pub fn auto_tag(input: &Path, password: Option<&str>, language: Option<&str>, ou
         let c = s.container(&mut plan, &a.po, &[])?;
         // Forms on the page that hold text are tagged inside (each once).
         let mut form_cont: HashMap<usize, usize> = HashMap::new();
+        // Each form's XObject, to tell its later showings.
+        let mut form_x: HashMap<usize, Option<ObjectId>> = HashMap::new();
         for f in a.po.containers.iter().find(|ci| ci.path.is_empty()).map(|ci| ci.forms.clone()).unwrap_or_default() {
             let has_text = a.runs.iter().enumerate().any(|(r, g)| a.po.objs[g[0]].path.len() == 2 && a.po.objs[g[0]].path[0] == f && !a.texts[r].trim().is_empty());
             if !has_text {
                 continue;
             }
             if let Ok(ci) = s.container(&mut plan, &a.po, &[f]) {
+                form_x.insert(f, plan.containers[ci].xobject);
                 if plan.containers[ci].scan_error.is_none() && plan.containers[ci].xobject.is_some_and(|x| done_forms.insert(x)) {
                     form_cont.insert(f, ci);
                 }
@@ -812,6 +825,37 @@ pub fn auto_tag(input: &Path, password: Option<&str>, language: Option<&str>, ou
         }
         let conts = &plan.containers;
         let mut markings: HashMap<usize, Marking> = std::iter::once(c).chain(form_cont.values().copied()).map(|ci| (ci, Marking::new(&conts[ci], ci != c))).collect();
+        // The operator that marks a piece of text: its own text-showing one,
+        // or, where the text cannot be marked inside its form, the Do that
+        // shows the form, which then goes whole into the tag: forms inside
+        // forms (in the outer form, rewritten anyway) and forms whose
+        // content is tagged inside already (shown earlier). Those are
+        // repeats of tagged content, so artifacts (the bool).
+        let forms_in = |holder: &[usize]| a.po.containers.iter().find(|x| x.path.as_slice() == holder).map(|x| x.forms.clone()).unwrap_or_default();
+        let (top_forms, mut inner_forms) = (forms_in(&[]), HashMap::new());
+        for f in form_cont.keys() {
+            inner_forms.insert(*f, forms_in(&[*f]));
+        }
+        let target = |path: &[usize]| -> Option<(usize, usize, bool)> {
+            let (ci, forms, form) = match path {
+                [k] => {
+                    let si = conts[c].show_of(*k)?;
+                    return Some((c, conts[c].scan.shows[si].op, false));
+                }
+                [f, k] if form_cont.contains_key(f) => {
+                    let ci = form_cont[f];
+                    let si = conts[ci].show_of(*k)?;
+                    return Some((ci, conts[ci].scan.shows[si].op, false));
+                }
+                [f, g, ..] if form_cont.contains_key(f) => (form_cont[f], &inner_forms[f], *g),
+                [f, ..] => (c, &top_forms, *f),
+                [] => return None,
+            };
+            let rank = forms.iter().position(|x| *x == form)?;
+            let op = *conts[ci].scan.form_dos.get(rank)?;
+            let repeat = ci == c && form_x.get(&form).copied().flatten().is_some_and(|x| done_forms.contains(&x));
+            Some((ci, op, repeat))
+        };
         // Marks the text of `runs` with `tag`: the ids given (none for artifacts).
         let mut mark = |runs: &[usize], tag: &str, artifact: bool| -> Vec<Id> {
             let mut ids = Vec::new();
@@ -820,18 +864,9 @@ pub fn auto_tag(input: &Path, password: Option<&str>, language: Option<&str>, ou
                     continue;
                 }
                 for g in &a.runs[*r] {
-                    let (ci, k) = match a.po.objs[*g].path.as_slice() {
-                        [k] => (c, *k),
-                        [f, k] => match form_cont.get(f) {
-                            Some(ci) => (*ci, *k),
-                            None => continue,
-                        },
-                        _ => continue,
-                    };
-                    let cp = &conts[ci];
+                    let Some((ci, op, repeat)) = target(&a.po.objs[*g].path) else { continue };
                     let Some(m) = markings.get_mut(&ci) else { continue };
-                    let Some(si) = cp.show_of(k) else { continue };
-                    if let Some(id) = m.wrap(cp, cp.scan.shows[si].op, tag, artifact) {
+                    if let Some(id) = m.wrap(&conts[ci], op, tag, artifact || repeat) {
                         ids.push(id);
                     }
                 }
@@ -1079,14 +1114,14 @@ pub fn auto_tag(input: &Path, password: Option<&str>, language: Option<&str>, ou
                 m.inserts.push((paint.paint.1, "EMC".into()));
             }
         }
-        // Text not reached (in forms inside forms, or forms shown before).
+        // Text under no tag and no artifact.
         report.skipped += a
             .runs
             .iter()
             .enumerate()
-            .filter(|(r, g)| {
-                let path = &a.po.objs[g[0]].path;
-                !a.texts[*r].trim().is_empty() && (path.len() > 2 || (path.len() == 2 && !form_cont.contains_key(&path[0])))
+            .filter(|(r, gs)| {
+                !a.texts[*r].trim().is_empty()
+                    && !gs.iter().any(|g| target(&a.po.objs[*g].path).is_some_and(|(ci, op, _)| markings.get(&ci).is_some_and(|m| m.used.contains(&op) || m.state.get(op).is_some_and(|st| st.0.is_some() || st.1))))
             })
             .count();
         // The page's content is rewritten when the plan is finished; forms in place.
