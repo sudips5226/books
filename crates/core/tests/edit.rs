@@ -2447,8 +2447,7 @@ fn scan_edit(input: &Path, out: &Path, find: &str, new_text: &str) -> TextItem {
     let items = pdf2word_core::edit::scanned_text(input, None, 0, "eng", None).unwrap();
     let line = items.iter().find(|i| i.text.contains(find)).unwrap_or_else(|| panic!("{find} not in {:?}", texts(&items))).clone();
     let at = line.scan.clone().expect("scan box");
-    let family = if line.font.contains("serif)") && !line.font.contains("sans") { "serif" } else { "" };
-    let style = NewTextStyle { family: family.into(), bold: line.bold, italic: line.italic, ..Default::default() };
+    let style = NewTextStyle { family: line.font.clone(), bold: line.bold, italic: line.italic, ..Default::default() };
     apply_edits(input, None, &[TextEdit::ScanText { page: 0, at, text: new_text.into(), size: line.size, color: line.color, style, fit: true }], out, None).unwrap();
     line
 }
@@ -2467,6 +2466,16 @@ fn scanned_lines_are_rewritten_in_the_picture() {
     assert!(heading.size > 14.0 && heading.bold, "{heading:?}");
     let body = items.iter().find(|i| i.text.starts_with("• Revenue grew")).unwrap_or_else(|| panic!("{all:?}"));
     assert!(body.size > 8.0 && body.size < 13.0, "{body:?}");
+    // The fonts are named by the letters' shapes: the page is in Times and
+    // Helvetica (as PDFium draws them), whose installed clones are found.
+    let families = pdf2word_core::metrics::installed_families();
+    if families.iter().any(|f| f == "liberation serif") && families.iter().any(|f| f == "liberation sans") {
+        let times = ["Liberation Serif", "FreeSerif", "Tinos", "Nimbus Roman", "Times New Roman"];
+        let helvetica = ["Liberation Sans", "FreeSans", "Arimo", "Nimbus Sans", "Arial"];
+        let body_fonts: Vec<&str> = items.iter().filter(|i| i.text.starts_with("Layout preservation") || i.text.starts_with("• ")).map(|i| i.font.as_str()).collect();
+        assert!(body_fonts.iter().filter(|f| times.contains(f)).count() * 4 >= body_fonts.len() * 3, "{body_fonts:?}");
+        assert!(helvetica.contains(&heading.font.as_str()), "{heading:?}");
+    }
 
     // A changed figure: the picture reads the new text, not the old.
     let out = tmp("scan-edited.pdf");
@@ -2506,6 +2515,56 @@ fn scanned_lines_are_rewritten_in_the_picture() {
     assert!(!after.iter().any(|t| t.contains("satisfaction")), "{after:?}");
     assert!(after.iter().any(|t| t.contains("Operating costs")), "{after:?}");
     for f in [out, gone, closed] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+#[test]
+fn scanned_fonts_are_named_by_their_shapes() {
+    use pdf2word_core::scan;
+    if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {
+        return;
+    }
+    // Lines in known installed fonts, written on a blank page and scanned.
+    let fonts = ["Liberation Serif", "DejaVu Sans", "Liberation Sans", "DejaVu Serif", "Liberation Mono"];
+    let families = pdf2word_core::metrics::installed_families();
+    if !fonts.iter().all(|f| families.contains(&f.to_lowercase())) {
+        eprintln!("skipping: the fonts are not installed");
+        return;
+    }
+    let mut doc = Document::with_version("1.5");
+    let pages = doc.new_object_id();
+    let content = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let page = doc.add_object(dictionary! { "Type" => "Page", "Parent" => pages, "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()], "Contents" => content });
+    doc.objects.insert(pages, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", catalog);
+    let blank = tmp("scan-fonts-blank.pdf");
+    doc.save(&blank).unwrap();
+    let lines = ["The quick brown fox jumps over the lazy dog.", "Pack my box with five dozen liquor jugs: 1234567890.", "Sphinx of black quartz, judge my vow. HOW VEXINGLY QUICK"];
+    let mut edits = Vec::new();
+    for (k, f) in fonts.iter().enumerate() {
+        for (j, l) in lines.iter().enumerate() {
+            let style = NewTextStyle { family: f.to_string(), ..Default::default() };
+            edits.push(TextEdit::Insert { page: 0, x: 0.08, y: 0.06 + (k * 4 + j) as f32 * 0.025, text: l.to_string(), size: 11.0, color: [0, 0, 0], style });
+        }
+    }
+    let written = tmp("scan-fonts-written.pdf");
+    apply_edits(&blank, None, &edits, &written, None).unwrap();
+    let img = {
+        let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+        let d = pdfium.load_pdf_from_file(&written, None).unwrap();
+        let img = pdf2word_core::extract::render_page(&d.pages().get(0).unwrap(), 200.0).unwrap();
+        img
+    };
+    let scanned = tmp("scan-fonts.pdf");
+    scan::image_pdf(&[(img, 200.0)], &scanned).unwrap();
+    let items = pdf2word_core::edit::scanned_text(&scanned, None, 0, "eng", None).unwrap();
+    let named: Vec<&str> = items.iter().map(|i| i.font.as_str()).collect();
+    assert_eq!(named.len(), fonts.len() * lines.len(), "{:?}", texts(&items));
+    let right = named.iter().enumerate().filter(|(i, f)| **f == fonts[i / lines.len()]).count();
+    assert!(right * 10 >= named.len() * 9, "{right} of {} named right: {named:?}", named.len());
+    for f in [blank, written, scanned] {
         let _ = std::fs::remove_file(f);
     }
 }

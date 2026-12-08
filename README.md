@@ -29,7 +29,7 @@ layout and formatting of the original, including scanned pages through OCR.
 | Tables | ruled tables with merged cells (row/column spans), per-edge borders, cell shading; **booktabs tables** (horizontal rules only); whitespace-aligned tables (invoices, statements) with per-column alignment; a distinct first row repeats as **header row** on every page |
 | Graphics | embedded raster images (PNG/JPEG); **simple vector charts and diagrams as editable shapes and text boxes** (with the picture as fallback), other figures rasterised with their labels; background images/watermarks behind text; pictures with text flowing beside them; text inside pictures becomes their **alternative text** |
 | Pages | page size and orientation per page, margins derived from content, one section per page so pages stay aligned (or one continuous flow, see below) |
-| Scans | Tesseract OCR with per-letter boxes and baselines, **several pages recognised in parallel**; scans are **straightened** (skew) and **turned upright** (sideways or upside-down pages); the OCR **language is detected** from the document; **bold** (stroke width), **italic** (slant) and **font class** (serif / sans / monospace → Times New Roman / Arial / Courier New) from the letter shapes; colour, bullet repair, **table rulings and underlines recovered from pixels**, pictures cropped from the scan; PDFs that already carry an invisible OCR text layer reuse it; scanned PDFs can also be **made searchable** in place: an invisible text layer over the untouched scan, and **edited**: changed words are rewritten in the scanned picture |
+| Scans | Tesseract OCR with per-letter boxes and baselines, **several pages recognised in parallel**; scans are **straightened** (skew) and **turned upright** (sideways or upside-down pages); the OCR **language is detected** from the document; **bold** (stroke width), **italic** (slant) and **font class** (serif / sans / monospace → Times New Roman / Arial / Courier New) from the letter shapes; colour, bullet repair, **table rulings and underlines recovered from pixels**, pictures cropped from the scan; PDFs that already carry an invisible OCR text layer reuse it; scanned PDFs can also be **made searchable** in place: an invisible text layer over the untouched scan, and **edited**: changed words are rewritten in the scanned picture, in the installed font that **looks most like the scan's** (measured from the letters' ink) |
 
 Three layout modes:
 
@@ -320,7 +320,9 @@ other. Only the words that change are rewritten: their letters are taken
 out of the scanned picture (the paper's own shade and grain fill in where
 they were), the new words are written in their place in the line's size
 and ink colour, and when they are shorter the words after them close up,
-moved as scanned pixels. Find and replace works on scans the same way.
+moved as scanned pixels. The editor names the font the letters look like
+(an installed one), which new words are written in. Find and replace works
+on scans the same way.
 
 ### Editing the text of a PDF
 
@@ -473,7 +475,15 @@ start and end of the line are kept as they were too.
   makes a scan-like copy of a PDF to try it on.
 * **Editing scans.** `scanned_text()` recognises the lines of a scanned page
   with their exact box (`TextItem::scan`: baseline start, direction, and
-  each word's place along it), font class, bold, size and ink colour.
+  each word's place along it), font, bold, size and ink colour. The font
+  is named by the letters' shapes: each letter's ink is measured in the
+  scan (its own blob of pixels, paired with the recognised letter when the
+  word's blobs and letters agree), and the widths of the letters and the
+  x-height, over the cap height, are compared with every installed face's
+  glyphs (bold and regular faces alike, so a page all in bold is told
+  too), line by line with the lines round it in the same style. A scan of
+  Times gives Liberation Serif or another Times clone, Helvetica a
+  Helvetica clone; the new words are written in that font.
   `TextEdit::ScanText` rewrites such a line (an empty text removes it): the
   words before and after the change stay as scanned; the ink of the changed
   words is taken out of the picture under them (also 1-bit and grey scans,

@@ -422,7 +422,14 @@ pub fn scanned_text(input: &Path, password: Option<&str>, page: usize, language:
     let mut raw = crate::model::RawPage { width: img.width() as f32 * 72.0 / dpi, height: img.height() as f32 * 72.0 / dpi, ..Default::default() };
     crate::ocr::words_to_glyphs(&mut raw, &words, &img, &settings);
     let rgb = img.to_rgb8();
+    let gray = img.to_luma8();
     let mut items = Vec::new();
+    // Per style of letters (class, bold, italic): the ink boxes of its
+    // letters, to name the installed font that looks like them.
+    type Key = (crate::model::Generic, bool, bool);
+    let mut letters: std::collections::HashMap<Key, Vec<(char, f64, f64)>> = std::collections::HashMap::new();
+    let mut keys = Vec::new();
+    let mut line_letters = Vec::new();
     for line in ocr_lines(&words) {
         let text = line.texts().join(" ");
         let r = crate::model::Rect::new(line.x0, line.top, line.x1, line.bottom);
@@ -448,6 +455,13 @@ pub fn scanned_text(input: &Path, password: Option<&str>, page: usize, language:
             crate::model::Generic::Mono => "monospace",
             _ => "sans-serif",
         };
+        let key: Key = (style.generic, style.bold, style.italic);
+        // In the line's own size, so lines of other sizes compare.
+        let em = if style.size > 0.0 { style.size } else { line.size } as f64;
+        let mine: Vec<(char, f64, f64)> = line.words.iter().flat_map(|w| letter_inks(&gray, dpi, w)).map(|(c, wd, ht)| (c, wd / em, ht / em)).collect();
+        letters.entry(key).or_default().extend(mine.iter().copied());
+        line_letters.push(mine);
+        keys.push(key);
         let size = if style.size > 0.0 { style.size * scale } else { line.size * scale };
         // Black letters are as dark as the scan has them (scans blur and
         // lighten them), so new words match the old.
@@ -465,7 +479,7 @@ pub fn scanned_text(input: &Path, password: Option<&str>, page: usize, language:
             y: y0 / ih,
             w: (x1 - x0) / iw,
             h: (y1 - y0) / ih,
-            font: format!("Scanned text ({family})"),
+            font: family.to_string(),
             size,
             bold: style.bold,
             italic: style.italic,
@@ -477,7 +491,141 @@ pub fn scanned_text(input: &Path, password: Option<&str>, page: usize, language:
             scan: Some(at),
         });
     }
+    // The installed family closest to the letters of each line, judged
+    // with the lines next to it in the same style (one line has few
+    // letters); lines with too few take their style's on the page. With
+    // none installed, or too few letters, the class names the font.
+    let class = |key: &Key| {
+        let serif = match key.0 {
+            crate::model::Generic::Serif => Some(true),
+            crate::model::Generic::Sans => Some(false),
+            _ => None,
+        };
+        (serif, key.0 == crate::model::Generic::Mono)
+    };
+    type Faces = std::collections::HashMap<(String, bool), f64>;
+    let rank = |found: &[(char, f64, f64)], key: &Key| -> Option<Faces> {
+        let (serif, mono) = class(key);
+        let sig = super::fontmatch::sig_of_ink(found, serif, mono, key.2)?;
+        let r: Faces = super::fontmatch::ranked_faces(&sig, key.1, key.2).into_iter().map(|(f, b, d)| ((f, b), d)).collect();
+        (!r.is_empty()).then_some(r)
+    };
+    let best = |r: &Faces| r.iter().min_by(|a, b| a.1.total_cmp(b.1).then_with(|| a.0.cmp(b.0))).map(|(f, _)| f.clone());
+    let by_style: std::collections::HashMap<Key, (String, bool)> = letters.iter().filter_map(|(key, found)| rank(found, key).and_then(|r| best(&r)).map(|f| (*key, f))).collect();
+    let by_line: Vec<Option<Faces>> = line_letters.iter().zip(&keys).map(|(found, key)| rank(found, key)).collect();
+    for i in 0..items.len() {
+        let mut total = Faces::new();
+        for j in i.saturating_sub(2)..(i + 3).min(items.len()) {
+            // The same style, with no other style between.
+            if (j.min(i)..=j.max(i)).any(|k| keys[k] != keys[i]) {
+                continue;
+            }
+            let Some(r) = &by_line[j] else { continue };
+            let weight = if j == i { 1.0 } else { 0.5 };
+            for (f, d) in r {
+                *total.entry(f.clone()).or_default() += weight * d;
+            }
+        }
+        if let Some((family, bold)) = best(&total).or_else(|| by_style.get(&keys[i]).cloned()) {
+            items[i].font = super::fontmatch::family_name(&family);
+            // The face that fits says whether the letters are bold (a page
+            // all in bold has no lighter letters to tell by).
+            items[i].bold = bold;
+        }
+    }
     Ok(items)
+}
+
+/// The ink boxes (pixels: letter, width, height) of the letters of a
+/// recognised word, measured in the scan: the word's dark blobs, those one
+/// above the other joined (the dot of an i), paired with its letters when
+/// there are as many. Touching or broken letters give none.
+fn letter_inks(gray: &image::GrayImage, dpi: f32, w: &crate::ocr::OcrWord) -> Vec<(char, f64, f64)> {
+    let k = dpi / 72.0;
+    let chars: Vec<char> = w.text.trim().chars().collect();
+    if chars.len() < 2 || !chars.iter().all(|c| c.is_alphanumeric()) {
+        return Vec::new();
+    }
+    let (x0, y0) = ((w.bbox.x0 * k).floor().max(0.0) as u32, (w.bbox.y0 * k).floor().max(0.0) as u32);
+    let (x1, y1) = (((w.bbox.x1 * k).ceil() as u32 + 1).min(gray.width()), ((w.bbox.y1 * k).ceil() as u32 + 1).min(gray.height()));
+    if x1 <= x0 + 2 || y1 <= y0 + 2 {
+        return Vec::new();
+    }
+    let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    let mut lums: Vec<u8> = (y0..y1).flat_map(|y| (x0..x1).map(move |x| gray.get_pixel(x, y).0[0])).collect();
+    let ink_at: Vec<bool> = {
+        let all = lums.clone();
+        lums.sort_unstable();
+        let (ink, paper) = (lums[lums.len() / 50] as u32, lums[lums.len() * 3 / 4] as u32);
+        if paper < ink + 60 {
+            return Vec::new();
+        }
+        let limit = (ink + paper) / 2;
+        all.iter().map(|&l| (l as u32) < limit).collect()
+    };
+    // Blobs: 8-connected ink, by flood fill.
+    let mut label = vec![usize::MAX; bw * bh];
+    let mut blobs: Vec<[usize; 4]> = Vec::new();
+    for start in 0..bw * bh {
+        if !ink_at[start] || label[start] != usize::MAX {
+            continue;
+        }
+        let id = blobs.len();
+        let mut b = [usize::MAX, usize::MAX, 0, 0];
+        let mut stack = vec![start];
+        label[start] = id;
+        while let Some(i) = stack.pop() {
+            let (x, y) = (i % bw, i / bw);
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+            for dy in -1i64..=1 {
+                for dx in -1i64..=1 {
+                    let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                    if nx < 0 || ny < 0 || nx >= bw as i64 || ny >= bh as i64 {
+                        continue;
+                    }
+                    let j = ny as usize * bw + nx as usize;
+                    if ink_at[j] && label[j] == usize::MAX {
+                        label[j] = id;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        blobs.push(b);
+    }
+    // Specks out; blobs over each other (most of the narrower one's width)
+    // are one letter.
+    blobs.retain(|b| (b[2] - b[0] + 1) * (b[3] - b[1] + 1) > 2);
+    blobs.sort_by_key(|b| b[0]);
+    let mut merged: Vec<[usize; 4]> = Vec::new();
+    for b in blobs {
+        if let Some(m) = merged.last_mut() {
+            let overlap = (m[2].min(b[2]) as i64 - m[0].max(b[0]) as i64 + 1).max(0) as usize;
+            let narrow = (m[2] - m[0] + 1).min(b[2] - b[0] + 1);
+            if overlap * 10 >= narrow * 7 {
+                *m = [m[0].min(b[0]), m[1].min(b[1]), m[2].max(b[2]), m[3].max(b[3])];
+                continue;
+            }
+        }
+        merged.push(b);
+    }
+    if merged.len() != chars.len() {
+        return Vec::new();
+    }
+    // The pairs make sense when tall letters (capitals, digits, ascenders)
+    // are tall and small letters are not, else letters touch or break.
+    let height = |b: &[usize; 4]| (b[3] - b[1] + 1) as f64;
+    let tall = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || "bdhkl".contains(c);
+    let small = |c: char| "acemnorsuvwxz".contains(c);
+    let top = chars.iter().zip(&merged).filter(|(c, _)| tall(**c)).map(|(_, b)| height(b)).fold(0.0, f64::max);
+    let shorts: Vec<f64> = chars.iter().zip(&merged).filter(|(c, _)| small(**c)).map(|(_, b)| height(b)).collect();
+    let ok = chars.iter().zip(&merged).all(|(c, b)| (!tall(*c) || height(b) >= 0.85 * top) && (!small(*c) || top == 0.0 || height(b) <= 0.85 * top))
+        && shorts.iter().all(|h| shorts.iter().all(|g| (h - g).abs() <= 0.2 * h.max(*g)));
+    if !ok {
+        return Vec::new();
+    }
+    let pt = 72.0 / dpi as f64;
+    chars.into_iter().zip(merged).map(|(c, b)| (c, (b[2] - b[0] + 1) as f64 * pt, (b[3] - b[1] + 1) as f64 * pt)).collect()
 }
 
 /// How dark the ink in `r` (points) of a scan rendered at `dpi` looks, when
@@ -550,13 +698,8 @@ pub fn scan_replace(input: &Path, password: Option<&str>, query: &str, replaceme
                 last = *e;
             }
             text.extend(&chars[last..]);
-            let family = if line.font.contains("(serif)") {
-                "serif"
-            } else if line.font.contains("monospace") {
-                "mono"
-            } else {
-                ""
-            };
+            // The installed family named for the scan (or its class).
+            let family = line.font.as_str();
             let style = super::NewTextStyle { family: family.into(), bold: line.bold, italic: line.italic, ..Default::default() };
             edits.push(super::TextEdit::ScanText { page, at, text, size: line.size, color: line.color, style, fit: true });
         }
@@ -608,13 +751,8 @@ pub(crate) fn scan_match_edits(input: &Path, password: Option<&str>, page: usize
             last = e;
         }
         text.extend(&chars[last..]);
-        let family = if item.font.contains("(serif)") {
-            "serif"
-        } else if item.font.contains("monospace") {
-            "mono"
-        } else {
-            ""
-        };
+        // The installed family named for the scan (or its class).
+            let family = item.font.as_str();
         let style = super::NewTextStyle { family: family.into(), bold: item.bold, italic: item.italic, ..Default::default() };
         edits.push(super::TextEdit::ScanText { page, at, text, size: item.size, color: item.color, style, fit: true });
     }

@@ -2257,6 +2257,8 @@ impl qobject::Converter {
             } else {
                 ""
             };
+            // A scan's lines name the installed font that looks like them.
+            let family = if item.scan.is_some() { item.font.as_str() } else { family };
             let style = NewTextStyle { family: family.into(), bold: change.bold.unwrap_or(item.bold), italic: change.italic.unwrap_or(item.italic), ..Default::default() };
             if let Some(at) = item.scan.clone() {
                 // A line of a scan: only the words that change are rewritten
