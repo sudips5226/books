@@ -213,7 +213,7 @@ pub enum Depth {
     /// Reading: information, text, comments, links, form fields,
     /// accessibility, the PDF/UA check, signatures, search and one replacement.
     Quick,
-    /// Also converting the first two pages, the edit trials, tagging, marking PDF/UA, adding a form field and
+    /// Also converting the first two pages, the edit trials, tagging, marking PDF/UA, adding a form field, shrinking and
     /// comparing with the original.
     Thorough,
 }
@@ -274,6 +274,7 @@ pub fn exercise(input: &Path, original: Option<&Path>, work: &Path, pdfium: Opti
         run("edit_trials", &mut || is_ok(edit::edit_trials(input, None, &out("trials"), pdfium)));
         run("auto_tag", &mut || is_ok(edit::auto_tag(input, None, Some("en"), &out("tagged.pdf"), pdfium)));
         run("mark_pdfua", &mut || is_ok(edit::mark_pdfua(input, None, &out("ua.pdf"), pdfium)));
+        run("shrink_pdf", &mut || is_ok(edit::shrink_pdf(input, None, &out("small.pdf"), &edit::ShrinkOptions::STRONG, pdfium)));
         run("add_form_fields", &mut || {
             let f = edit::NewField { kind: edit::FieldKind::Text, rect: [0.1, 0.1, 0.3, 0.04], value: "x".into(), ..Default::default() };
             is_ok(edit::add_form_fields(input, None, &[f], &out("fields.pdf"), pdfium))

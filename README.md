@@ -305,7 +305,12 @@ click a change to go to its page. The list can be saved as text, or a copy
 of the file saved with every change marked as a comment (changed text
 highlighted with what it was, the rest as notes).
 **Document ▾** (next to Page ▾) holds the panels for the file as a whole:
-comparing, accessibility and signatures.
+comparing, accessibility, signatures and making the file smaller.
+**Make smaller…** offers three levels: lossless (the same file without
+unused and repeated objects, thumbnails and leftovers, everything
+compressed), medium (also pictures at 150 dpi where they are shown, photos
+as JPEG) and strong (96 dpi, for e-mail). The result is a new version;
+the dialog says how much smaller it became.
 **Signatures…** lists the file's digital signatures, each checked: valid
 and covering the whole file, valid for the version signed with changes
 after it, or invalid, with who signed, when, why, where and the
@@ -603,6 +608,24 @@ start and end of the line are kept as they were too.
   background and border; a callout keeps its frame and line). Values are
   checked (read-only fields, maximum length, choices). On the command
   line: `pdf2word form.pdf --fill name=Ada --fill agree=on`.
+* **Shrinking.** `shrink_pdf()` with `ShrinkOptions::LOSSLESS` drops
+  earlier revisions, objects nothing uses, page thumbnails and private
+  application data (/PieceInfo), keeps identical streams and font
+  dictionaries once, compresses streams (undoing old ASCII and LZW
+  encodings) and packs objects into compressed object streams (not in
+  PDF/A-1 files, which must stay PDF 1.4). `MEDIUM` and `STRONG` (or any
+  `image_dpi` and `jpeg_quality`) also scale pictures down to the
+  resolution of their largest use on a page, measured through the page
+  content and form XObjects; photos are stored as JPEG, drawings and
+  screenshots (few colours) stay lossless, and soft masks follow their
+  picture. Pictures used where their size cannot be measured (annotations,
+  patterns) keep their size, and unusual encodings (1-bit, indexed, CMYK,
+  JPEG 2000, JBIG2) are left alone. A file that cannot get smaller is
+  copied as it is; a signed one is told its signatures no longer hold.
+  Password-protected files are refused rather than unprotected. On the
+  evaluation corpus at medium: geotopo-book 5.1 → 3.0 MB, tracemonkey 992 →
+  807 KB, a file with a large private data block 2.2 MB → 74 KB, with the
+  same text and the same pages at 40 dpi.
 * **Creating form fields.** `add_form_fields()` adds `NewField`s: text
   fields (multi-line, maximum length), check boxes, radio buttons (a group
   per name, joined by later buttons with the same name), combo boxes
@@ -682,6 +705,9 @@ pdf2word in.pdf --auto-tag --title "Report" --doc-lang en-US   # tag it (in-tagg
 pdf2word in.pdf --pdfua-check               # against PDF/UA-1, and what --pdfua would fix
 pdf2word in.pdf --auto-tag --title "Report" --doc-lang en-US --alt "1=Logo" --pdfua   # marked PDF/UA-1 (in-ua.pdf)
 pdf2word scan.pdf --searchable              # invisible OCR text over the scan (scan-searchable.pdf)
+pdf2word big.pdf --shrink                   # smaller: pictures at 150 dpi, photos as JPEG (big-small.pdf)
+pdf2word big.pdf --shrink lossless          # smaller with nothing changed
+pdf2word *.pdf --shrink strong -o small/    # for e-mail, each into small/
 pdf2word in.pdf --verify-signatures         # check the digital signatures
 pdf2word in.pdf --sign me.p12 --sign-password secret --sign-reason "Approved" --sign-box 1:0.55,0.86,0.4,0.08   # in-signed.pdf
 pdf2word scan.pdf --replace "2025=2026"     # rewrites the words in the scanned picture
@@ -708,6 +734,9 @@ and `--alt N=TEXT` the alternative text of picture N (in the order
 `--accessibility` lists them). `--pdfua` then makes it a PDF/UA-1 file
 (default `<input>-ua.pdf`); it fails, listing what is left, when something
 needs a person. `--pdfua-check` fails when a file does not pass.
+`--shrink [lossless|medium|strong]` makes PDFs smaller (default
+`<input>-small.pdf`; with several files `-o` is a folder); `--image-dpi`
+and `--jpeg-quality` set the picture resolution and JPEG quality.
 `--add-field KIND[+FLAGS]:NAME[/EXPORT]@PAGE:X,Y,W,H[=VALUE]` (repeatable)
 adds form fields (default `<input>-form.pdf`): KIND is text, check, radio,
 combo, list or signature; FLAGS are multiline, required, readonly and
@@ -781,7 +810,14 @@ table joining and the DOCX writer. Integration tests
   report (their values read back, drawn only in their boxes, the original
   bytes kept), filled like any form (not the read-only one), joined by
   another radio button, the signature place signed in its box, and tagged
-  and described in a tagged file.
+  and described in a tagged file;
+* shrinking: a page with an oversized photo, its duplicate, a two-colour
+  drawing, a picture used only in an annotation and a leftover object —
+  lossless keeps every picture and the page pixel for pixel; medium scales
+  the photo to its largest use at 150 dpi as JPEG and the drawing losslessly,
+  keeps the annotation's picture's size, and the page stays within 0.2% of
+  its pixels; strong is smaller still; a signed file is told its signature
+  breaks.
 
 Without PDFium (or Tesseract language data), those tests are skipped.
 
@@ -798,7 +834,7 @@ the cases work on a decompressed copy, whose content streams are text) and
 runs the library on it: information, text, links, comments, form fields,
 accessibility and the PDF/UA check, signatures, search, a replacement and compaction,
 and in thorough cases also conversion, the edit trials, tagging, marking
-PDF/UA, adding a form field and comparing. The test suite
+PDF/UA, adding a form field, shrinking and comparing. The test suite
 runs 108 fixed cases (`tests/robustness.rs`, twelve of them on a signed file); for longer runs:
 
 ```sh
@@ -820,9 +856,9 @@ python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pill
 python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
 ```
 
-Fifteen scenes open a fixture in the app off screen, run one of its demos
+Sixteen scenes open a fixture in the app off screen, run one of its demos
 (opening a PDF, editing a line, find and replace, comments, headers and a
-watermark, a shape, the accessibility panel, a file made PDF/UA-1, form fields placed, a file signed, comparing, a scan made
+watermark, a shape, the accessibility panel, a file made PDF/UA-1, form fields placed, a file made smaller, a file signed, comparing, a scan made
 searchable and searched, a line of a scan rewritten, words of a scan
 replaced in their own bold, italic and colour, a line of a signed letter
 edited) and compare the

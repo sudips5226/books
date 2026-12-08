@@ -462,6 +462,11 @@ pub mod qobject {
         #[cxx_name = "addFormField"]
         fn add_form_field(self: Pin<&mut Converter>, spec: &QString);
 
+        /// Makes the file smaller (a new version): "lossless", "medium" or "strong".
+        #[qinvokable]
+        #[cxx_name = "shrinkPdf"]
+        fn shrink_pdf(self: Pin<&mut Converter>, level: &QString);
+
         /// Tags an untagged file (language: e.g. "en-US", or empty).
         #[qinvokable]
         #[cxx_name = "autoTag"]
@@ -3420,6 +3425,23 @@ impl qobject::Converter {
             Box::new(move |src, pw, out| {
                 let names = pdf2word_core::edit::add_form_fields(src, pw, &[field], out, None)?;
                 Ok((1, names.iter().map(|n| format!("Added the field {n}")).collect()))
+            }),
+            None,
+        );
+    }
+
+    pub fn shrink_pdf(self: Pin<&mut Self>, level: &QString) {
+        let Some(opts) = pdf2word_core::edit::ShrinkOptions::preset(&level.to_string()) else { return };
+        self.run_edit(
+            "Making the file smaller".to_string(),
+            Box::new(move |src, pw, out| {
+                let r = pdf2word_core::edit::shrink_pdf(src, pw, out, &opts, None)?;
+                if r.after >= r.before {
+                    return Ok((0, r.notes));
+                }
+                let mut notes = vec![r.summary()];
+                notes.extend(r.notes);
+                Ok((1, notes))
             }),
             None,
         );

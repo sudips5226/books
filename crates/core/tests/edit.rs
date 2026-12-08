@@ -3050,3 +3050,103 @@ fn darkest_in_with_annots(pdf: &Path, rect: [f32; 4]) -> u8 {
     }
     min
 }
+
+/// A page with an oversized photo (shown 2 in wide), the same photo again
+/// as a separate object, a two-colour drawing and a picture used only in an
+/// annotation's appearance; the content stream is not compressed.
+fn heavy_pdf(name: &str) -> PathBuf {
+    let mut doc = Document::with_version("1.4");
+    let pages_id = doc.new_object_id();
+    let (pw, ph) = (1600u32, 1600u32);
+    let photo: Vec<u8> = (0..pw * ph)
+        .flat_map(|i| {
+            let (x, y) = (i % pw, i / pw);
+            let n = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)) % 23;
+            [((x * 255 / pw) as u8).saturating_add(n as u8), ((y * 255 / ph) as u8).saturating_add(n as u8), (((x + y) * 127 / pw) as u8).saturating_add(n as u8)]
+        })
+        .collect();
+    let img = |w: u32, h: u32, data: Vec<u8>| {
+        let mut s = Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => w as i64, "Height" => h as i64, "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8 }, data);
+        s.compress().unwrap();
+        s
+    };
+    let photo_id = doc.add_object(img(pw, ph, photo.clone()));
+    let twin_id = doc.add_object(img(pw, ph, photo));
+    let drawing: Vec<u8> = (0..1600 * 400u32).flat_map(|i| if (i % 1600) < 800 { [255, 255, 255] } else { [30, 60, 200] }).collect();
+    let drawing_id = doc.add_object(img(1600, 400, drawing));
+    let stamp: Vec<u8> = (0..1000 * 1000u32).flat_map(|i| [(i % 251) as u8, (i % 241) as u8, (i % 239) as u8]).collect();
+    let stamp_id = doc.add_object(img(1000, 1000, stamp));
+    let ap = doc.add_object(Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 50.into(), 50.into()], "Resources" => dictionary! { "XObject" => dictionary! { "S" => stamp_id } } },
+        b"q 50 0 0 50 0 0 cm /S Do Q".to_vec(),
+    ));
+    let annot = doc.add_object(dictionary! { "Type" => "Annot", "Subtype" => "Stamp", "Rect" => vec![400.into(), 700.into(), 450.into(), 750.into()], "AP" => dictionary! { "N" => ap } });
+    let content = "q 144 0 0 144 72 600 cm /P Do Q q 72 0 0 72 300 600 cm /T Do Q q 288 0 0 72 72 400 cm /D Do Q BT /F1 12 Tf 72 300 Td (Shrink me) Tj ET ".to_string();
+    let content_id = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+    let font_id = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content_id, "Annots" => vec![annot.into()],
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id }, "XObject" => dictionary! { "P" => photo_id, "T" => twin_id, "D" => drawing_id } },
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    // Left over from an earlier version: used by nothing.
+    doc.add_object(Stream::new(dictionary! {}, vec![b'x'; 5000]));
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1 }));
+    let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog_id);
+    let path = tmp(name);
+    doc.save(&path).unwrap();
+    path
+}
+
+#[test]
+fn pdfs_are_shrunk_and_look_the_same() {
+    use pdf2word_core::edit::{shrink_pdf, ShrinkOptions};
+    if !pdfium_available() {
+        return;
+    }
+    let input = heavy_pdf("heavy.pdf");
+    let pictures = |p: &Path| -> Vec<(i64, i64, String)> {
+        let doc = Document::load(p).unwrap();
+        let mut v: Vec<_> = doc
+            .objects
+            .values()
+            .filter_map(|o| o.as_stream().ok())
+            .filter(|s| s.dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) == Some(b"Image"))
+            .map(|s| (s.dict.get(b"Width").unwrap().as_i64().unwrap(), s.dict.get(b"Height").unwrap().as_i64().unwrap(), String::from_utf8_lossy(s.dict.get(b"Filter").unwrap().as_name().unwrap()).into_owned()))
+            .collect();
+        v.sort();
+        v
+    };
+
+    // Lossless: pictures as they were, the duplicate and the leftover gone.
+    let out = tmp("heavy-lossless.pdf");
+    let r = shrink_pdf(&input, None, &out, &ShrinkOptions::LOSSLESS, None).unwrap();
+    assert!(r.after < r.before && r.duplicates_merged >= 1 && r.objects_removed >= 1 && r.images_scaled == 0, "{}", r.summary());
+    assert_eq!(pictures(&out), vec![(1000, 1000, "FlateDecode".into()), (1600, 400, "FlateDecode".into()), (1600, 1600, "FlateDecode".into())]);
+    assert_eq!(page_text(&out, None, 0, None).unwrap().items.iter().map(|i| i.text.clone()).collect::<Vec<_>>(), ["Shrink me"]);
+    assert!(changed_outside_with(&input, &out, [0.0; 4], 2, true) == 0.0);
+
+    // Medium: the photo (and its twin, now one) at 150 dpi of its largest
+    // use (2 in: 300 px) as JPEG, the drawing scaled but lossless, the
+    // annotation's picture (a photo) at its size as JPEG.
+    let out = tmp("heavy-medium.pdf");
+    let r = shrink_pdf(&input, None, &out, &ShrinkOptions::MEDIUM, None).unwrap();
+    assert_eq!((r.images_scaled, r.images_recompressed), (2, 1), "{}", r.summary());
+    assert!(r.after * 5 < r.before, "{}", r.summary());
+    assert_eq!(pictures(&out), vec![(300, 300, "DCTDecode".into()), (600, 150, "FlateDecode".into()), (1000, 1000, "DCTDecode".into())]);
+    assert!(changed_outside_with(&input, &out, [0.0; 4], 40, true) < 0.002);
+    assert_eq!(page_text(&out, None, 0, None).unwrap().items[0].text, "Shrink me");
+
+    // Strong: smaller still.
+    let strong = tmp("heavy-strong.pdf");
+    let s = shrink_pdf(&input, None, &strong, &ShrinkOptions::STRONG, None).unwrap();
+    assert!(s.after < r.after && pictures(&strong)[0].0 == 192, "{}", s.summary());
+
+    // A file that cannot get smaller is copied; a signed one is told it breaks.
+    let small = tmp("small-again.pdf");
+    let r2 = shrink_pdf(&strong, None, &small, &ShrinkOptions::LOSSLESS, None).unwrap();
+    assert!(r2.after <= r2.before);
+    let signed = shrink_pdf(&fixture("digitally-signed.pdf"), None, &tmp("signed-small.pdf"), &ShrinkOptions::LOSSLESS, None).unwrap();
+    assert!(signed.notes.iter().any(|n| n.contains("signature")), "{:?}", signed.notes);
+}

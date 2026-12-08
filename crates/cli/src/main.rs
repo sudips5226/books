@@ -196,6 +196,21 @@ struct Args {
     #[arg(long, value_name = "P12")]
     sign: Option<PathBuf>,
 
+    /// Make the PDF smaller, written to --output (default `<input>-small.pdf`):
+    /// lossless (unused objects, duplicates, compression, thumbnails),
+    /// medium (also pictures at 150 dpi, photos as JPEG quality 80; the
+    /// default) or strong (96 dpi, quality 60, for e-mail).
+    #[arg(long, value_name = "LEVEL", num_args = 0..=1, default_missing_value = "medium")]
+    shrink: Option<String>,
+
+    /// With --shrink: scale pictures down to this many pixels per inch.
+    #[arg(long, value_name = "DPI")]
+    image_dpi: Option<f32>,
+
+    /// With --shrink: JPEG quality (1–100) for photos.
+    #[arg(long, value_name = "Q")]
+    jpeg_quality: Option<u8>,
+
     /// Add a form field (repeatable), written to --output (default
     /// `<input>-form.pdf`): KIND[+FLAGS]:NAME[/EXPORT]@PAGE:X,Y,W,H[=VALUE].
     /// KIND is text, check, radio, combo, list or signature (an empty field
@@ -477,6 +492,39 @@ fn check(before: &Path, after: &Path, pw: Option<&str>, edits: &[pdf2word_core::
     }
     if q.score < 99.0 {
         bail!("{what}: the edit changed more than the edited text (score {:.1})", q.score);
+    }
+    Ok(())
+}
+
+fn shrink(args: &Args) -> anyhow::Result<()> {
+    let level = args.shrink.as_deref().unwrap_or("medium");
+    let mut opts = pdf2word_core::edit::ShrinkOptions::preset(level).ok_or_else(|| anyhow::anyhow!("--shrink is lossless, medium or strong, not {level}"))?;
+    if let Some(dpi) = args.image_dpi {
+        if !(10.0..=2400.0).contains(&dpi) {
+            bail!("--image-dpi takes 10 to 2400");
+        }
+        opts.image_dpi = Some(dpi);
+        opts.lossy = true;
+    }
+    if let Some(q) = args.jpeg_quality {
+        if !(1..=100).contains(&q) {
+            bail!("--jpeg-quality takes 1 to 100");
+        }
+        opts.jpeg_quality = q;
+    }
+    for input in &args.inputs {
+        let output = match (&args.output, args.inputs.len()) {
+            (Some(o), 1) => o.clone(),
+            (Some(dir), _) if dir.is_dir() => dir.join(format!("{}-small.pdf", input.file_stem().unwrap_or_default().to_string_lossy())),
+            (Some(_), _) => bail!("with several files, --output is a folder"),
+            (None, _) => input.with_file_name(format!("{}-small.pdf", input.file_stem().unwrap_or_default().to_string_lossy())),
+        };
+        let r = pdf2word_core::edit::shrink_pdf(input, args.password.as_deref(), &output, &opts, args.pdfium.as_deref())?;
+        println!("{}: {}", input.display(), r.summary());
+        for n in &r.notes {
+            println!("  {n}");
+        }
+        println!("  wrote {}", output.display());
     }
     Ok(())
 }
@@ -819,6 +867,9 @@ fn run(args: Args) -> anyhow::Result<()> {
             bail!("{bad} signature(s) are not valid");
         }
         return Ok(());
+    }
+    if args.shrink.is_some() {
+        return shrink(&args);
     }
     if !args.add_field.is_empty() {
         return add_fields(&args);

@@ -48,6 +48,7 @@ SCENES = [
     ("access", "report.pdf", "access", "the accessibility panel after Add tags"),
     ("pdfua", "report.pdf", "pdfua", "tagged, pictures described and Make PDF/UA: the file passes the PDF/UA-1 checks and is marked"),
     ("fields", "report.pdf", "fields", "form fields placed under the table (text, drop-down, check box, signature place), the popup of a list box open"),
+    ("shrink", "report.pdf", "shrink", "the file made smaller (medium), the dialog showing by how much"),
     ("sign", "report.pdf", "sign:{fixtures}/signer-rsa.p12", "signed with a certificate: the signature shown on the page and checked in the panel"),
     ("compare", "report.pdf", "compare:{old}", "comparing with an older version"),
     ("searchable", "scanned.pdf", "searchable:Revenue", "a scan made searchable, with a word found in it"),

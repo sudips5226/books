@@ -1021,6 +1021,64 @@ ApplicationWindow {
         function onInputPathChanged() { if (accessPanel.visible) conv.refreshAccess() }
     }
 
+    // Making the file smaller: how much, then a new version.
+    Dialog {
+        id: shrinkDialog
+        title: "Make the file smaller"
+        anchors.centerIn: parent
+        modal: true
+        width: 440
+        standardButtons: Dialog.Close
+        property string level: "medium"
+        readonly property bool done: conv.status.toString().startsWith("Making the file smaller")
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 6
+            Repeater {
+                model: [["lossless", "Lossless", "Unused and repeated objects, thumbnails and leftovers removed, everything compressed. Looks exactly the same."],
+                        ["medium", "Medium", "Also pictures at 150 dpi where they are shown, photos as JPEG. For reading on screen and printing at home."],
+                        ["strong", "Strong", "Pictures at 96 dpi, photos at lower quality. For e-mail."]]
+                delegate: ColumnLayout {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    spacing: 0
+                    RadioButton {
+                        text: modelData[1]
+                        font.bold: true
+                        checked: shrinkDialog.level === modelData[0]
+                        onClicked: shrinkDialog.level = modelData[0]
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 30
+                        wrapMode: Text.Wrap
+                        opacity: 0.75
+                        font.pixelSize: 12
+                        text: modelData[2]
+                    }
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                opacity: 0.6
+                font.pixelSize: 11
+                text: "A new version of the file, which Undo takes back. Digital signatures do not survive it."
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    visible: shrinkDialog.done
+                    text: conv.status.toString().replace("Making the file smaller: done — ", "✓ ")
+                }
+                BusyIndicator { running: conv.editBusy; visible: running; Layout.preferredWidth: 22; Layout.preferredHeight: 22 }
+                Button { text: "Make smaller"; highlighted: true; enabled: !conv.editBusy; onClicked: conv.shrinkPdf(shrinkDialog.level) }
+            }
+        }
+    }
+
     // A new form field's name and settings, once its box is placed.
     Popup {
         id: fieldPopup
@@ -4279,6 +4337,7 @@ ApplicationWindow {
                                 y: -implicitHeight
                                 MenuItem { text: "Accessibility…"; onTriggered: accessPanel.visible ? accessPanel.close() : accessPanel.open() }
                                 MenuItem { text: "Signatures…"; onTriggered: signPanel.visible ? signPanel.close() : signPanel.open() }
+                                MenuItem { text: "Make smaller…"; enabled: !conv.editBusy; onTriggered: shrinkDialog.open() }
                                 MenuSeparator {}
                                 MenuItem { text: "Compare with the file as opened"; enabled: !conv.compareBusy && (conv.editCount > 0 || conv.redoCount > 0); onTriggered: conv.compareWithOriginal() }
                                 MenuItem { text: "Compare with another PDF…"; enabled: !conv.compareBusy; onTriggered: compareFileDialog.open() }
@@ -5281,6 +5340,17 @@ ApplicationWindow {
         interval: 12500
         onTriggered: conv.markPdfua()
     }
+    // "shrink": makes the file smaller (medium), the dialog showing how much.
+    Timer {
+        running: conv.editDemo === "shrink"
+        interval: 2500
+        onTriggered: shrinkDialog.open()
+    }
+    Timer {
+        running: conv.editDemo === "shrink"
+        interval: 4000
+        onTriggered: conv.shrinkPdf("medium")
+    }
     // "fields": a small form under the table: name, country, a check box
     // and a signature place, with the popup open on another.
     Timer {
@@ -5404,7 +5474,7 @@ ApplicationWindow {
         interval: 3000
         onTriggered: conv.compareWith(Qt.url("file://" + conv.editDemo.substring(8)))
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "pdfua" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit|sign):/.test(conv.editDemo) || conv.editDemo === "fields"
+    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "pdfua" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit|sign):/.test(conv.editDemo) || conv.editDemo === "fields" || conv.editDemo === "shrink"
     Timer {
         running: window.richDemo
         interval: 4000
