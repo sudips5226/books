@@ -211,7 +211,7 @@ impl std::fmt::Display for Failure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Depth {
     /// Reading: information, text, comments, links, form fields,
-    /// accessibility, the PDF/UA check, search and one replacement.
+    /// accessibility, the PDF/UA check, signatures, search and one replacement.
     Quick,
     /// Also converting the first two pages, the edit trials, tagging, marking PDF/UA and
     /// comparing with the original.
@@ -262,6 +262,7 @@ pub fn exercise(input: &Path, original: Option<&Path>, work: &Path, pdfium: Opti
     run("document_status", &mut || is_ok(edit::document_status(input, None)));
     run("accessibility", &mut || is_ok(edit::accessibility(input, None, pdfium)));
     run("check_pdfua", &mut || is_ok(edit::check_pdfua(input, None, pdfium)));
+    run("verify_signatures", &mut || is_ok(edit::verify_signatures(input, None)));
     run("find_text", &mut || is_ok(edit::find_text(input, None, "e", edit::FindOptions::default(), pdfium)));
     run("find_replace", &mut || is_ok(edit::find_replace(input, None, "e", "E!", edit::FindOptions::default(), &out("replaced.pdf"), pdfium)));
     run("compact", &mut || is_ok(edit::compact(input, None, &out("compact.pdf"), pdfium)));

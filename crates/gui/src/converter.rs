@@ -101,6 +101,7 @@ pub mod qobject {
         /// "roles"}` (pages from 1); "{}" until read.
         #[qproperty(QString, access_json, cxx_name = "accessJson")]
         #[qproperty(bool, access_busy, cxx_name = "accessBusy")]
+        #[qproperty(QString, signatures_json, cxx_name = "signaturesJson")]
         type Converter = super::ConverterRust;
     }
 
@@ -440,6 +441,19 @@ pub mod qobject {
         #[cxx_name = "markPdfua"]
         fn mark_pdfua(self: Pin<&mut Converter>);
 
+        /// Checks the selected file's digital signatures into [`signaturesJson`].
+        #[qinvokable]
+        #[cxx_name = "refreshSignatures"]
+        fn refresh_signatures(self: Pin<&mut Converter>);
+
+        /// Signs the selected file (a new version) with the key and
+        /// certificate of a PKCS #12 file. `details`: JSON `{"reason",
+        /// "location", "page", "box": [x, y, w, h]}`; with a page (from 1)
+        /// it is shown there in the box (fractions from the top left).
+        #[qinvokable]
+        #[cxx_name = "signPdf"]
+        fn sign_pdf(self: Pin<&mut Converter>, certificate: &QUrl, password: &QString, details: &QString);
+
         /// Tags an untagged file (language: e.g. "en-US", or empty).
         #[qinvokable]
         #[cxx_name = "autoTag"]
@@ -690,6 +704,7 @@ pub struct ConverterRust {
     compare_busy: bool,
     access_json: QString,
     access_busy: bool,
+    signatures_json: QString,
     /// Notes of the edit shown as a preview (kept when it is applied).
     preview_notes: Vec<String>,
     /// Spell checker for text being typed, loaded on first use.
@@ -953,6 +968,7 @@ impl Default for ConverterRust {
             compare_busy: false,
             access_json: QString::from("{}"),
             access_busy: false,
+            signatures_json: QString::from("[]"),
             preview_notes: Vec::new(),
             speller: None,
             page_lang: None,
@@ -1046,6 +1062,37 @@ fn opt_string(s: &QString) -> Option<String> {
 }
 
 /// Accessibility for QML.
+/// The signatures for QML: one object each.
+fn signatures_json(list: &[pdf2word_core::edit::SignatureCheck]) -> Value {
+    Value::Array(
+        list.iter()
+            .map(|c| {
+                let cert = c.certificate.clone().unwrap_or_default();
+                json!({
+                    "field": c.field,
+                    "page": c.page.map(|p| p as i64 + 1).unwrap_or(0),
+                    "signer": c.signer,
+                    "time": c.time,
+                    "reason": c.reason,
+                    "location": c.location,
+                    "valid": c.valid(),
+                    "wholeFile": c.covers_whole,
+                    "laterUpdates": c.later_updates,
+                    "problem": c.problem.clone().unwrap_or_default(),
+                    "summary": c.summary(),
+                    "issuer": cert.issuer,
+                    "organization": cert.organization,
+                    "validFrom": cert.not_before,
+                    "validTo": cert.not_after,
+                    "selfSigned": cert.self_signed,
+                    "hash": c.hash,
+                    "kind": c.sub_filter,
+                })
+            })
+            .collect(),
+    )
+}
+
 fn access_json(info: &pdf2word_core::edit::AccessInfo, ua: Option<&pdf2word_core::edit::UaReport>) -> Value {
     use pdf2word_core::edit::Severity;
     let elements: Vec<Value> = info
@@ -1499,6 +1546,7 @@ impl qobject::Converter {
         self.as_mut().set_input_path(qs(&item.input));
         self.as_mut().clear_comparison();
         self.as_mut().set_access_json(QString::from("{}"));
+        self.as_mut().set_signatures_json(QString::from("[]"));
         self.as_mut().set_page_count(0);
         self.as_mut().set_structure_json(QString::from("[]"));
         self.as_mut().clear_page_text();
@@ -3284,6 +3332,53 @@ impl qobject::Converter {
                     anyhow::bail!("not marked: {} problem(s) need a person, e.g. {first}", r.left_for_people());
                 }
                 Ok((1, r.fixed))
+            }),
+            None,
+        );
+    }
+
+    pub fn refresh_signatures(self: Pin<&mut Self>) {
+        let Some(source) = self.selected_source() else { return };
+        let password = opt_string(self.password());
+        let qt_thread = self.qt_thread();
+        std::thread::spawn(move || {
+            let result = pdf2word_core::edit::verify_signatures(&source, password.as_deref());
+            let _ = qt_thread.queue(move |mut obj| {
+                // Still the version that was checked?
+                if obj.selected_source().as_deref() != Some(source.as_path()) {
+                    return;
+                }
+                match result {
+                    Ok(list) => obj.as_mut().set_signatures_json(QString::from(&signatures_json(&list).to_string())),
+                    Err(e) => obj.as_mut().set_status(QString::from(&format!("Cannot check the signatures: {e:#}"))),
+                }
+            });
+        });
+    }
+
+    pub fn sign_pdf(self: Pin<&mut Self>, certificate: &QUrl, password: &QString, details: &QString) {
+        let Some(cert) = url_to_path(certificate) else {
+            self.set_status(QString::from("Choose the certificate (.p12 or .pfx) to sign with"));
+            return;
+        };
+        let d: Value = serde_json::from_str(&details.to_string()).unwrap_or(Value::Null);
+        let text = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+        let page = d.get("page").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let rect: Vec<f32> = d.get("box").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).map(|v| v as f32).collect()).unwrap_or_default();
+        let opts = pdf2word_core::edit::SignOptions {
+            certificate: cert,
+            certificate_password: password.to_string(),
+            field: None,
+            reason: text("reason"),
+            location: text("location"),
+            contact: String::new(),
+            visible: (page >= 1 && rect.len() == 4).then(|| (page - 1, [rect[0], rect[1], rect[2], rect[3]])),
+        };
+        self.run_edit(
+            "Signing".to_string(),
+            Box::new(move |src, pw, out| {
+                let c = pdf2word_core::edit::sign_pdf(src, pw, out, &opts)?;
+                Ok((1, vec![c.summary()]))
             }),
             None,
         );

@@ -35,6 +35,7 @@ mod trials;
 mod tables;
 mod search;
 mod scans;
+mod sign;
 mod tags;
 mod typeset;
 
@@ -61,6 +62,7 @@ pub use links::{page_links, LinkChange, LinkItem, LinkTarget};
 pub use quality::{check_edits, EditQuality, PageQuality};
 pub use trials::{edit_trials, EditTrial};
 pub use scans::{make_searchable, scan_replace, scanned_text, HiddenWord, ScanBox, ScanWord, SearchableOptions, SearchableReport};
+pub use sign::{sign_pdf, verify_signatures, CertInfo, SignOptions, SignatureCheck};
 pub use search::{dictionaries, personal_words_path, spell_check, Misspelling, SpellCheck, Speller, StyleFilter};
 pub use tables::{TableCell, TableInfo};
 

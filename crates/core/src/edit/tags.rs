@@ -85,9 +85,17 @@ fn page_array(doc: &mut lopdf::Document, page_id: ObjectId, create: bool) -> Opt
         return None;
     }
     // A page without marked content in the structure: give it a key.
+    let arr = doc.add_object(Object::Array(Vec::new()));
+    let next = push_num(doc, Object::Reference(arr))?;
+    doc.get_dictionary_mut(page_id).ok()?.set("StructParents", next);
+    Some(arr)
+}
+
+/// Adds `value` to the parent tree under a new key, which it returns.
+fn push_num(doc: &mut lopdf::Document, value: Object) -> Option<i64> {
+    let (tree_id, tree) = parent_tree(doc)?;
     let root_id = struct_root_id(doc)?;
     let next = doc.get_dictionary(root_id).ok()?.get(b"ParentTreeNextKey").ok().and_then(|o| o.as_i64().ok()).unwrap_or_else(|| max_key(doc, tree_id, &tree, 0) + 1);
-    let arr = doc.add_object(Object::Array(Vec::new()));
     // Add to the root's /Nums, or to the last leaf.
     let mut leaf = tree_id;
     let mut d = tree.clone();
@@ -104,7 +112,7 @@ fn page_array(doc: &mut lopdf::Document, page_id: ObjectId, create: bool) -> Opt
             let dict = doc.get_dictionary_mut(id).ok()?;
             let mut nums = dict.get(b"Nums").ok().and_then(|o| o.as_array().ok()).cloned().unwrap_or_default();
             nums.push(Object::Integer(next));
-            nums.push(Object::Reference(arr));
+            nums.push(value.clone());
             dict.set("Nums", Object::Array(nums));
             if let Ok(Object::Array(lim)) = dict.get_mut(b"Limits") {
                 if lim.len() == 2 {
@@ -117,14 +125,13 @@ fn page_array(doc: &mut lopdf::Document, page_id: ObjectId, create: bool) -> Opt
             if let Ok(Object::Dictionary(t)) = root.get_mut(b"ParentTree") {
                 let mut nums = t.get(b"Nums").ok().and_then(|o| o.as_array().ok()).cloned().unwrap_or_default();
                 nums.push(Object::Integer(next));
-                nums.push(Object::Reference(arr));
+                nums.push(value.clone());
                 t.set("Nums", Object::Array(nums));
             }
         }
     }
     doc.get_dictionary_mut(root_id).ok()?.set("ParentTreeNextKey", next + 1);
-    doc.get_dictionary_mut(page_id).ok()?.set("StructParents", next);
-    Some(arr)
+    Some(next)
 }
 
 fn max_key(doc: &lopdf::Document, _node: Option<ObjectId>, dict: &Dictionary, depth: usize) -> i64 {
@@ -252,6 +259,44 @@ pub(crate) fn add_new(doc: &mut lopdf::Document, page_id: ObjectId, mcid: i64, r
         kids.insert(at, Object::Reference(id));
         p.set("K", Object::Array(kids));
     }
+}
+
+/// Puts annotation `annot` of page `page_id` in the structure: a new
+/// element of `role` (Form for a form field, Link, Annot) at the end of the
+/// document's top element, holding the annotation (OBJR).
+pub(crate) fn add_annot(doc: &mut lopdf::Document, page_id: ObjectId, annot: ObjectId, role: &str) -> Option<()> {
+    let root_id = struct_root_id(doc)?;
+    let top = {
+        let k = doc.get_dictionary(root_id).ok()?.get(b"K").ok()?;
+        match deref(doc, k) {
+            Object::Array(a) => a.first().and_then(|o| o.as_reference().ok()),
+            Object::Dictionary(_) => k.as_reference().ok(),
+            _ => None,
+        }
+    }
+    .unwrap_or(root_id);
+    let mut objr = Dictionary::new();
+    objr.set("Type", Object::Name(b"OBJR".to_vec()));
+    objr.set("Obj", annot);
+    objr.set("Pg", page_id);
+    let mut d = Dictionary::new();
+    d.set("Type", Object::Name(b"StructElem".to_vec()));
+    d.set("S", Object::Name(role.as_bytes().to_vec()));
+    d.set("P", top);
+    d.set("Pg", page_id);
+    d.set("K", Object::Array(vec![Object::Dictionary(objr)]));
+    let elem = doc.add_object(d);
+    let key = push_num(doc, Object::Reference(elem))?;
+    let p = doc.get_dictionary_mut(top).ok()?;
+    let mut kids = match p.get(b"K").ok().cloned() {
+        Some(Object::Array(a)) => a,
+        Some(o) => vec![o],
+        None => Vec::new(),
+    };
+    kids.push(Object::Reference(elem));
+    p.set("K", Object::Array(kids));
+    doc.get_dictionary_mut(annot).ok()?.set("StructParent", key);
+    Some(())
 }
 
 /// The highest marked-content id the page's structure knows of.

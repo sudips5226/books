@@ -2412,11 +2412,19 @@ fn scan_lines(pdf: &Path, page: usize) -> Vec<String> {
 
 /// Pixels (share) that differ by more than `by` outside `skip` (fractions of the page).
 fn changed_outside(a: &Path, b: &Path, skip: [f32; 4], by: u8) -> f64 {
+    changed_outside_with(a, b, skip, by, false)
+}
+
+/// Like [`changed_outside`], optionally drawing annotations and form fields.
+fn changed_outside_with(a: &Path, b: &Path, skip: [f32; 4], by: u8, annotations: bool) -> f64 {
     let pdfium = pdf2word_core::load_pdfium(None).unwrap();
     let da = pdfium.load_pdf_from_file(a, None).unwrap();
     let db = pdfium.load_pdf_from_file(b, None).unwrap();
-    let ra = pdf2word_core::extract::render_page(&da.pages().get(0).unwrap(), 100.0).unwrap().to_luma8();
-    let rb = pdf2word_core::extract::render_page(&db.pages().get(0).unwrap(), 100.0).unwrap().to_luma8();
+    let render = |d: &pdfium_render::prelude::PdfDocument| {
+        let page = d.pages().get(0).unwrap();
+        pdf2word_core::extract::PageTransform::for_text(&page).render_with(&page, 100.0 / 72.0, annotations).unwrap().to_luma8()
+    };
+    let (ra, rb) = (render(&da), render(&db));
     let (w, h) = (ra.width() as f32, ra.height() as f32);
     let (mut n, mut changed) = (0usize, 0usize);
     for (x, y, p) in ra.enumerate_pixels() {
@@ -2861,5 +2869,84 @@ fn pdf_ua_check_and_marking() {
     assert_eq!(accessibility(&named, None, None).unwrap().title, "Named");
     for f in [out, tagged, titled, described, again, custom, bare, named] {
         let _ = std::fs::remove_file(f);
+    }
+}
+
+/// What poppler's pdfsig says of a file's signatures, when it is installed.
+fn pdfsig(path: &Path) -> Option<String> {
+    let out = std::process::Command::new("pdfsig").arg(path).output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[test]
+fn pdfs_are_signed_and_signatures_checked() {
+    use pdf2word_core::edit::{auto_tag, check_pdfua, sign_pdf, verify_signatures, SignOptions};
+    let input = fixture("report.pdf");
+    assert!(verify_signatures(&input, None).unwrap().is_empty());
+    let rsa = SignOptions { certificate: fixture("signer-rsa.p12"), certificate_password: "test".into(), reason: "Approved".into(), location: "London".into(), ..Default::default() };
+
+    // Invisible, with RSA.
+    let one = tmp("signed-1.pdf");
+    let c = sign_pdf(&input, None, &one, &rsa).unwrap();
+    assert!(c.valid() && c.covers_whole, "{}", c.summary());
+    assert_eq!((c.field.as_str(), c.signer.as_str(), c.hash.as_str(), c.reason.as_str()), ("Signature1", "Test Signer", "SHA-256", "Approved"));
+    let cert = c.certificate.clone().unwrap();
+    assert!(cert.self_signed && cert.organization == "pdf2word tests" && cert.issuer.contains("CN=Test Signer"));
+    // The original bytes are kept as they were: an incremental update.
+    let (orig, signed) = (std::fs::read(&input).unwrap(), std::fs::read(&one).unwrap());
+    assert_eq!(&signed[..orig.len()], &orig[..]);
+    if let Some(s) = pdfsig(&one) {
+        assert!(s.contains("Signature is Valid") && s.contains("Test Signer") && s.contains("Total document signed"), "{s}");
+    }
+
+    // A second, visible one with ECDSA: the first stays valid but no longer covers it all.
+    let ec = SignOptions { certificate: fixture("signer-ec.p12"), certificate_password: "test".into(), visible: Some((0, [0.55, 0.85, 0.4, 0.08])), ..Default::default() };
+    let two = tmp("signed-2.pdf");
+    sign_pdf(&one, None, &two, &ec).unwrap();
+    let all = verify_signatures(&two, None).unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(all[0].valid() && !all[0].covers_whole && all[0].later_updates == 1, "{}", all[0].summary());
+    assert!(all[1].valid() && all[1].covers_whole && all[1].signer == "Test EC Signer" && all[1].page == Some(0), "{}", all[1].summary());
+    if let Some(s) = pdfsig(&two) {
+        assert_eq!(s.matches("Signature is Valid").count(), 2, "{s}");
+    }
+    if pdfium_available() {
+        // Drawn in its box and nowhere else.
+        assert!(changed_outside_with(&one, &two, [0.55, 0.85, 0.4, 0.08], 60, true) < 0.0005);
+        assert!(changed_outside_with(&one, &two, [0.0, 0.0, 0.0, 0.0], 60, true) > 0.001);
+    }
+
+    // A field name that is taken, a wrong password.
+    assert!(sign_pdf(&one, None, &tmp("x.pdf"), &SignOptions { field: Some("Signature1".into()), ..rsa.clone() }).is_err());
+    let err = sign_pdf(&input, None, &tmp("x.pdf"), &SignOptions { certificate_password: "nope".into(), ..rsa.clone() }).unwrap_err();
+    assert!(err.to_string().contains("wrong password"), "{err}");
+
+    // Changing a signed byte breaks it.
+    let mut bad = signed.clone();
+    let at = orig.len() / 2;
+    bad[at] = if bad[at] == b'0' { b'1' } else { b'0' };
+    let tampered = tmp("signed-bad.pdf");
+    std::fs::write(&tampered, &bad).unwrap();
+    if let Ok(c) = verify_signatures(&tampered, None) {
+        assert!(c.iter().all(|c| !c.valid()), "{:?}", c.iter().map(|c| c.summary()).collect::<Vec<_>>());
+    }
+
+    // Edited after signing: still valid for what was signed.
+    if pdfium_available() {
+        let edited = tmp("signed-edited.pdf");
+        let (n, _) = find_replace(&one, None, "Quarterly Business", "Yearly Business", FindOptions::default(), &edited, None).unwrap();
+        assert!(n > 0);
+        let c = &verify_signatures(&edited, None).unwrap()[0];
+        assert!(c.valid() && !c.covers_whole, "{}", c.summary());
+
+        // A tagged document gets the signature tagged too.
+        let tagged = tmp("signed-tagged-in.pdf");
+        auto_tag(&input, None, Some("en-GB"), &tagged, None).unwrap();
+        let out = tmp("signed-tagged.pdf");
+        sign_pdf(&tagged, None, &out, &SignOptions { visible: Some((0, [0.1, 0.9, 0.3, 0.06])), ..rsa.clone() }).unwrap();
+        let before = check_pdfua(&tagged, None, None).unwrap();
+        let after = check_pdfua(&out, None, None).unwrap();
+        let annot = |r: &pdf2word_core::edit::UaReport| r.issues.iter().filter(|i| i.code.starts_with("annot") || i.code == "field-name").count();
+        assert_eq!(annot(&after), annot(&before), "{}", after.report());
     }
 }

@@ -18,7 +18,7 @@ fn damaged_pdfs_give_errors_not_panics() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let work = std::env::temp_dir().join(format!("pdf2word-robustness-{}", std::process::id()));
     let mut failures = Vec::new();
-    let names = ["report.pdf", "annotated.pdf", "fonts.pdf", "structure.pdf", "tables.pdf", "rtl.pdf", "rotated.pdf", "invoice.pdf"];
+    let names = ["report.pdf", "annotated.pdf", "fonts.pdf", "structure.pdf", "tables.pdf", "rtl.pdf", "rotated.pdf", "invoice.pdf", "digitally-signed.pdf"];
     let (mut cases, mut calls, mut succeeded) = (0, 0, 0);
     for (i, name) in names.iter().enumerate() {
         let original = fixtures.join(name);

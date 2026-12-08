@@ -1017,6 +1017,159 @@ ApplicationWindow {
         function onInputPathChanged() { if (accessPanel.visible) conv.refreshAccess() }
     }
 
+    // Digital signatures: the file's, checked, and signing it.
+    Popup {
+        id: signPanel
+        parent: stage
+        x: stage.width - width - 12
+        y: 12
+        width: Math.min(stage.width - 24, 380)
+        height: stage.height - 24
+        modal: false
+        closePolicy: Popup.CloseOnEscape
+        padding: 10
+        onOpened: conv.refreshSignatures()
+        readonly property var list: JSON.parse(conv.signaturesJson)
+        property url certificate: ""
+        function sign() {
+            conv.signPdf(certificate, signPassword.text, JSON.stringify({
+                reason: signReason.text.trim(), location: signLocation.text.trim(),
+                page: signVisible.checked ? conv.previewPage : 0, box: [0.55, 0.86, 0.4, 0.08] }))
+        }
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 6
+            RowLayout {
+                Layout.fillWidth: true
+                Label { text: "Signatures"; font.bold: true; Layout.fillWidth: true }
+                BusyIndicator { running: conv.editBusy; visible: running; Layout.preferredWidth: 22; Layout.preferredHeight: 22 }
+                Button { text: "Close"; onClicked: signPanel.close() }
+            }
+            Label {
+                visible: signPanel.list.length === 0
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                opacity: 0.75
+                text: "This file is not signed."
+            }
+            ListView {
+                id: signList
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(contentHeight, 260)
+                visible: signPanel.list.length > 0
+                clip: true
+                spacing: 6
+                model: signPanel.list
+                delegate: Pane {
+                    width: signList.width
+                    padding: 8
+                    readonly property var sig: modelData
+                    background: Rectangle {
+                        radius: 4
+                        color: !sig.valid ? (window.dark ? "#3a2222" : "#fdecea") : sig.wholeFile ? (window.dark ? "#1f3326" : "#e8f5ec") : (window.dark ? "#3a2f20" : "#fff4e0")
+                    }
+                    ColumnLayout {
+                        width: parent.width
+                        spacing: 2
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            font.bold: true
+                            text: (sig.valid ? (sig.wholeFile ? "✓ " : "◐ ") : "✗ ") + (sig.signer || "Unknown signer")
+                            color: sig.valid ? (sig.wholeFile ? "#2e8b57" : "#b9770e") : "#c0392b"
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            text: sig.problem ? "Cannot be checked: " + sig.problem
+                                : !sig.valid ? "Invalid: the document was changed where it was signed, or the signature does not match its certificate."
+                                : sig.wholeFile ? "Valid: the document is as it was signed."
+                                : "Valid for the document as signed; " + sig.laterUpdates + " later change" + (sig.laterUpdates === 1 ? " is" : "s are") + " not covered."
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            opacity: 0.75
+                            font.pixelSize: 12
+                            text: [sig.time ? "Signed " + sig.time : "", sig.reason ? "Reason: " + sig.reason : "", sig.location ? "Location: " + sig.location : "",
+                                   "Certificate from " + (sig.selfSigned ? "the signer (self-signed)" : sig.issuer) + (sig.validTo ? ", valid to " + sig.validTo.slice(0, 10) : ""),
+                                   sig.field + (sig.page > 0 ? " on page " + sig.page : ", invisible")].filter(function (t) { return t !== "" }).join("\n")
+                        }
+                    }
+                }
+            }
+            Label {
+                visible: signPanel.list.length > 0
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                opacity: 0.6
+                font.pixelSize: 11
+                text: "Whether the certificate is trusted (who issued it, whether it was revoked) is not checked."
+            }
+            MenuSeparator { Layout.fillWidth: true }
+            Label { text: "Sign this document"; font.bold: true }
+            GridLayout {
+                Layout.fillWidth: true
+                columns: 2
+                columnSpacing: 6
+                rowSpacing: 4
+                Label { text: "Certificate" }
+                RowLayout {
+                    Layout.fillWidth: true
+                    Label {
+                        Layout.fillWidth: true
+                        elide: Text.ElideMiddle
+                        text: signPanel.certificate.toString() === "" ? "none chosen" : decodeURIComponent(signPanel.certificate.toString().split("/").pop())
+                        opacity: signPanel.certificate.toString() === "" ? 0.6 : 1
+                    }
+                    Button { text: "Choose…"; onClicked: certDialog.open() }
+                }
+                Label { text: "Password" }
+                TextField { id: signPassword; Layout.fillWidth: true; echoMode: TextInput.Password; placeholderText: "The certificate file's password" }
+                Label { text: "Reason" }
+                TextField { id: signReason; Layout.fillWidth: true; placeholderText: "e.g. I approve this document" }
+                Label { text: "Location" }
+                TextField { id: signLocation; Layout.fillWidth: true; placeholderText: "Optional" }
+            }
+            CheckBox {
+                id: signVisible
+                checked: true
+                padding: 0
+                text: "Show it at the bottom of page " + conv.previewPage
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    opacity: 0.6
+                    font.pixelSize: 11
+                    text: "Edits made after signing are added after the signature: it stays valid for the version signed."
+                }
+                Button {
+                    text: "Sign"
+                    highlighted: true
+                    enabled: !conv.editBusy && signPanel.certificate.toString() !== ""
+                    onClicked: signPanel.sign()
+                }
+            }
+            Item { Layout.fillHeight: true }
+        }
+    }
+    FileDialog {
+        id: certDialog
+        title: "Sign with (a certificate with its key)"
+        fileMode: FileDialog.OpenFile
+        nameFilters: ["Certificates with keys (*.p12 *.pfx)", "All files (*)"]
+        onAccepted: signPanel.certificate = selectedFile
+    }
+    Connections {
+        target: conv
+        function onEditCountChanged() { if (signPanel.visible) conv.refreshSignatures() }
+        function onRedoCountChanged() { if (signPanel.visible) conv.refreshSignatures() }
+        function onInputPathChanged() { if (signPanel.visible) conv.refreshSignatures() }
+    }
+
     // What changed between two PDFs, page by page.
     Popup {
         id: comparePanel
@@ -3974,26 +4127,22 @@ ApplicationWindow {
                                 MenuItem { text: "Split into files…"; onTriggered: splitDialog.open() }
                             }
                         }
+                        // The document as a whole: accessibility, signatures, comparing.
                         Button {
-                            text: "Accessibility…"
+                            id: documentButton
+                            text: conv.compareBusy ? "Comparing…" : "Document ▾"
                             enabled: !conv.busy
-                            onClicked: accessPanel.visible ? accessPanel.close() : accessPanel.open()
-                            ToolTip.text: "Title, language, tags and reading order for screen readers; add tags to an untagged file"
-                            ToolTip.visible: hovered
-                        }
-                        Button {
-                            id: compareButton
-                            text: conv.compareBusy ? "Comparing…" : "Compare ▾"
-                            enabled: !conv.compareBusy && !conv.busy
-                            onClicked: compareMenu.open()
-                            ToolTip.text: "What changed: words, pictures and pages, against another PDF or the file as it was opened"
+                            onClicked: documentMenu.open()
+                            ToolTip.text: "Accessibility, digital signatures, and what changed against another PDF or the file as it was opened"
                             ToolTip.visible: hovered
                             Menu {
-                                id: compareMenu
+                                id: documentMenu
                                 y: -implicitHeight
-                                MenuItem { text: "With the file as opened"; enabled: conv.editCount > 0 || conv.redoCount > 0; onTriggered: conv.compareWithOriginal() }
-                                MenuItem { text: "With another PDF…"; onTriggered: compareFileDialog.open() }
+                                MenuItem { text: "Accessibility…"; onTriggered: accessPanel.visible ? accessPanel.close() : accessPanel.open() }
+                                MenuItem { text: "Signatures…"; onTriggered: signPanel.visible ? signPanel.close() : signPanel.open() }
                                 MenuSeparator {}
+                                MenuItem { text: "Compare with the file as opened"; enabled: !conv.compareBusy && (conv.editCount > 0 || conv.redoCount > 0); onTriggered: conv.compareWithOriginal() }
+                                MenuItem { text: "Compare with another PDF…"; enabled: !conv.compareBusy; onTriggered: compareFileDialog.open() }
                                 MenuItem { text: "Show the changes"; enabled: window.comparing; onTriggered: comparePanel.open() }
                                 MenuItem { text: "Clear the comparison"; enabled: window.comparing; onTriggered: conv.clearComparison() }
                             }
@@ -4993,6 +5142,23 @@ ApplicationWindow {
         interval: 12500
         onTriggered: conv.markPdfua()
     }
+    // "sign:P12": signs the file with P12 (password "test"), shown on the page.
+    Timer {
+        running: conv.editDemo.startsWith("sign:")
+        interval: 2500
+        onTriggered: {
+            signPanel.open()
+            signPanel.certificate = "file://" + conv.editDemo.slice(5)
+            signPassword.text = "test"
+            signReason.text = "Approved"
+            signLocation.text = "London"
+        }
+    }
+    Timer {
+        running: conv.editDemo.startsWith("sign:")
+        interval: 4500
+        onTriggered: signPanel.sign()
+    }
     // "searchable:WORD": makes the scan searchable, then finds WORD in it.
     Timer {
         running: conv.editDemo.startsWith("searchable:")
@@ -5063,7 +5229,7 @@ ApplicationWindow {
         interval: 3000
         onTriggered: conv.compareWith(Qt.url("file://" + conv.editDemo.substring(8)))
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "pdfua" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit):/.test(conv.editDemo)
+    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "pdfua" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit|sign):/.test(conv.editDemo)
     Timer {
         running: window.richDemo
         interval: 4000

@@ -289,7 +289,7 @@ file so a failed write leaves the saved PDF whole. If the program did not
 close properly, the next start offers to open the files whose edits were not
 saved as PDFs, with those edits, or to discard them; **Unsaved edits…** in
 the file list offers the same at any time.
-**Compare ▾** (next to Page ▾) compares the file with another PDF (the
+**Compare** (in **Document ▾**) compares the file with another PDF (the
 older version) or with itself as it was opened. A panel lists what changed,
 page by page — words added, removed or changed, lines that moved, pictures
 and drawings that changed, pages added or removed — and the changes are
@@ -297,6 +297,16 @@ outlined on the page in colour (removed text as a red bar where it was);
 click a change to go to its page. The list can be saved as text, or a copy
 of the file saved with every change marked as a comment (changed text
 highlighted with what it was, the rest as notes).
+**Document ▾** (next to Page ▾) holds the panels for the file as a whole:
+comparing, accessibility and signatures.
+**Signatures…** lists the file's digital signatures, each checked: valid
+and covering the whole file, valid for the version signed with changes
+after it, or invalid, with who signed, when, why, where and the
+certificate. **Sign** signs the file with a certificate and its key (a
+.p12 or .pfx file and its password), with a reason and a location, shown
+at the bottom of the current page or invisible. Signing is a new version;
+edits made after it are added after the signature, which stays valid for
+the version signed.
 **Accessibility…** checks the file for screen readers. It lists the
 problems (not tagged, no title or language, pictures without alternative
 text, skipped heading levels, tables without headers, text left out of the
@@ -484,6 +494,24 @@ start and end of the line are kept as they were too.
   whether a tag says what its content is, colour contrast) is not checked,
   and the report says so. The fixtures were not checked with an outside
   validator such as veraPDF.
+* **Digital signatures.** `verify_signatures()` checks each signature
+  field's CMS signature (`adbe.pkcs7.detached` and `ETSI.CAdES.detached`):
+  that the bytes it covers still hash (SHA-1/256/384/512) to the digest it
+  signed, that the signature was made with its certificate's key (RSA
+  PKCS #1 v1.5, ECDSA P-256/P-384), that the certificate is the one the
+  signed attributes name, and whether the file was changed after signing
+  (the later updates are counted). It reports the signer, the time, reason
+  and location and the certificate's issuer and dates. Whether the
+  certificate is trusted (its issuer, revocation) needs a trust list and is
+  not checked; a timestamp is reported but not checked. `sign_pdf()` signs
+  with the key and certificate of a PKCS #12 file (.p12/.pfx): a new
+  signature field, invisible or shown in a box on a page (who signed, the
+  date, reason and location, upright on turned pages, its font embedded),
+  tagged as a form in a tagged file, and a PAdES baseline B-B signature
+  (SHA-256, with the signing-certificate attribute) over the whole file. It
+  is written as an incremental update, so earlier signatures stay valid,
+  and edits made after it are updates too: the signature stays valid for
+  the version signed. poppler's `pdfsig` accepts the signatures it makes.
 * **Headers, footers and watermarks.** `page_mark_edits()` turns a
   `PageMarks` (three header and three footer texts with `{page}`, `{pages}`,
   `{bates}`, `{date}` and `{file}`, the pages, the first number, `Bates`
@@ -631,6 +659,8 @@ pdf2word in.pdf --auto-tag --title "Report" --doc-lang en-US   # tag it (in-tagg
 pdf2word in.pdf --pdfua-check               # against PDF/UA-1, and what --pdfua would fix
 pdf2word in.pdf --auto-tag --title "Report" --doc-lang en-US --alt "1=Logo" --pdfua   # marked PDF/UA-1 (in-ua.pdf)
 pdf2word scan.pdf --searchable              # invisible OCR text over the scan (scan-searchable.pdf)
+pdf2word in.pdf --verify-signatures         # check the digital signatures
+pdf2word in.pdf --sign me.p12 --sign-password secret --sign-reason "Approved" --sign-box 1:0.55,0.86,0.4,0.08   # in-signed.pdf
 pdf2word scan.pdf --replace "2025=2026"     # rewrites the words in the scanned picture
 ```
 
@@ -655,6 +685,12 @@ and `--alt N=TEXT` the alternative text of picture N (in the order
 `--accessibility` lists them). `--pdfua` then makes it a PDF/UA-1 file
 (default `<input>-ua.pdf`); it fails, listing what is left, when something
 needs a person. `--pdfua-check` fails when a file does not pass.
+`--sign FILE.p12` signs the PDF (default `<input>-signed.pdf`) with
+`--sign-password` (or `PDF2WORD_SIGN_PASSWORD`), `--sign-reason`,
+`--sign-location`, `--sign-field` and `--sign-box N:X,Y,W,H` (page, then
+fractions of the page from its top left) to show it; without a box it is
+invisible. `--verify-signatures` lists each signature and fails when one is
+not valid.
 `--searchable` gives the scanned pages an invisible text layer (default
 `<input>-searchable.pdf`), using `--lang`, `--ocr-dpi`, `--pages`,
 `--tessdata`, `--no-straighten` and `--threads`.
@@ -702,7 +738,13 @@ table joining and the DOCX writer. Integration tests
 * edits on a 1-bit CCITT scan (`scanned-bw.pdf`) keep the picture at its stored size;
 * PDF/UA: the report is tagged, titled and its pictures described, then marked
   PDF/UA-1 with its fonts embedded and every line where it was; a tag that is
-  not standard, a remapped standard tag and a list item outside a list are found.
+  not standard, a remapped standard tag and a list item outside a list are found;
+* signatures: a PDF signed invisibly with RSA and then visibly with ECDSA (test
+  identities from `tools/make_test_certs.sh`): both valid, the first no longer
+  covering the whole file, the appearance drawn only in its box, the original
+  bytes kept; a changed byte, an edit after signing, a taken field name and a
+  wrong password; poppler's `pdfsig` agrees where it is installed; damaged
+  copies of a signature never check as valid.
 
 Without PDFium (or Tesseract language data), those tests are skipped.
 
@@ -717,10 +759,10 @@ would (flipped bytes, cuts, odd numbers and names, references pointed at
 missing objects or at themselves, changed content-stream operators; half
 the cases work on a decompressed copy, whose content streams are text) and
 runs the library on it: information, text, links, comments, form fields,
-accessibility and the PDF/UA check, search, a replacement and compaction,
+accessibility and the PDF/UA check, signatures, search, a replacement and compaction,
 and in thorough cases also conversion, the edit trials, tagging, marking
 PDF/UA and comparing. The test suite
-runs 96 fixed cases (`tests/robustness.rs`); for longer runs:
+runs 108 fixed cases (`tests/robustness.rs`, twelve of them on a signed file); for longer runs:
 
 ```sh
 PDFIUM_DYNAMIC_LIB_PATH=./pdfium cargo run --release -p pdf2word-core --example fuzz -- --seconds 600 [--thorough] [file.pdf…]
@@ -741,9 +783,9 @@ python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pill
 python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
 ```
 
-Thirteen scenes open a fixture in the app off screen, run one of its demos
+Fourteen scenes open a fixture in the app off screen, run one of its demos
 (opening a PDF, editing a line, find and replace, comments, headers and a
-watermark, a shape, the accessibility panel, a file made PDF/UA-1, comparing, a scan made
+watermark, a shape, the accessibility panel, a file made PDF/UA-1, a file signed, comparing, a scan made
 searchable and searched, a line of a scan rewritten, words of a scan
 replaced in their own bold, italic and colour, a line of a signed letter
 edited) and compare the

@@ -182,6 +182,41 @@ struct Args {
     #[arg(long)]
     pdfua_check: bool,
 
+    /// Check each input's digital signatures: whether the signed content is
+    /// unchanged, the signature was made with its certificate's key, and
+    /// the file was changed after signing. Fails when one is invalid. Trust
+    /// in the certificate (who issued it, revocation) is not checked.
+    #[arg(long)]
+    verify_signatures: bool,
+
+    /// Sign the PDF with the key and certificate in a PKCS #12 file
+    /// (.p12/.pfx), as a PAdES signature over the whole file, written as an
+    /// update so earlier signatures stay valid; to --output (default
+    /// `<input>-signed.pdf`). Invisible unless --sign-box is given.
+    #[arg(long, value_name = "P12")]
+    sign: Option<PathBuf>,
+
+    /// With --sign: the PKCS #12 file's password (or set PDF2WORD_SIGN_PASSWORD).
+    #[arg(long, value_name = "PASSWORD")]
+    sign_password: Option<String>,
+
+    /// With --sign: why it is signed ("Approved").
+    #[arg(long, value_name = "TEXT")]
+    sign_reason: Option<String>,
+
+    /// With --sign: where it is signed.
+    #[arg(long, value_name = "TEXT")]
+    sign_location: Option<String>,
+
+    /// With --sign: the signature field's name (default Signature1, …).
+    #[arg(long, value_name = "NAME")]
+    sign_field: Option<String>,
+
+    /// With --sign: show the signature on page N in a box at X,Y of size W×H,
+    /// all fractions of the page from its top left, e.g. 1:0.55,0.85,0.4,0.08.
+    #[arg(long, value_name = "N:X,Y,W,H")]
+    sign_box: Option<String>,
+
     /// Make the PDF a PDF/UA-1 document: fix what needs no person (marks,
     /// metadata, tab order, fonts not embedded …) and, if nothing is left,
     /// write it to --output (default `<input>-ua.pdf`) marked as PDF/UA-1.
@@ -430,6 +465,40 @@ fn check(before: &Path, after: &Path, pw: Option<&str>, edits: &[pdf2word_core::
     Ok(())
 }
 
+fn sign(args: &Args) -> anyhow::Result<()> {
+    let [input] = args.inputs.as_slice() else { bail!("this works on one PDF at a time") };
+    let output = args.output.clone().unwrap_or_else(|| input.with_file_name(format!("{}-signed.pdf", input.file_stem().unwrap_or_default().to_string_lossy())));
+    if output.extension().is_none_or(|e| !e.eq_ignore_ascii_case("pdf")) {
+        bail!("the output is a PDF file: {}", output.display());
+    }
+    let visible = match &args.sign_box {
+        Some(b) => {
+            let bad = || anyhow::anyhow!("--sign-box takes N:X,Y,W,H (page, then fractions of the page), not {b}");
+            let (page, rect) = b.split_once(':').ok_or_else(bad)?;
+            let page: usize = page.trim().parse().map_err(|_| bad())?;
+            let v: Vec<f32> = rect.split(',').map(|x| x.trim().parse::<f32>()).collect::<Result<_, _>>().map_err(|_| bad())?;
+            if page == 0 || v.len() != 4 || v.iter().any(|x| !(0.0..=1.0).contains(x)) {
+                return Err(bad());
+            }
+            Some((page - 1, [v[0], v[1], v[2], v[3]]))
+        }
+        None => None,
+    };
+    let opts = pdf2word_core::edit::SignOptions {
+        certificate: args.sign.clone().unwrap_or_default(),
+        certificate_password: args.sign_password.clone().or_else(|| std::env::var("PDF2WORD_SIGN_PASSWORD").ok()).unwrap_or_default(),
+        field: args.sign_field.clone(),
+        reason: args.sign_reason.clone().unwrap_or_default(),
+        location: args.sign_location.clone().unwrap_or_default(),
+        contact: String::new(),
+        visible,
+    };
+    let c = pdf2word_core::edit::sign_pdf(input, args.password.as_deref(), &output, &opts)?;
+    println!("{}", c.summary());
+    println!("wrote {}", output.display());
+    Ok(())
+}
+
 fn tag_pdf(args: &Args) -> anyhow::Result<()> {
     use pdf2word_core::edit::{apply_access, auto_tag, AccessChange};
     let [input] = args.inputs.as_slice() else { bail!("this works on one PDF at a time") };
@@ -649,6 +718,40 @@ fn run(args: Args) -> anyhow::Result<()> {
             bail!("{failed} file(s) do not meet PDF/UA-1");
         }
         return Ok(());
+    }
+    if args.verify_signatures {
+        let mut bad = 0;
+        for input in &args.inputs {
+            let checks = pdf2word_core::edit::verify_signatures(input, args.password.as_deref())?;
+            if args.inputs.len() > 1 {
+                println!("== {}", input.display());
+            }
+            if checks.is_empty() {
+                println!("no signatures");
+            }
+            for c in &checks {
+                println!("{}", c.summary());
+                if let Some(cert) = &c.certificate {
+                    println!("  certificate: {} (issued by {}, valid {} to {}{})", cert.subject, cert.issuer, cert.not_before, cert.not_after, if cert.self_signed { ", self-signed" } else { "" });
+                }
+                for (k, v) in [("reason", &c.reason), ("location", &c.location)] {
+                    if !v.is_empty() {
+                        println!("  {k}: {v}");
+                    }
+                }
+                if !c.hash.is_empty() {
+                    println!("  {} {}{}", c.sub_filter, c.hash, if c.timestamped { ", timestamped" } else { "" });
+                }
+                bad += usize::from(!c.valid());
+            }
+        }
+        if bad > 0 {
+            bail!("{bad} signature(s) are not valid");
+        }
+        return Ok(());
+    }
+    if args.sign.is_some() {
+        return sign(&args);
     }
     if args.accessibility {
         for input in &args.inputs {

@@ -294,6 +294,11 @@ impl Geometry {
         Geometry { c, rot }
     }
 
+    /// The page's rotation in degrees (0, 90, 180 or 270).
+    pub(super) fn rotation(&self) -> i64 {
+        self.rot
+    }
+
     /// User space (left, bottom, right, top) → (x, y, w, h) fractions of the display.
     pub(super) fn to_display(&self, r: [f64; 4]) -> (f32, f32, f32, f32) {
         let c = self.c;

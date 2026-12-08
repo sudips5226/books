@@ -47,6 +47,7 @@ SCENES = [
     ("shape", "report.pdf", "shape:", "a shape drawn and selected"),
     ("access", "report.pdf", "access", "the accessibility panel after Add tags"),
     ("pdfua", "report.pdf", "pdfua", "tagged, pictures described and Make PDF/UA: the file passes the PDF/UA-1 checks and is marked"),
+    ("sign", "report.pdf", "sign:{fixtures}/signer-rsa.p12", "signed with a certificate: the signature shown on the page and checked in the panel"),
     ("compare", "report.pdf", "compare:{old}", "comparing with an older version"),
     ("searchable", "scanned.pdf", "searchable:Revenue", "a scan made searchable, with a word found in it"),
     ("scan-edit", "scanned.pdf", "scanedit:Operating costs=>• Operating costs fell thanks to the merger of data centres.",
@@ -153,7 +154,7 @@ def shoot(app, cli, pdfium, out):
         shutil.copy(FIXTURES / fixture, pdf)
         shot = out / f"{name}.png"
         shot.unlink(missing_ok=True)
-        e = dict(env, PDF2WORD_SCREENSHOT=str(shot), PDF2WORD_EDIT_DEMO=demo.replace("{old}", str(old)))
+        e = dict(env, PDF2WORD_SCREENSHOT=str(shot), PDF2WORD_EDIT_DEMO=demo.replace("{old}", str(old)).replace("{fixtures}", str(FIXTURES)))
         t0 = time.time()
         p = subprocess.run([str(app), str(pdf)], env=e, capture_output=True, text=True, timeout=120)
         if not shot.exists():
