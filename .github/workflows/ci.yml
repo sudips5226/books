@@ -51,7 +51,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libtesseract-dev libleptonica-dev tesseract-ocr-eng \
-            libreoffice-writer libreoffice-math poppler-utils python3-pil fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea
+            libreoffice-writer libreoffice-math poppler-utils python3-pil fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea \
+            fonts-dejavu-core fonts-freefont-ttf
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Fetch PDFium and the corpus

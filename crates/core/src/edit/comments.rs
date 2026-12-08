@@ -338,7 +338,7 @@ fn draw(doc: &mut lopdf::Document, id: ObjectId) -> anyhow::Result<()> {
             } else {
                 s += &format!("{col} RG ");
             }
-            for p in q.chunks_exact(8) {
+            for p in q.as_chunks::<8>().0 {
                 // Upper left, upper right, lower left, lower right.
                 let (ul, ur, ll, lr) = ((p[0], p[1]), (p[2], p[3]), (p[4], p[5]), (p[6], p[7]));
                 let at = |a: (f64, f64), b: (f64, f64), t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
