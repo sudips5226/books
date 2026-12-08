@@ -113,6 +113,40 @@ pub fn estimate_skew(img: &DynamicImage) -> f32 {
     best.0
 }
 
+/// A PDF of scanned pages: each picture (JPEG, as scanners make them)
+/// fills a page of its size at its resolution (dpi). No text at all, like
+/// a scan; for trying OCR features.
+pub fn image_pdf(pages: &[(DynamicImage, f32)], output: &std::path::Path) -> anyhow::Result<()> {
+    use lopdf::{dictionary, Document, Object, Stream};
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let mut kids = Vec::new();
+    for (img, dpi) in pages {
+        let rgb = img.to_rgb8();
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85).encode_image(&rgb)?;
+        let (w, h) = rgb.dimensions();
+        let image_id = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => w as i64, "Height" => h as i64, "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8, "Filter" => "DCTDecode" },
+            jpeg,
+        ));
+        let (pw, ph) = (w as f32 * 72.0 / dpi, h as f32 * 72.0 / dpi);
+        let content = format!("q {pw:.3} 0 0 {ph:.3} 0 0 cm /Im0 Do Q");
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+        kids.push(Object::from(doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => content_id,
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => image_id } },
+            "MediaBox" => vec![0.into(), 0.into(), Object::Real(pw), Object::Real(ph)],
+        })));
+    }
+    let count = kids.len() as i64;
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => count }));
+    let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog_id);
+    doc.save(output)?;
+    Ok(())
+}
+
 /// Score of an OCR result: confident characters.
 pub fn ocr_score(words: &[crate::ocr::OcrWord]) -> f32 {
     words

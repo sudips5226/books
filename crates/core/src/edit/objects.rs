@@ -221,7 +221,10 @@ fn visit(tp: &PdfPageText, object: &PdfPageObject, path: ObjPath, to_page: Mat, 
                 mono: font.is_fixed_pitch(),
                 bold_flag: info.bold || font.weight().map(|w| matches!(w, PdfFontWeight::Weight700Bold | PdfFontWeight::Weight800 | PdfFontWeight::Weight900)).unwrap_or(false),
                 italic_flag: info.italic || font.is_italic(),
-                size: (t.scaled_font_size().value as f64 * scale) as f32,
+                // The font size along the text's vertical axis (PDFium's
+                // scaled size only uses the matrix's d, which is 0 or
+                // negative for turned text; horizontal scaling plays no part).
+                size: (t.unscaled_font_size().value as f64 * (m.c() as f64).hypot(m.d() as f64) * scale) as f32,
                 color,
                 invisible: matches!(mode, PdfPageTextRenderMode::Invisible),
                 fill_stroke: matches!(mode, PdfPageTextRenderMode::FilledThenStroked),

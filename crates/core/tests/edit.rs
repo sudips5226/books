@@ -2323,3 +2323,84 @@ fn text_in_nested_and_repeated_forms_is_tagged() {
     assert!(!info.issues.iter().any(|i| i.message.contains("not in the tags") || i.message.contains("untagged")), "{}", info.report());
     assert_eq!(compare_pdfs(&input, None, &tagged, None, None).unwrap().change_count(), 0);
 }
+
+#[test]
+fn scans_get_an_invisible_text_layer() {
+    use pdf2word_core::edit::{find_text, make_searchable, SearchableOptions};
+    use pdf2word_core::scan;
+    if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {
+        return;
+    }
+    // A scan of report.pdf: the first page upright, the second sideways and
+    // a little crooked.
+    let dpi = 150.0;
+    let (upright, sideways, words_at) = {
+        let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+        let doc = pdfium.load_pdf_from_file(&fixture("report.pdf"), None).unwrap();
+        let p1 = pdf2word_core::extract::render_page(&doc.pages().get(0).unwrap(), dpi).unwrap();
+        let p2 = pdf2word_core::extract::render_page(&doc.pages().get(1).unwrap(), dpi).unwrap();
+        let p2 = scan::rotate(&scan::quarter_turn(&p2, 1), 1.5);
+        (p1, p2, text_items(&fixture("report.pdf"), None, 1, None).unwrap())
+    };
+    let input = tmp("scan.pdf");
+    scan::image_pdf(&[(upright, dpi), (sideways, dpi)], &input).unwrap();
+    assert!(page_text(&input, None, 0, None).unwrap().items.is_empty());
+    let out = tmp("scan-searchable.pdf");
+    let opts = SearchableOptions { language: "eng".into(), threads: Some(2), ..Default::default() };
+    let mut steps = Vec::new();
+    let report = make_searchable(&input, None, &out, &opts, None, &mut |d, n| steps.push((d, n))).unwrap();
+    assert_eq!(report.pages, vec![1, 2], "{report:?}");
+    assert!(report.words > 60, "{report:?}");
+    assert_eq!(steps.last(), Some(&(2, 2)));
+
+    // The text can be found, and it is invisible.
+    let items = text_items(&out, None, 0, None).unwrap();
+    let all = texts(&items).join(" ");
+    assert!(all.contains("Executive Summary"), "{all}");
+    assert!(items.iter().all(|i| i.invisible), "{items:?}");
+    // On the word in the picture: where report.pdf has it.
+    let original = text_items(&fixture("report.pdf"), None, 0, None).unwrap();
+    let want = original.iter().find(|i| i.text.contains("Executive Summary")).unwrap();
+    let got = items.iter().find(|i| i.text.contains("Executive")).unwrap();
+    assert!((got.x - want.x).abs() < 0.01 && (got.y - want.y).abs() < 0.015, "{got:?} vs {want:?}");
+    assert!((got.baseline - want.baseline).abs() < 0.01, "{got:?} vs {want:?}");
+    let hits = find_text(&out, None, "Revenue", FindOptions::default(), None).unwrap();
+    assert!(hits.iter().any(|m| m.page == 0), "{hits:?}");
+    // Words come out apart, and lines whole.
+    assert!(all.contains("Prepared for the board of directors"), "{all}");
+    assert!(all.contains("Layout preservation means that paragraphs keep their alignment, indentation and spacing, that fonts"), "{all}");
+
+    // On the sideways page the words run up the page, over the picture's words.
+    let side = text_items(&out, None, 1, None).unwrap();
+    let outlook = side.iter().find(|i| i.text.contains("Outlook")).unwrap_or_else(|| panic!("{:?}", texts(&side)));
+    assert_eq!(outlook.text, "3. Outlook");
+    assert!((outlook.size - 17.0).abs() < 1.5, "{outlook:?}");
+    assert!(outlook.h > outlook.w, "{outlook:?}");
+    // Where the word is in the turned picture: (x, y) of the upright page
+    // goes to (y, 1 - x) in the sideways one (fractions), give or take the
+    // slant.
+    let o = words_at.iter().find(|i| i.text.contains("Outlook")).unwrap();
+    let (cx, cy) = (o.y + o.h / 2.0, 1.0 - (o.x + o.w / 2.0));
+    let (gx, gy) = (outlook.x + outlook.w / 2.0, outlook.y + outlook.h / 2.0);
+    assert!((gx - cx).abs() < 0.04 && (gy - cy).abs() < 0.04, "({gx}, {gy}) vs ({cx}, {cy})");
+
+    // The pages look exactly as before.
+    {
+        let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+        let a = pdfium.load_pdf_from_file(&input, None).unwrap();
+        let b = pdfium.load_pdf_from_file(&out, None).unwrap();
+        for i in 0..2 {
+            let ra = pdf2word_core::extract::render_page(&a.pages().get(i).unwrap(), 72.0).unwrap();
+            let rb = pdf2word_core::extract::render_page(&b.pages().get(i).unwrap(), 72.0).unwrap();
+            assert!(ra.as_bytes() == rb.as_bytes(), "page {} looks different", i + 1);
+        }
+    }
+
+    // Done twice, nothing more is added.
+    let again = tmp("scan-searchable-again.pdf");
+    let r2 = make_searchable(&out, None, &again, &opts, None, &mut |_, _| {}).unwrap();
+    assert!(r2.pages.is_empty() && r2.with_text == vec![1, 2], "{r2:?}");
+    for f in [input, out, again] {
+        let _ = std::fs::remove_file(f);
+    }
+}

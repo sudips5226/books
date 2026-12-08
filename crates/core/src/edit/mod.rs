@@ -33,6 +33,7 @@ mod quality;
 mod trials;
 mod tables;
 mod search;
+mod searchable;
 mod tags;
 mod typeset;
 
@@ -57,6 +58,7 @@ pub use history::{History, Step};
 pub use links::{page_links, LinkChange, LinkItem, LinkTarget};
 pub use quality::{check_edits, EditQuality, PageQuality};
 pub use trials::{edit_trials, EditTrial};
+pub use searchable::{make_searchable, HiddenWord, SearchableOptions, SearchableReport};
 pub use search::{dictionaries, personal_words_path, spell_check, Misspelling, SpellCheck, Speller, StyleFilter};
 pub use tables::{TableCell, TableInfo};
 
@@ -418,6 +420,9 @@ pub enum TextEdit {
     /// the cell's box (fractions of the displayed page). With `fit` the text
     /// is made smaller when it would not fit the cell. A `\n` starts a new line.
     Cell { page: usize, x: f32, y: f32, w: f32, h: f32, objects: Vec<ObjPath>, text: String, fit: bool },
+    /// Adds invisible text (an OCR text layer, see [`make_searchable`]):
+    /// each word stretched to its width, drawn over the page.
+    HiddenText { page: usize, words: Vec<HiddenWord> },
     /// New text flowing through linked boxes: it wraps in the first, and
     /// what does not fit goes on in the next (on any page), like threaded
     /// text frames. Text left over after the last box is reported.
@@ -574,7 +579,8 @@ impl TextEdit {
             | TextEdit::InsertShape { page, .. }
             | TextEdit::Link { page, .. }
             | TextEdit::Comment { page, .. }
-            | TextEdit::Stamp { page, .. } => *page,
+            | TextEdit::Stamp { page, .. }
+            | TextEdit::HiddenText { page, .. } => *page,
             TextEdit::Story { frames, .. } => frames.first().map(|f| f.page).unwrap_or(0),
         }
     }
@@ -1868,7 +1874,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 | TextEdit::Paragraph { objects, .. }
                 | TextEdit::StyledRun { objects, .. }
                 | TextEdit::Cell { objects, .. } => objects,
-                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } | TextEdit::Story { .. } | TextEdit::Shape { .. } | TextEdit::InsertShape { .. } | TextEdit::Link { .. } | TextEdit::Comment { .. } | TextEdit::Stamp { .. } => &[],
+                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } | TextEdit::Story { .. } | TextEdit::Shape { .. } | TextEdit::InsertShape { .. } | TextEdit::Link { .. } | TextEdit::Comment { .. } | TextEdit::Stamp { .. } | TextEdit::HiddenText { .. } => &[],
             };
             for o in objects {
                 if !touched.insert(o.clone()) {
@@ -1922,6 +1928,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 TextEdit::Outlined { x, y, w, h, baseline, text, size, color, style, fit, .. } => {
                     self.outlined(&mut plan, &a, [*x, *y, *w, *h], *baseline, text, *size, *color, style, *fit)?
                 }
+                TextEdit::HiddenText { words, .. } => self.hidden_text(&mut plan, &a, words)?,
             }
         }
         if let Some(carry) = incoming {
@@ -2344,6 +2351,54 @@ impl<'a, 'b> Session<'a, 'b> {
             runs.push(SegRun { font: Some(RunFont::Fallback(fb)), size: sz, color: Some(color), tz, tm: Some(mk), items: pieces.into_iter().map(Item::Piece).collect(), deco, ..Default::default() });
         }
         plan.containers[c].appended.push(Out::Block(Segment { prefix: String::new(), reset: false, runs, resume: String::new(), moved: false }));
+        Ok(())
+    }
+
+    /// Invisible words, each on its baseline and stretched to its width.
+    fn hidden_text(&mut self, plan: &mut PagePlan, a: &Analysis, words: &[HiddenWord]) -> anyhow::Result<()> {
+        let style = NewTextStyle::default();
+        let (dw, dh) = (a.tf.width() as f64, a.tf.height() as f64);
+        let user = |x: f64, y: f64| {
+            let p = a.tf.to_user(x as f32, y as f32);
+            (p.0 as f64, p.1 as f64)
+        };
+        let mut runs = Vec::new();
+        for w in words {
+            let text = w.text.trim_start();
+            if text.trim().is_empty() || !(w.size > 0.0 && w.width > 0.0) || !(w.x.is_finite() && w.y.is_finite() && w.angle.is_finite()) {
+                continue;
+            }
+            let size = w.size as f64;
+            // The width is that of the text without the space after it.
+            let natural: f64 = self.new_text_parts(plan.page, &style, size, text.trim_end())?.iter().map(|p| p.2).sum();
+            if natural <= 0.0 {
+                continue;
+            }
+            let parts = self.new_text_parts(plan.page, &style, size, text)?;
+            let tz = (w.width as f64 / natural).clamp(0.05, 20.0);
+            let th = (w.angle as f64).to_radians();
+            let (u, v) = ((th.cos(), -th.sin()), (-th.sin(), -th.cos()));
+            let (ax, ay) = (w.x as f64 * dw, w.y as f64 * dh);
+            let o = user(ax, ay);
+            let r = user(ax + u.0, ay + u.1);
+            let up = user(ax + v.0, ay + v.1);
+            let m: Mat = [r.0 - o.0, r.1 - o.1, up.0 - o.0, up.1 - o.1, o.0, o.1];
+            let mut s = 0.0;
+            for (fb, pieces, adv, sz) in parts {
+                let mut mk = m;
+                mk[4] = o.0 + m[0] * s;
+                mk[5] = o.1 + m[1] * s;
+                s += adv * tz;
+                // Render mode 3: neither filled nor stroked.
+                let render = if runs.is_empty() { Some(3) } else { None };
+                runs.push(SegRun { font: Some(RunFont::Fallback(fb)), size: sz, render, tz: Some(tz), tm: Some(mk), items: pieces.into_iter().map(Item::Piece).collect(), ..Default::default() });
+            }
+        }
+        if runs.is_empty() {
+            return Ok(());
+        }
+        let c = self.container(plan, &a.po, &[])?;
+        plan.containers[c].appended.push(Out::Block(Segment { prefix: String::new(), reset: true, runs, resume: String::new(), moved: false }));
         Ok(())
     }
 

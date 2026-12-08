@@ -445,6 +445,13 @@ pub fn extract_page(
             };
             pending_space = false;
             if rotated {
+                // Turned text is text too (a page scanned sideways may
+                // carry its OCR text layer turned with it).
+                if is_invisible {
+                    stats.invisible_chars += 1;
+                } else {
+                    stats.visible_chars += 1;
+                }
                 raw.rotated.push((glyph, display_angle));
             } else if is_invisible {
                 stats.invisible_chars += 1;

@@ -623,13 +623,41 @@ pub struct ScanReport {
     pub quarter_turns: u8,
     /// Skew correction applied, in degrees.
     pub deskew: f32,
+    /// The part of `deskew` applied before the quarter turns (the rest
+    /// after them).
+    pub deskew_before_turn: f32,
 }
 
-/// OCR of a rendered page: straightens the scan (orientation, skew), then
-/// recognises it and replaces the page content by the recognised text, the
-/// table rulings and the pictures found in the image. Runs without PDFium,
-/// so it can run on worker threads.
-pub fn process_scan(engine: &mut OcrEngine, raw: &mut RawPage, img: DynamicImage, dpi: f32, opts: &crate::extract::ExtractOptions, straighten: bool) -> anyhow::Result<ScanReport> {
+impl ScanReport {
+    /// Where a point of the straightened image (points from its top left)
+    /// lies in the image as it was (`w`, `h`: its size in points).
+    pub fn to_original(&self, x: f32, y: f32, w: f32, h: f32) -> (f32, f32) {
+        // A turn by `deg` (rotate) samples its source here.
+        let back = |x: f32, y: f32, deg: f32, w: f32, h: f32| {
+            if deg == 0.0 {
+                return (x, y);
+            }
+            let (s, c) = deg.to_radians().sin_cos();
+            let (dx, dy) = (x - w / 2.0, y - h / 2.0);
+            (dx * c - dy * s + w / 2.0, dx * s + dy * c + h / 2.0)
+        };
+        let q = self.quarter_turns % 4;
+        let (tw, th) = if q % 2 == 1 { (h, w) } else { (w, h) };
+        let (x, y) = back(x, y, self.deskew - self.deskew_before_turn, tw, th);
+        // Quarter turns counter-clockwise (image rotate270, 180, 90).
+        let (x, y) = match q {
+            1 => (w - y, x),
+            2 => (w - x, h - y),
+            3 => (y, h - x),
+            _ => (x, y),
+        };
+        back(x, y, self.deskew_before_turn, w, h)
+    }
+}
+
+/// Straightens a scan (skew, and a page on its side or upside down) and
+/// recognises it: the image as recognised, its words and what was done.
+pub fn recognize_upright(engine: &mut OcrEngine, img: DynamicImage, dpi: f32, straighten: bool) -> anyhow::Result<(DynamicImage, Vec<OcrWord>, ScanReport)> {
     let mut img = img;
     let mut report = ScanReport::default();
     if straighten {
@@ -637,6 +665,7 @@ pub fn process_scan(engine: &mut OcrEngine, raw: &mut RawPage, img: DynamicImage
         if skew != 0.0 {
             img = crate::scan::rotate(&img, -skew);
             report.deskew = -skew;
+            report.deskew_before_turn = -skew;
         }
     }
     let mut words = engine.recognize(&img, dpi)?;
@@ -663,18 +692,29 @@ pub fn process_scan(engine: &mut OcrEngine, raw: &mut RawPage, img: DynamicImage
                     img = crate::scan::rotate(&img, -skew);
                     report.deskew -= skew;
                 }
-                if best % 2 == 1 {
-                    std::mem::swap(&mut raw.width, &mut raw.height);
-                }
-                // Content placed in the old orientation no longer fits.
-                raw.images.clear();
-                raw.rules.clear();
-                raw.boxes.clear();
-                raw.glyphs.clear();
-                raw.rotated.clear();
                 words = engine.recognize(&img, dpi)?;
             }
         }
+    }
+    Ok((img, words, report))
+}
+
+/// OCR of a rendered page: straightens the scan (orientation, skew), then
+/// recognises it and replaces the page content by the recognised text, the
+/// table rulings and the pictures found in the image. Runs without PDFium,
+/// so it can run on worker threads.
+pub fn process_scan(engine: &mut OcrEngine, raw: &mut RawPage, img: DynamicImage, dpi: f32, opts: &crate::extract::ExtractOptions, straighten: bool) -> anyhow::Result<ScanReport> {
+    let (img, words, report) = recognize_upright(engine, img, dpi, straighten)?;
+    if report.quarter_turns != 0 {
+        if report.quarter_turns % 2 == 1 {
+            std::mem::swap(&mut raw.width, &mut raw.height);
+        }
+        // Content placed in the old orientation no longer fits.
+        raw.images.clear();
+        raw.rules.clear();
+        raw.boxes.clear();
+        raw.glyphs.clear();
+        raw.rotated.clear();
     }
     let settings = engine.settings().clone();
     words_to_glyphs(raw, &words, &img, &settings);
@@ -734,6 +774,15 @@ pub fn picture_text(engine: &mut OcrEngine, data: &ImageData) -> Option<String> 
     }
     let text = lines.join("\n");
     Some(text.chars().take(2000).collect())
+}
+
+/// A line's first word that is a bullet read as a letter or sign ("e",
+/// "o", "«"…): one small character well before the next word (`size`: the
+/// line's font size).
+pub(crate) fn misread_bullet(w: &OcrWord, next: &OcrWord, size: f32) -> bool {
+    let mut chars = w.text.trim().chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else { return false };
+    "eo°«»*©@¢•·".contains(c) && next.bbox.x0 - w.bbox.x1 > 0.6 * size && w.bbox.height() < 0.75 * size
 }
 
 pub fn words_to_glyphs(raw: &mut RawPage, words: &[OcrWord], img: &DynamicImage, settings: &OcrSettings) {
@@ -912,12 +961,8 @@ pub fn words_to_glyphs(raw: &mut RawPage, words: &[OcrWord], img: &DynamicImage,
             });
             // Bullets are frequently recognised as "e", "o", "«", "*"...
             let mut text = w.text.clone();
-            if k == 0 && order.len() > 1 && text.chars().count() == 1 {
-                let next = &words[order[1]];
-                let c = text.chars().next().unwrap();
-                if "eo°«»*©@¢•·".contains(c) && next.bbox.x0 - w.bbox.x1 > 0.6 * size && w.bbox.height() < 0.75 * size {
-                    text = "•".into();
-                }
+            if k == 0 && order.len() > 1 && misread_bullet(w, &words[order[1]], size) {
+                text = "•".into();
             }
             // Character boxes: Tesseract's symbols when they line up with the text, else even split.
             let chars: Vec<char> = text.chars().collect();

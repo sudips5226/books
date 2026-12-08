@@ -29,7 +29,7 @@ layout and formatting of the original, including scanned pages through OCR.
 | Tables | ruled tables with merged cells (row/column spans), per-edge borders, cell shading; **booktabs tables** (horizontal rules only); whitespace-aligned tables (invoices, statements) with per-column alignment; a distinct first row repeats as **header row** on every page |
 | Graphics | embedded raster images (PNG/JPEG); **simple vector charts and diagrams as editable shapes and text boxes** (with the picture as fallback), other figures rasterised with their labels; background images/watermarks behind text; pictures with text flowing beside them; text inside pictures becomes their **alternative text** |
 | Pages | page size and orientation per page, margins derived from content, one section per page so pages stay aligned (or one continuous flow, see below) |
-| Scans | Tesseract OCR with per-letter boxes and baselines, **several pages recognised in parallel**; scans are **straightened** (skew) and **turned upright** (sideways or upside-down pages); the OCR **language is detected** from the document; **bold** (stroke width), **italic** (slant) and **font class** (serif / sans / monospace → Times New Roman / Arial / Courier New) from the letter shapes; colour, bullet repair, **table rulings and underlines recovered from pixels**, pictures cropped from the scan; PDFs that already carry an invisible OCR text layer reuse it |
+| Scans | Tesseract OCR with per-letter boxes and baselines, **several pages recognised in parallel**; scans are **straightened** (skew) and **turned upright** (sideways or upside-down pages); the OCR **language is detected** from the document; **bold** (stroke width), **italic** (slant) and **font class** (serif / sans / monospace → Times New Roman / Arial / Courier New) from the letter shapes; colour, bullet repair, **table rulings and underlines recovered from pixels**, pictures cropped from the scan; PDFs that already carry an invisible OCR text layer reuse it; scanned PDFs can also be **made searchable** in place: an invisible text layer over the untouched scan |
 
 Three layout modes:
 
@@ -309,6 +309,11 @@ An untagged file can be tagged with **Add tags**: headings by size,
 paragraphs, lists, tables with header rows, pictures and charts as
 figures, captions, links, and page numbers, running headers and decoration
 as artifacts. The page itself does not change.
+When the open file has scanned pages, **Make searchable** (in the toolbar)
+recognises them and puts their text over the scan as an invisible layer:
+the pages look exactly the same, but their text can be found, selected and
+copied, and is read aloud. It is a step in the file's history like any
+edit.
 
 ### Editing the text of a PDF
 
@@ -449,6 +454,16 @@ start and end of the line are kept as they were too.
   those letters and writes real text in an installed font of the recognised
   style, size and colour.
 * Text in OCR text layers (invisible text) can be corrected the same way.
+* **Searchable scans.** `make_searchable()` renders the pages that are only
+  a picture, recognises them (in parallel, straightening crooked, sideways
+  and upside-down pages for the OCR) and writes each word as invisible text
+  (`TextEdit::HiddenText`, render mode 3) on its baseline in the scan,
+  stretched to its width and turned with the page, in an installed font
+  with its Unicode values. Words of a line share its baseline and size and
+  are separated by spaces, so copied text reads in lines; bullets read as
+  letters are repaired. The scan is not touched, and pages that already
+  have text are left alone. `scan::image_pdf()` (and the `scan` example)
+  makes a scan-like copy of a PDF to try it on.
 * **Tagged PDFs** keep their logical structure: text redrawn on its own is
   closed and reopened in its marked-content sequences, the pieces get
   marked-content ids that are added to the original structure element, a
@@ -528,6 +543,7 @@ pdf2word --compare old.pdf new.pdf          # what changed, page by page
 pdf2word --compare old.pdf new.pdf -o marked.pdf   # …and a copy with the changes as comments
 pdf2word in.pdf --accessibility             # problems a screen reader would meet
 pdf2word in.pdf --auto-tag --title "Report" --doc-lang en-US   # tag it (in-tagged.pdf)
+pdf2word scan.pdf --searchable              # invisible OCR text over the scan (scan-searchable.pdf)
 ```
 
 Run `pdf2word --help` for all options. Content: `--no-images`, `--no-figures`,
@@ -545,6 +561,9 @@ pages before and after each edit, and `--keep-history`
 writes an incremental update instead of a compacted file. `--auto-tag`
 tags an untagged PDF (default `<input>-tagged.pdf`); `--title` and
 `--doc-lang` set its title and language, with or without `--auto-tag`.
+`--searchable` gives the scanned pages an invisible text layer (default
+`<input>-searchable.pdf`), using `--lang`, `--ocr-dpi`, `--pages`,
+`--tessdata`, `--no-straighten` and `--threads`.
 
 ### Library
 
@@ -622,9 +641,10 @@ python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pill
 python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
 ```
 
-Eight scenes open a fixture in the app off screen, run one of its demos
+Nine scenes open a fixture in the app off screen, run one of its demos
 (opening a PDF, editing a line, find and replace, comments, headers and a
-watermark, a shape, the accessibility panel, comparing) and compare the
+watermark, a shape, the accessibility panel, comparing, a scan made
+searchable and searched) and compare the
 window with `crates/gui/tests/screenshots`. A scene fails when more than
 0.2% of its pixels changed; the new pictures and the differences (in red)
 go to `eval/report/ui`, which CI uploads when the check fails. To look the

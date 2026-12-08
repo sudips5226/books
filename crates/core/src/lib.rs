@@ -701,7 +701,7 @@ fn default_language(installed: &[String]) -> String {
 
 /// OCR language for `auto`: from the document's own text, or from a quick
 /// recognition of the first scanned page, limited to installed languages.
-fn choose_language(document: &PdfDocument, selection: &[usize], first_scan: &image::DynamicImage, opts: &ConvertOptions, warn: &mut dyn FnMut(String)) -> String {
+pub(crate) fn choose_language(document: &PdfDocument, selection: &[usize], first_scan: &image::DynamicImage, opts: &ConvertOptions, warn: &mut dyn FnMut(String)) -> String {
     let installed = scan::available_languages(opts.ocr.tessdata.as_deref());
     let fallback = default_language(&installed);
     // Text layers of the converted pages.

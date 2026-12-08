@@ -34,6 +34,7 @@ pub mod qobject {
         #[qproperty(QString, output_folder, cxx_name = "outputFolder")]
         #[qproperty(i32, page_count, cxx_name = "pageCount")]
         #[qproperty(QString, document_info, cxx_name = "documentInfo")]
+        #[qproperty(i32, scanned_pages, cxx_name = "scannedPages")]
         #[qproperty(i32, preview_page, cxx_name = "previewPage")]
         #[qproperty(QUrl, preview_source, cxx_name = "previewSource")]
         #[qproperty(bool, show_structure, cxx_name = "showStructure")]
@@ -438,6 +439,13 @@ pub mod qobject {
         #[cxx_name = "autoTag"]
         fn auto_tag(self: Pin<&mut Converter>, language: &QString);
 
+        /// Makes the scanned pages of the selected file searchable: an
+        /// invisible OCR text layer over the scan (language: Tesseract
+        /// languages, or empty to detect them).
+        #[qinvokable]
+        #[cxx_name = "makeSearchable"]
+        fn make_searchable(self: Pin<&mut Converter>, language: &QString);
+
         /// Compares another PDF (the older one) with the selected file as it
         /// is now: [`compareJson`] lists what changed.
         #[qinvokable]
@@ -603,6 +611,7 @@ pub struct ConverterRust {
     output_folder: QString,
     page_count: i32,
     document_info: QString,
+    scanned_pages: i32,
     preview_page: i32,
     preview_source: QUrl,
     show_structure: bool,
@@ -865,6 +874,7 @@ impl Default for ConverterRust {
             output_folder: QString::default(),
             page_count: 0,
             document_info: QString::from(EMPTY_INFO),
+            scanned_pages: 0,
             preview_page: 1,
             preview_source: QUrl::default(),
             show_structure: false,
@@ -1487,6 +1497,7 @@ impl qobject::Converter {
                             text.push_str(&format!(" · scanned pages detected ({} of first {}) — OCR will be used", info.scanned_pages_sampled, info.sampled));
                         }
                         obj.as_mut().set_page_count(info.pages as i32);
+                        obj.as_mut().set_scanned_pages(info.scanned_pages_sampled as i32);
                         obj.as_mut().set_document_info(QString::from(&text));
                         obj.as_mut().show_page(1);
                     }
@@ -3204,6 +3215,38 @@ impl qobject::Converter {
             Box::new(move |src, pw, out| {
                 pdf2word_core::edit::auto_tag(src, pw, lang.as_deref(), out, None)?;
                 Ok((1, Vec::new()))
+            }),
+            None,
+        );
+    }
+
+    pub fn make_searchable(mut self: Pin<&mut Self>, language: &QString) {
+        use pdf2word_core::edit::{make_searchable, SearchableOptions};
+        if *self.busy() || *self.edit_busy() {
+            return;
+        }
+        let language = opt_string(language).unwrap_or_else(|| "auto".into());
+        // Done once: the pages have text afterwards.
+        self.as_mut().set_scanned_pages(0);
+        let info = self.document_info().to_string();
+        if let Some((head, _)) = info.split_once(" · scanned pages") {
+            self.as_mut().set_document_info(QString::from(head));
+        }
+        self.run_edit(
+            "Making scanned pages searchable".to_string(),
+            Box::new(move |src, pw, out| {
+                let opts = SearchableOptions { language, ..Default::default() };
+                let r = make_searchable(src, pw, out, &opts, None, &mut |_, _| {})?;
+                let list = |p: &[usize]| p.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+                let mut notes = Vec::new();
+                if !r.pages.is_empty() {
+                    notes.push(format!("{} words can be searched and copied on page{} {}", r.words, if r.pages.len() == 1 { "" } else { "s" }, list(&r.pages)));
+                }
+                if !r.empty.is_empty() {
+                    notes.push(format!("no text found on page{} {}", if r.empty.len() == 1 { "" } else { "s" }, list(&r.empty)));
+                }
+                notes.extend(r.notes);
+                Ok((r.pages.len(), notes))
             }),
             None,
         );

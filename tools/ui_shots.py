@@ -47,6 +47,7 @@ SCENES = [
     ("shape", "report.pdf", "shape:", "a shape drawn and selected"),
     ("access", "report.pdf", "access", "the accessibility panel after Add tags"),
     ("compare", "report.pdf", "compare:{old}", "comparing with an older version"),
+    ("searchable", "scanned.pdf", "searchable:Revenue", "a scan made searchable, with a word found in it"),
 ]
 
 # A pixel counts as changed when a channel differs by more than this, and a

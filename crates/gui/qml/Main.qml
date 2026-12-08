@@ -1719,6 +1719,15 @@ ApplicationWindow {
                 color: window.subtle
                 Layout.fillWidth: true
             }
+            // Scans: an invisible text layer, so they can be searched and copied.
+            ToolButton {
+                text: "Make searchable"
+                visible: conv.scannedPages > 0
+                enabled: !conv.busy && !conv.editBusy
+                ToolTip.visible: hovered
+                ToolTip.text: "Recognise the scanned pages and put their text over the scan, invisibly: they can be searched, selected and copied, and look the same"
+                onClicked: conv.makeSearchable("")
+            }
             Button {
                 text: conv.busy ? "Cancel" : (conv.pending > 1 ? "Convert " + conv.pending + " files" : "Convert to Word")
                 highlighted: !conv.busy
@@ -4926,13 +4935,34 @@ ApplicationWindow {
                 if (els[i].role === "Figure") { window.accessChange([{ elem: els[i].id, alt: "Company logo" }]); window.accessSel = els[i].id; break }
         }
     }
+    // "searchable:WORD": makes the scan searchable, then finds WORD in it.
+    Timer {
+        running: conv.editDemo.startsWith("searchable:")
+        interval: 3000
+        onTriggered: conv.makeSearchable("eng")
+    }
+    Connections {
+        target: conv
+        enabled: conv.editDemo.startsWith("searchable:")
+        // The new version is kept just after the edit finishes.
+        function onEditBusyChanged() { if (!conv.editBusy) searchableFind.start() }
+    }
+    Timer {
+        id: searchableFind
+        interval: 1000
+        onTriggered: {
+            findDialog.open()
+            findField.text = conv.editDemo.substring(11)
+            findDialog.search()
+        }
+    }
     // "compare:OLD": compares the file with OLD.
     Timer {
         running: conv.editDemo.startsWith("compare:")
         interval: 3000
         onTriggered: conv.compareWith(Qt.url("file://" + conv.editDemo.substring(8)))
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare):/.test(conv.editDemo)
+    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable):/.test(conv.editDemo)
     Timer {
         running: window.richDemo
         interval: 4000
@@ -5042,7 +5072,7 @@ ApplicationWindow {
     }
     Timer {
         running: conv.screenshotPath.length > 0
-        interval: conv.editDemo.startsWith("comment:") ? 15000 : conv.editDemo === "history" ? 11500 : conv.editDemo === "access" ? 13000 : conv.editDemo.length > 0 ? 10500 : 6000
+        interval: conv.editDemo.startsWith("comment:") || conv.editDemo.startsWith("searchable:") ? 15000 : conv.editDemo === "history" ? 11500 : conv.editDemo === "access" ? 13000 : conv.editDemo.length > 0 ? 10500 : 6000
         onTriggered: conv.autoConvert ? conv.convert() : window.screenshot()
     }
     Connections {

@@ -176,6 +176,14 @@ struct Args {
     #[arg(long)]
     auto_tag: bool,
 
+    /// Make scanned pages searchable: recognise them (OCR, with --lang,
+    /// --ocr-dpi, --pages) and put the text over the scan as an invisible
+    /// layer, so it can be searched, selected and copied while the pages
+    /// look exactly as before. Pages that already have text are left alone.
+    /// Writes --output (default `<input>-searchable.pdf`).
+    #[arg(long)]
+    searchable: bool,
+
     /// With --auto-tag (or alone, writing a PDF): the document's title.
     #[arg(long, value_name = "TEXT")]
     title: Option<String>,
@@ -422,6 +430,51 @@ fn tag_pdf(args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn searchable(args: &Args) -> anyhow::Result<()> {
+    use pdf2word_core::edit::{make_searchable, SearchableOptions};
+    let [input] = args.inputs.as_slice() else { bail!("this works on one PDF at a time") };
+    let pw = args.password.as_deref();
+    let output = args.output.clone().unwrap_or_else(|| input.with_file_name(format!("{}-searchable.pdf", input.file_stem().unwrap_or_default().to_string_lossy())));
+    if output.extension().is_none_or(|e| !e.eq_ignore_ascii_case("pdf")) {
+        bail!("the output is a PDF file: {}", output.display());
+    }
+    let pages = match &args.pages {
+        Some(spec) => Some(pdf2word_core::parse_page_range(spec, pdf2word_core::inspect(input, pw, args.pdfium.as_deref())?.pages)?),
+        None => None,
+    };
+    let opts = SearchableOptions {
+        language: args.lang.clone(),
+        tessdata: args.tessdata.clone(),
+        dpi: args.ocr_dpi.clamp(72.0, 600.0),
+        pages,
+        straighten: !args.no_straighten,
+        threads: args.threads,
+    };
+    let quiet = args.quiet;
+    let r = make_searchable(input, pw, &output, &opts, args.pdfium.as_deref(), &mut |done, total| {
+        if !quiet && done > 0 {
+            log::info!("Recognised {done} of {total} scanned page(s)");
+        }
+    })?;
+    if !quiet {
+        for n in &r.notes {
+            log::warn!("{n}");
+        }
+        let list = |p: &[usize]| p.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+        if !r.pages.is_empty() {
+            log::info!("{} word(s) made searchable on page(s) {} ({})", r.words, list(&r.pages), r.language);
+        }
+        if !r.empty.is_empty() {
+            log::warn!("No text found on scanned page(s) {}", list(&r.empty));
+        }
+        if !r.with_text.is_empty() {
+            log::info!("Page(s) with text already, left as they were: {}", list(&r.with_text));
+        }
+        log::info!("Written to {}", output.display());
+    }
+    Ok(())
+}
+
 fn compare(args: &Args, old: &Path) -> anyhow::Result<()> {
     let [new] = args.inputs.as_slice() else { bail!("--compare takes one input (the newer PDF)") };
     let pw = args.password.as_deref();
@@ -520,6 +573,9 @@ fn run(args: Args) -> anyhow::Result<()> {
             print!("{}", info.report());
         }
         return Ok(());
+    }
+    if args.searchable {
+        return searchable(&args);
     }
     if args.auto_tag || args.title.is_some() || args.doc_lang.is_some() {
         return tag_pdf(&args);
