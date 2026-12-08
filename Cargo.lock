@@ -1580,6 +1580,7 @@ dependencies = [
  "p384",
  "pdfium-render",
  "pkg-config",
+ "read-fonts",
  "regex",
  "rsa",
  "rustybuzz",

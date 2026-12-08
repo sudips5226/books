@@ -4594,6 +4594,9 @@ ApplicationWindow {
                             text: "Embed the PDF's fonts (when their licence allows)"
                             checked: conv.embedFonts
                             onToggled: conv.embedFonts = checked
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 600
+                            ToolTip.text: "Copies the fonts the PDF carries into the Word file, so it looks the same on computers that lack them. TrueType fonts go in as they are; Type 1 and CFF fonts (as LaTeX and many printers use) are rebuilt as TrueType first."
                         }
                         CheckBox {
                             text: "Keep text widths when fonts are substituted"

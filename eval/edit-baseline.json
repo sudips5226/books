@@ -3492,5 +3492,110 @@
   "seconds": 0.02,
   "text_ok": true,
   "name": "fixture-digitally-signed"
+ },
+ {
+  "edit": "replace-word",
+  "error": "",
+  "notes": [
+   "Page 1: “Inter-Regular” in this PDF lacks some of the new characters; they use DejaVu Sans instead."
+  ],
+  "ok": true,
+  "page": 1,
+  "passed": true,
+  "score": 100.0,
+  "text_ok": true,
+  "name": "fixture-cff"
+ },
+ {
+  "edit": "longer-line",
+  "error": "",
+  "notes": [
+   "Page 1: “Inter-Regular” in this PDF lacks some of the new characters; they use DejaVu Sans instead."
+  ],
+  "ok": true,
+  "page": 1,
+  "passed": true,
+  "score": 100.0,
+  "text_ok": true,
+  "name": "fixture-cff"
+ },
+ {
+  "edit": "bold",
+  "error": "",
+  "notes": [],
+  "ok": true,
+  "page": 1,
+  "passed": true,
+  "score": 100.0,
+  "text_ok": true,
+  "name": "fixture-cff"
+ },
+ {
+  "edit": "move",
+  "error": "",
+  "notes": [],
+  "ok": true,
+  "page": 1,
+  "passed": true,
+  "score": 100.0,
+  "text_ok": true,
+  "name": "fixture-cff"
+ },
+ {
+  "edit": "delete",
+  "error": "",
+  "notes": [],
+  "ok": true,
+  "page": 1,
+  "passed": true,
+  "score": 100.0,
+  "text_ok": true,
+  "name": "fixture-cff"
+ },
+ {
+  "edit": "insert",
+  "error": "",
+  "notes": [],
+  "ok": true,
+  "page": 1,
+  "passed": true,
+  "score": 100.0,
+  "text_ok": true,
+  "name": "fixture-cff"
+ },
+ {
+  "edit": "footer",
+  "error": "",
+  "notes": [],
+  "ok": true,
+  "page": 1,
+  "passed": true,
+  "score": 100.0,
+  "text_ok": true,
+  "name": "fixture-cff"
+ },
+ {
+  "edit": "highlight",
+  "error": "",
+  "notes": [],
+  "ok": true,
+  "page": 1,
+  "passed": true,
+  "score": 100.0,
+  "text_ok": true,
+  "name": "fixture-cff"
+ },
+ {
+  "edit": "paragraph",
+  "error": "",
+  "notes": [
+   "Page 1: “Inter-Regular” in this PDF lacks some of the new characters; they use DejaVu Sans instead."
+  ],
+  "ok": true,
+  "page": 1,
+  "passed": true,
+  "score": 100.0,
+  "text_ok": true,
+  "name": "fixture-cff"
  }
 ]

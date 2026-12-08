@@ -263,6 +263,110 @@ fn embeds_pdf_fonts() {
     assert!(settings.contains("<w:embedTrueTypeFonts/>"));
 }
 
+/// The fonts embedded in a converted file: (family, style slot, font data).
+fn embedded_fonts(z: &mut zip::ZipArchive<std::io::Cursor<Vec<u8>>>) -> Vec<(String, String, Vec<u8>)> {
+    let mut table = String::new();
+    z.by_name("word/fontTable.xml").unwrap().read_to_string(&mut table).unwrap();
+    let mut rels = String::new();
+    z.by_name("word/_rels/fontTable.xml.rels").unwrap().read_to_string(&mut rels).unwrap();
+    let attr = |s: &str, a: &str| s.split(&format!("{a}=\"")).nth(1).and_then(|r| r.split('"').next()).map(str::to_string);
+    let mut out = Vec::new();
+    for f in table.split("<w:font ").skip(1) {
+        let family = attr(f, "w:name").unwrap();
+        for e in f.split("<w:embed").skip(1) {
+            let slot: String = e.chars().take_while(|c| c.is_alphabetic()).collect();
+            let (id, key) = (attr(e, "r:id").unwrap(), attr(e, "w:fontKey").unwrap());
+            let rel = rels.split("<Relationship ").find(|r| attr(r, "Id").as_deref() == Some(id.as_str())).unwrap();
+            let mut obf = Vec::new();
+            z.by_name(&format!("word/{}", attr(rel, "Target").unwrap())).unwrap().read_to_end(&mut obf).unwrap();
+            out.push((family.clone(), slot, pdf2word_core::embed::obfuscate(&obf, &key)));
+        }
+    }
+    out
+}
+
+/// Checks that the glyphs of `text` in the embedded `font` have the shapes of
+/// the PDF's: each glyph's height and width (ink, scaled to the size it is
+/// drawn at) against the tight box PDFium measures for that character in the
+/// PDF font whose name contains `pdf_font`.
+fn same_shapes(pdf: &Path, pdf_font: &str, font: &[u8], text: &str) {
+    let face = ttf_parser::Face::parse(font, 0).expect("embedded font must parse");
+    let upem = face.units_per_em() as f32;
+    let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+    let doc = pdfium.load_pdf_from_file(pdf, None).unwrap();
+    let mut checked = 0;
+    for page in doc.pages().iter() {
+        let t = page.text().unwrap();
+        for ch in t.chars().iter() {
+            let Some(c) = ch.unicode_char() else { continue };
+            if c.is_whitespace() || !text.contains(c) || !ch.font_name().contains(pdf_font) {
+                continue;
+            }
+            let Ok(r) = ch.tight_bounds() else { continue };
+            let size = ch.scaled_font_size().value;
+            let g = face.glyph_index(c).unwrap_or_else(|| panic!("{c:?} is missing from the embedded {pdf_font}"));
+            let b = face.glyph_bounding_box(g).unwrap();
+            let (w, h) = ((b.x_max - b.x_min) as f32 * size / upem, (b.y_max - b.y_min) as f32 * size / upem);
+            let (pw, ph) = (r.width().value, r.height().value);
+            assert!((w - pw).abs() < 0.04 * size && (h - ph).abs() < 0.04 * size, "{pdf_font} {c:?}: {w:.2} x {h:.2} pt rebuilt, {pw:.2} x {ph:.2} pt in the PDF");
+            checked += 1;
+        }
+    }
+    assert!(checked >= text.chars().filter(|c| !c.is_whitespace()).count(), "only {checked} characters of {text:?} checked in {pdf_font}");
+}
+
+#[test]
+fn embeds_type1_fonts_rebuilt_as_truetype() {
+    if !pdfium_available() {
+        return;
+    }
+    // LaTeX: Computer Modern (Type 1) takes its own name instead of Cambria.
+    let mut z = run_zip("math.pdf");
+    let fonts = embedded_fonts(&mut z);
+    let names: Vec<&str> = fonts.iter().map(|f| f.0.as_str()).collect();
+    assert!(names.contains(&"CMR10") && names.contains(&"CMBX12"), "{names:?}");
+    let mut document = String::new();
+    z.by_name("word/document.xml").unwrap().read_to_string(&mut document).unwrap();
+    assert!(document.contains(r#"w:ascii="CMR10""#));
+    let cmr = &fonts.iter().find(|f| f.0 == "CMR10").unwrap();
+    assert_eq!(cmr.1, "Regular");
+    let face = ttf_parser::Face::parse(&cmr.2, 0).unwrap();
+    assert_eq!(pdf2word_core::metrics::face_families(&face), vec!["CMR10".to_string()]);
+    // Advances are the PDF's widths (CMR10's x is 0.528 em).
+    let x = face.glyph_index('x').unwrap();
+    assert_eq!(face.glyph_hor_advance(x), Some(528));
+    // TeX fonts have no space: the rebuilt one has an empty one, a third of an em wide.
+    let space = face.glyph_index(' ').expect("a space");
+    assert!(face.glyph_bounding_box(space).is_none() && face.glyph_hor_advance(space) == Some(333));
+    same_shapes(&fixture("math.pdf"), "CMR10", &cmr.2, "Normal text continues");
+    let bx = &fonts.iter().find(|f| f.0 == "CMBX12").unwrap();
+    assert_eq!(bx.1, "Bold");
+    same_shapes(&fixture("math.pdf"), "CMBX12", &bx.2, "Equations");
+    // Without embedding the stand-in stays.
+    let out = std::env::temp_dir().join(format!("pdf2word-test-{}-math-noembed.docx", std::process::id()));
+    let opts = ConvertOptions { ocr_mode: OcrMode::Never, embed_fonts: false, ..Default::default() };
+    convert(&fixture("math.pdf"), &out, &opts, None, &mut |_| {}).unwrap();
+    let mut z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+    let mut document = String::new();
+    z.by_name("word/document.xml").unwrap().read_to_string(&mut document).unwrap();
+    let _ = std::fs::remove_file(&out);
+    assert!(!document.contains("CMR10") && document.contains("Cambria"));
+}
+
+#[test]
+fn embeds_cff_fonts_rebuilt_as_truetype() {
+    if !pdfium_available() {
+        return;
+    }
+    // CID-keyed CFF, inside an OpenType font and bare (cff.pdf: Inter).
+    let mut z = run_zip("cff.pdf");
+    let fonts = embedded_fonts(&mut z);
+    let regular = fonts.iter().find(|f| f.0 == "Inter" && f.1 == "Regular").unwrap_or_else(|| panic!("{:?}", fonts.iter().map(|f| (&f.0, &f.1)).collect::<Vec<_>>()));
+    let bold = fonts.iter().find(|f| f.0 == "Inter" && f.1 == "Bold").expect("bold Inter");
+    same_shapes(&fixture("cff.pdf"), "Inter-Regular", &regular.2, "Rebuilt outlines: quick brown fox, 0123456789.");
+    same_shapes(&fixture("cff.pdf"), "Inter-Bold", &bold.2, "Bold CFF text keeps its own shapes.");
+}
+
 #[test]
 fn right_to_left_text() {
     if !pdfium_available() {

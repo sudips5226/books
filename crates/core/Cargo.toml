@@ -18,6 +18,8 @@ pdfium-render = { version = "0.9", default-features = false, features = ["pdfium
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 ttf-parser = "0.25"
+# Type 1 fonts (LaTeX PDFs) read to rebuild them as TrueType for Word.
+read-fonts = { version = "0.39", features = ["agl"] }
 subsetter = "0.2.6"
 rustybuzz = "0.20.1"
 unicode-normalization = "0.1"

@@ -1850,6 +1850,8 @@ impl qobject::Converter {
         std::thread::spawn(move || {
             let total = jobs.len();
             let (mut ok, mut failed) = (0usize, 0usize);
+            // The fonts copied into the Word files, for the summary.
+            let mut fonts: Vec<String> = Vec::new();
             let started = std::time::Instant::now();
             for (k, (index, input, output)) in jobs.into_iter().enumerate() {
                 if token.is_cancelled() {
@@ -1905,7 +1907,13 @@ impl qobject::Converter {
                     Ok(r) => {
                         ok += 1;
                         let ocr = if r.ocr_pages.is_empty() { String::new() } else { format!(", OCR on {} page(s)", r.ocr_pages.len()) };
-                        (ItemStatus::Done, format!("{} page(s), {} paragraphs, {} tables, {} images{ocr} in {secs:.1}s", r.pages, r.paragraphs, r.tables, r.images))
+                        for f in &r.embedded_fonts {
+                            if !fonts.contains(f) {
+                                fonts.push(f.clone());
+                            }
+                        }
+                        let embedded = if r.embedded_fonts.is_empty() { String::new() } else { format!(", embedded fonts: {}", r.embedded_fonts.join(", ")) };
+                        (ItemStatus::Done, format!("{} page(s), {} paragraphs, {} tables, {} images{ocr}{embedded} in {secs:.1}s", r.pages, r.paragraphs, r.tables, r.images))
                     }
                     Err(e) => {
                         failed += 1;
@@ -1939,7 +1947,12 @@ impl qobject::Converter {
                 let msg = if cancelled {
                     "Cancelled".to_string()
                 } else if failed == 0 {
-                    format!("{ok} Word document{} created in {secs:.1}s", if ok == 1 { "" } else { "s" })
+                    let embedded = match fonts.len() {
+                        0 => String::new(),
+                        1..=6 => format!("; fonts embedded: {}", fonts.join(", ")),
+                        n => format!("; fonts embedded: {} and {} more", fonts[..5].join(", "), n - 5),
+                    };
+                    format!("{ok} Word document{} created in {secs:.1}s{embedded}", if ok == 1 { "" } else { "s" })
                 } else {
                     format!("{ok} converted, {failed} failed")
                 };

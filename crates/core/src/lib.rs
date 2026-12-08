@@ -35,6 +35,7 @@ pub mod reflow;
 pub mod robustness;
 pub mod scan;
 pub mod structure;
+pub mod truetype;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -622,7 +623,7 @@ pub fn convert(
     let mut embedded = Vec::new();
     if opts.embed_fonts {
         match embed::read_pdf_fonts(input, opts.password.as_deref()) {
-            Ok(programs) => embedded = embed::select(&layouts, &programs),
+            Ok(programs) => embedded = embed::select(&mut layouts, &mut structure, &programs),
             Err(e) => log::debug!("font embedding skipped: {e}"),
         }
     }

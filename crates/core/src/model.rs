@@ -190,6 +190,9 @@ pub struct TextStyle {
     pub char_spacing: f32,
     /// Horizontal character scale in percent (width compensation).
     pub char_scale: u16,
+    /// The TeX font (`"CMR10"`) whose Word stand-in `font` is: the run takes
+    /// that name back when the PDF's program of it is embedded.
+    pub source_font: Option<String>,
 }
 
 impl Default for TextStyle {
@@ -210,6 +213,7 @@ impl Default for TextStyle {
             math: false,
             char_spacing: 0.0,
             char_scale: 100,
+            source_font: None,
         }
     }
 }
@@ -218,6 +222,7 @@ impl TextStyle {
     /// Equality used when merging adjacent runs (sizes are compared with a tolerance).
     pub fn same_run_format(&self, o: &TextStyle) -> bool {
         self.font == o.font
+            && self.source_font == o.source_font
             && (self.size - o.size).abs() < 0.26
             && self.bold == o.bold
             && self.italic == o.italic

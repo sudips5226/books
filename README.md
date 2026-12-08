@@ -18,7 +18,7 @@ layout and formatting of the original, including scanned pages through OCR.
 | Area | Details |
 |---|---|
 | Characters | font family (PostScript names mapped to Word fonts), size, bold, italic, small caps, colour, underline, strike-through, highlight, super/subscripts with exact baseline shift, hyperlinks, ligatures expanded |
-| Fonts | the PDF's own TrueType fonts are **embedded** into the DOCX when their licence allows (subset fonts get a rebuilt Unicode map); otherwise each run gets **character spacing / scaling** so that it keeps its PDF width with the font Word substitutes (built-in metrics of Word's core fonts plus installed system fonts) |
+| Fonts | the PDF's own fonts are **embedded** into the DOCX when their licence allows: TrueType as it is (subset fonts get a rebuilt Unicode map), Type 1 and CFF (LaTeX, print) **rebuilt as TrueType** with the same outlines; otherwise each run gets **character spacing / scaling** so that it keeps its PDF width with the font Word substitutes (built-in metrics of Word's core fonts plus installed system fonts) |
 | Paragraphs | left/centre/right/justified alignment, left/right indents, first-line and hanging indents, exact line pitch, original vertical spacing, tab stops (including right tabs for page numbers), hyphenation joined in flowing text, intentional line breaks (addresses, titles) kept |
 | Styles | **paragraph styles** built from the document: Normal from the body text, Heading 1–6, Caption, Footnote Text, TOC 1–3 and recurring formats; runs only carry what differs from their style, so restyling the document in Word works |
 | Structure | multi-column layouts (recursive XY-cut, reading order preserved); **Word lists** (bullets, numbers, letters, roman numerals, nested levels) instead of typed markers; **headers and footers** from repeated page tops/bottoms, with **PAGE/NUMPAGES fields**, a distinct first page, even/odd pages of two-sided layouts, roman-numbered front matter and chapter openings without header; **footnotes** whose markers appear in the text |
@@ -75,7 +75,7 @@ Three layout modes:
   `ocr` and `scan` (Tesseract, straightening, language), `layout` (reconstruction, bidi, text boxes, tables),
   `structure` (headers/footers, lists, footnotes, styles), `navigate` (outline, links, TOC, comments, controls),
   `reflow` (continuous mode), `math` (equations → OMML), `metrics` (font widths, compensation),
-  `embed` (font embedding), `docx` (writer), `edit` (PDF text editing)
+  `embed` (font embedding), `truetype` (Type 1/CFF outlines rebuilt as TrueType), `docx` (writer), `edit` (PDF text editing)
 * `crates/cli`: `pdf2word` command-line front-end
 * `crates/gui`: Qt Quick application (`src/converter.rs` QObject bridge + `qml/Main.qml`)
 * `tools/`: `fetch-pdfium.sh` (prebuilt PDFium download), `make_test_pdfs.py` and `math-fixture.tex`
@@ -793,7 +793,8 @@ table joining and the DOCX writer. Integration tests
 `crates/core/tests/fixtures`. Regenerate them with
 `python3 tools/make_test_pdfs.py DIR`, which needs `reportlab`, `pypdf`,
 `fonttools`, `python-bidi` and `arabic-reshaper`. `math.pdf` comes from
-`pdflatex tools/math-fixture.tex`. The integration tests check:
+`pdflatex tools/math-fixture.tex`, and `cff.pdf` (two lines in Inter set as OpenType CFF and
+bare CID-keyed CFF) from `cargo run -p pdf2word-core --example make_cff_fixture`. The integration tests check:
 
 * headings, merged cells, formatting, links, lists, reading order, alignment;
 * headers/footers with page fields and a blank first page, nested Word lists, footnotes, paragraph styles;
@@ -802,6 +803,8 @@ table joining and the DOCX writer. Integration tests
 * exact-mode frames and page selection;
 * width compensation for condensed and letter-spaced text;
 * the embedded font: it must parse, carry the right family name and map every character;
+* Type 1 (LaTeX's CMR10 and CMBX12) and CFF fonts rebuilt as TrueType: each letter has
+  the PDF's outline (its box within 4% of the size), widths and a space;
 * right-to-left order with numbers and Latin runs;
 * rotated and vertical text boxes;
 * equations (fractions, radicals, n-ary operators, scripts) and the matrix pictures;
@@ -875,8 +878,8 @@ python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pill
 python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
 ```
 
-Seventeen scenes open a fixture in the app off screen, run one of its demos
-(opening a PDF, editing a line, find and replace, a paragraph flowing around
+Eighteen scenes open a fixture in the app off screen, run one of its demos
+(opening a PDF, a LaTeX paper converted with its Type 1 fonts embedded, editing a line, find and replace, a paragraph flowing around
 a table on to the next page, comments, headers and a
 watermark, a shape, the accessibility panel, a file made PDF/UA-1, form fields placed, a file made smaller, a file signed, comparing, a scan made
 searchable and searched, a line of a scan rewritten, words of a scan
@@ -934,7 +937,7 @@ fonts-crosextra-caladea, fonts-freefont-ttf and fonts-ipafont-gothic
 the installed-font search; set it yourself to use others), and the CI
 installs exactly those.
 
-On the corpus and the fixtures 295 of 298 edits pass. Any edit that passed
+On the corpus and the fixtures 313 of 316 edits pass. Any edit that passed
 in `eval/edit-baseline.json` and no longer does fails the CI. Known
 shortfalls: on `google-docs`, PDFium draws the footnotes' letters slightly
 differently once the same font has been drawn as synthetic bold (the file is
@@ -979,9 +982,12 @@ picture.
 
 ## Limitations
 
-* **Fonts.** Embedding needs a TrueType font in the PDF with a usable encoding.
-  Type 1 and CFF fonts (common in LaTeX and print PDFs) cannot be embedded in
-  DOCX, so width compensation is used for them instead. Embedded subsets only
+* **Fonts.** Embedding needs a font program in the PDF with a usable encoding.
+  Type 1 and CFF fonts (common in LaTeX and print PDFs) are rebuilt as
+  TrueType: the outlines are the same to within half a font unit, but their
+  hints are dropped, so small text on screen can look a little softer than
+  in the PDF. TeX's math fonts are not embedded: equations use Cambria Math
+  in Word. Fonts not embedded in the PDF get width compensation. Embedded subsets only
   contain the characters of the document, so text typed later in Word falls
   back to another font. LibreOffice applies kerning by default, so line breaks
   can differ slightly there. Word does not kern unless told to.

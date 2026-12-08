@@ -416,6 +416,7 @@ pub fn extract_page(
                     let st = TextStyle {
                         generic,
                         math,
+                        source_font: if math { None } else { crate::fonts::tex_family(&font_name) },
                         font: family,
                         size: (size * 2.0).round() / 2.0,
                         bold: info.bold || flags & 1 != 0 || flags & 32 != 0,

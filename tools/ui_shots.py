@@ -37,9 +37,11 @@ from eval import TRIAL_FONT_DIRS  # noqa: E402
 # Where the app runs: a fixed place, so the paths in the window are the same.
 WORK = Path("/tmp/pdf2word-ui")
 
-# name, fixture, demo (PDF2WORD_EDIT_DEMO), what it shows
+# name, fixture, demo (PDF2WORD_EDIT_DEMO, or "convert" to convert the file
+# with PDF2WORD_AUTOCONVERT), what it shows
 SCENES = [
     ("start", "report.pdf", "", "a PDF opened, with the conversion settings"),
+    ("convert-fonts", "math.pdf", "convert", "a LaTeX paper converted: its Type 1 fonts (CMR10, CMBX12, …) rebuilt as TrueType and embedded, as the queue says"),
     ("edit-text", "report.pdf", "text", "a line replaced and the text editor open on another"),
     ("find", "report.pdf", "find:Revenue", "find and replace with its matches marked"),
     ("flow", "report.pdf", "flow:This paragraph has grown by several lines, so the text below it moves down: it goes around the table, which stays where it is, and what no longer fits on the page goes on to the next one, as in a word processor.",
@@ -159,6 +161,9 @@ def shoot(app, cli, pdfium, out):
         shot = out / f"{name}.png"
         shot.unlink(missing_ok=True)
         e = dict(env, PDF2WORD_SCREENSHOT=str(shot), PDF2WORD_EDIT_DEMO=demo.replace("{old}", str(old)).replace("{fixtures}", str(FIXTURES)))
+        if demo == "convert":
+            # Not an edit demo: the file is converted, then the window saved.
+            e.update(PDF2WORD_EDIT_DEMO="", PDF2WORD_AUTOCONVERT="1")
         t0 = time.time()
         p = subprocess.run([str(app), str(pdf)], env=e, capture_output=True, text=True, timeout=120)
         if not shot.exists():
