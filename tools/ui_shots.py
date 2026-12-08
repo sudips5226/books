@@ -103,6 +103,10 @@ def environment(work, pdfium):
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "TZ": "UTC",
+        # The author of new comments.
+        "USER": "Tester",
+        "USERNAME": "Tester",
+        "LOGNAME": "Tester",
         # The dates the app writes and shows (comments, headers).
         "SOURCE_DATE_EPOCH": "1767225600",  # 2026-01-01 00:00 UTC
         "QT_QPA_PLATFORM": "offscreen",
