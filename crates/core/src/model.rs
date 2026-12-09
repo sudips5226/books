@@ -519,7 +519,7 @@ pub struct RunningHeads {
     /// Complete header/footer variants, one per running title (and side).
     pub variants: Vec<HeaderFooter>,
     /// The variant each page uses, by PDF page index.
-    pub pages: std::collections::HashMap<usize, RunningPage>,
+    pub pages: crate::HashMap<usize, RunningPage>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -566,7 +566,7 @@ pub struct DocStructure {
     pub pages_without_header: Vec<usize>,
     pub pages_without_footer: Vec<usize>,
     /// Printed page numbers (value, roman numerals) by PDF page index.
-    pub page_numbers: std::collections::HashMap<usize, (i64, bool)>,
+    pub page_numbers: crate::HashMap<usize, (i64, bool)>,
     /// Headers/footers whose running title changes from page to page (page-by-page
     /// layouts). Empty when the titles became fields that follow the headings.
     pub running_header: RunningHeads,

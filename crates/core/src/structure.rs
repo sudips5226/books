@@ -1,7 +1,7 @@
 //! Document-level structure: headers and footers, Word lists, footnotes,
 //! captions and paragraph styles.
 
-use std::collections::HashMap;
+use crate::HashMap;
 
 use crate::model::*;
 
@@ -118,7 +118,7 @@ pub fn extract_headers_footers(raws: &mut [RawPage]) -> ExtractedHeaderFooter {
         pages_without_header: Vec::new(),
         pages_without_footer: Vec::new(),
         number_offset: 0,
-        page_numbers: HashMap::new(),
+        page_numbers: HashMap::default(),
         running_header: Vec::new(),
         running_footer: Vec::new(),
     };
@@ -143,13 +143,13 @@ pub fn extract_headers_footers(raws: &mut [RawPage]) -> ExtractedHeaderFooter {
     };
     // Candidate keys per page.
     type Key = (Band, String, i32, i32);
-    let mut counts: HashMap<Key, usize> = HashMap::new();
-    let mut pn_counts: HashMap<Band, usize> = HashMap::new();
+    let mut counts: HashMap<Key, usize> = HashMap::default();
+    let mut pn_counts: HashMap<Band, usize> = HashMap::default();
     let mut per_page: Vec<Vec<(Key, LinePart, bool)>> = Vec::new();
     for raw in raws.iter() {
         let mut items = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut pn_seen = std::collections::HashSet::new();
+        let mut seen = crate::HashSet::default();
+        let mut pn_seen = crate::HashSet::default();
         let parts: Vec<LinePart> = line_parts(raw).into_iter().filter(|p| band_of(&p.bbox, raw.height).is_some()).collect();
         // Only the page-number-like text closest to the page edge is the page number
         // (other lone digits near the top are superscripts, labels …).
@@ -189,7 +189,7 @@ pub fn extract_headers_footers(raws: &mut [RawPage]) -> ExtractedHeaderFooter {
     // repeats (a chapter spans pages). Otherwise the line stays in the body
     // as a whole.
     let size_key = |r: &RawPage| ((r.width / 2.0).round() as i32, (r.height / 2.0).round() as i32);
-    let mut sizes: HashMap<(i32, i32), usize> = HashMap::new();
+    let mut sizes: HashMap<(i32, i32), usize> = HashMap::default();
     for r in raws.iter() {
         *sizes.entry(size_key(r)).or_default() += 1;
     }
@@ -212,8 +212,8 @@ pub fn extract_headers_footers(raws: &mut [RawPage]) -> ExtractedHeaderFooter {
             found.iter().copied().filter(|&i| per_band(items[i].0 .0) <= 2).collect()
         })
         .collect();
-    let mut running_count: HashMap<Band, usize> = HashMap::new();
-    let mut running_texts: HashMap<(Band, String), usize> = HashMap::new();
+    let mut running_count: HashMap<Band, usize> = HashMap::default();
+    let mut running_texts: HashMap<(Band, String), usize> = HashMap::default();
     for (items, v) in per_page.iter().zip(&varying) {
         for b in [Band::Top, Band::Bottom] {
             let text: Vec<&str> = v.iter().map(|&i| &items[i]).filter(|it| it.0 .0 == b).map(|it| it.1.text.as_str()).collect();
@@ -228,11 +228,11 @@ pub fn extract_headers_footers(raws: &mut [RawPage]) -> ExtractedHeaderFooter {
 
     // Rules and images repeated in the bands.
     let rule_key = |r: &Rule, h: f32| band_of(&r.bbox, h).map(|b| (b, (r.bbox.cy() / 3.0).round() as i32, (r.bbox.x0 / 6.0).round() as i32, (r.bbox.width() / 6.0).round() as i32));
-    let mut rule_counts: HashMap<(Band, i32, i32, i32), usize> = HashMap::new();
+    let mut rule_counts: HashMap<(Band, i32, i32, i32), usize> = HashMap::default();
     let img_key = |im: &RawImage, h: f32| band_of(&im.bbox, h).map(|b| (b, (im.bbox.x0 / 4.0).round() as i32, (im.bbox.y0 / 4.0).round() as i32, (im.bbox.width() / 4.0).round() as i32));
-    let mut img_counts: HashMap<(Band, i32, i32, i32), usize> = HashMap::new();
+    let mut img_counts: HashMap<(Band, i32, i32, i32), usize> = HashMap::default();
     for raw in raws.iter() {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = crate::HashSet::default();
         for r in &raw.rules {
             if let Some(k) = rule_key(r, raw.height) {
                 if seen.insert(k) {
@@ -240,7 +240,7 @@ pub fn extract_headers_footers(raws: &mut [RawPage]) -> ExtractedHeaderFooter {
                 }
             }
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = crate::HashSet::default();
         for im in &raw.images {
             if let Some(k) = img_key(im, raw.height) {
                 if seen.insert(k) {
@@ -250,18 +250,18 @@ pub fn extract_headers_footers(raws: &mut [RawPage]) -> ExtractedHeaderFooter {
         }
     }
 
-    let mut has_band: HashMap<Band, Vec<bool>> = HashMap::new();
+    let mut has_band: HashMap<Band, Vec<bool>> = HashMap::default();
     let mut scores: Vec<(Band, usize, usize)> = Vec::new(); // (band, page, items)
-    let mut extracted: HashMap<(Band, usize), RawPage> = HashMap::new();
-    let mut offsets: HashMap<i64, usize> = HashMap::new();
+    let mut extracted: HashMap<(Band, usize), RawPage> = HashMap::default();
+    let mut offsets: HashMap<i64, usize> = HashMap::default();
     // Printed page number of each page (value, roman), by PDF page index.
-    let mut page_numbers: HashMap<usize, (i64, bool)> = HashMap::new();
+    let mut page_numbers: HashMap<usize, (i64, bool)> = HashMap::default();
     // Horizontal position (left/centre/right third) of each page's page number, per band.
-    let mut pn_pos: HashMap<Band, Vec<(usize, u8)>> = HashMap::new();
+    let mut pn_pos: HashMap<Band, Vec<(usize, u8)>> = HashMap::default();
     for (pi, items) in per_page.into_iter().enumerate() {
         let raw = &mut raws[pi];
         let mut remove = vec![false; raw.glyphs.len()];
-        let mut found: HashMap<Band, usize> = HashMap::new();
+        let mut found: HashMap<Band, usize> = HashMap::default();
         // A line mixing repeated material with text that varies stays in the
         // body as a whole (a static header could not reproduce it), unless
         // the band has running titles: those are cut out page by page.
@@ -1114,9 +1114,9 @@ pub fn assign_styles(pages: &mut [PageLayout], footnotes: &mut [Footnote]) -> Ve
         }
     }
     // Format statistics.
-    let mut body: HashMap<Sig, (usize, TextStyle)> = HashMap::new();
-    let mut heading: HashMap<(u8, Sig), (usize, TextStyle)> = HashMap::new();
-    let mut caption: HashMap<Sig, (usize, TextStyle)> = HashMap::new();
+    let mut body: HashMap<Sig, (usize, TextStyle)> = HashMap::default();
+    let mut heading: HashMap<(u8, Sig), (usize, TextStyle)> = HashMap::default();
+    let mut caption: HashMap<Sig, (usize, TextStyle)> = HashMap::default();
     let mut paragraphs = 0usize;
     for page in pages.iter_mut() {
         for_each_paragraph(&mut page.blocks, &mut |p: &mut Paragraph| {
@@ -1145,7 +1145,7 @@ pub fn assign_styles(pages: &mut [PageLayout], footnotes: &mut [Footnote]) -> Ve
         styles.push(def_from("Caption", "caption", st, None));
     }
     // Other recurring body formats (by number of paragraphs, not characters).
-    let mut para_counts: HashMap<Sig, usize> = HashMap::new();
+    let mut para_counts: HashMap<Sig, usize> = HashMap::default();
     for page in pages.iter_mut() {
         for_each_paragraph(&mut page.blocks, &mut |p: &mut Paragraph| {
             if p.heading.is_none() && p.style.is_none() {
@@ -1159,7 +1159,7 @@ pub fn assign_styles(pages: &mut [PageLayout], footnotes: &mut [Footnote]) -> Ve
     let mut extra: Vec<(Sig, usize)> =
         para_counts.into_iter().filter(|(sig, n)| *sig != normal_sig && *n >= 3 && *n * 20 >= paragraphs).collect();
     extra.sort_by_key(|e| std::cmp::Reverse(e.1));
-    let mut extra_ids: HashMap<Sig, String> = HashMap::new();
+    let mut extra_ids: HashMap<Sig, String> = HashMap::default();
     for (k, (sig, _)) in extra.into_iter().take(4).enumerate() {
         let st = &body[&sig].1;
         let (id, name) = if st.size < normal.size * 0.9 {

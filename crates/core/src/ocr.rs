@@ -4,7 +4,7 @@
 //! pseudo-glyphs so the regular layout analyser can reconstruct lines,
 //! paragraphs, columns and tables exactly as for born-digital PDFs.
 
-use std::collections::HashMap;
+use crate::HashMap;
 
 use image::{DynamicImage, GenericImageView};
 
@@ -988,7 +988,7 @@ pub fn words_to_glyphs(raw: &mut RawPage, words: &[OcrWord], img: &DynamicImage,
         v.sort_by(|a, b| a.total_cmp(b));
         v.get(v.len() / 2).copied().unwrap_or(0.0) * 1.45
     });
-    let mut class_threshold: HashMap<Generic, f32> = HashMap::new();
+    let mut class_threshold: HashMap<Generic, f32> = HashMap::default();
     for class in [Generic::Serif, Generic::Sans, Generic::Mono] {
         let vals: Vec<f32> = line_groups
             .iter()

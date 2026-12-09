@@ -47,6 +47,17 @@ use anyhow::{anyhow, bail, Context};
 use pdfium_render::prelude::*;
 
 pub use docx::{DocMeta, LayoutMode};
+
+/// The hasher of [`HashMap`] and [`HashSet`]: fixed keys, so that a map
+/// iterates in the same order on every run. Conversion takes the most
+/// common style, font or size from such maps, and with the standard random
+/// keys a tie went a different way from one run to the next: the same PDF
+/// gave different documents.
+pub type FixedState = std::hash::BuildHasherDefault<std::hash::DefaultHasher>;
+/// A hash map that iterates in the same order on every run (see [`FixedState`]).
+pub type HashMap<K, V> = std::collections::HashMap<K, V, FixedState>;
+/// A hash set that iterates in the same order on every run (see [`FixedState`]).
+pub type HashSet<K> = std::collections::HashSet<K, FixedState>;
 pub use extract::ExtractOptions;
 pub use layout::LayoutOptions;
 pub use ocr::OcrSettings;
@@ -540,7 +551,7 @@ pub fn convert(
         for (footer, titles) in [(false, &hf.running_header), (true, &hf.running_footer)] {
             let (main, even_template) = if footer { (&hf.footer, &hf.footer_even) } else { (&hf.header, &hf.header_even) };
             let heads = if footer { &mut structure.running_footer } else { &mut structure.running_header };
-            let mut seen: std::collections::HashMap<(bool, String), usize> = Default::default();
+            let mut seen: crate::HashMap<(bool, String), usize> = Default::default();
             for t in titles {
                 let even = t.even && even_template.is_some();
                 let Some((template, src)) = (if even { even_template } else { main }) else { continue };
@@ -569,7 +580,7 @@ pub fn convert(
     let mut layouts: Vec<model::PageLayout> = par_map(&raws, workers, || (), |_, raw| layout::analyse_page(raw, &opts.layout));
     // Review comments and form fields of each page (by PDF page index).
     let mut comments: Vec<(usize, model::RawComment)> = Vec::new();
-    let mut fields: std::collections::HashMap<usize, Vec<model::FormControl>> = Default::default();
+    let mut fields: crate::HashMap<usize, Vec<model::FormControl>> = Default::default();
     for raw in &mut raws {
         comments.extend(std::mem::take(&mut raw.comments).into_iter().map(|c| (raw.index, c)));
         if !raw.fields.is_empty() {
@@ -790,7 +801,7 @@ fn document_meta(document: &PdfDocument, input: &Path) -> DocMeta {
 
 /// The most common font size of the document's text (by characters).
 fn body_font_size(pages: &[model::PageLayout]) -> f32 {
-    let mut hist: std::collections::HashMap<i32, usize> = Default::default();
+    let mut hist: crate::HashMap<i32, usize> = Default::default();
     let mut pages = pages.to_vec();
     for p in &mut pages {
         structure::for_each_paragraph(&mut p.blocks, &mut |par: &mut model::Paragraph| {

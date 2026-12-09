@@ -15,7 +15,7 @@
 //! 4. the generic substitute Word would pick (serif → Times New Roman,
 //!    sans → Arial, monospace → Courier New).
 
-use std::collections::HashMap;
+use crate::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -55,7 +55,7 @@ fn parse_builtin(d: &[u8]) -> Option<Vec<TableFace>> {
         let default = rd16(o + 3)?;
         let count = rd32(o + 5)? as usize;
         o += 9;
-        let mut widths = HashMap::with_capacity(count);
+        let mut widths = HashMap::with_capacity_and_hasher(count, Default::default());
         for _ in 0..count {
             widths.insert(rd32(o)?, rd16(o + 4)?);
             o += 6;
@@ -90,7 +90,7 @@ impl FontData {
     pub fn new(bytes: Vec<u8>, index: u32) -> Option<Self> {
         let face = ttf_parser::Face::parse(&bytes, index).ok()?;
         let upem = face.units_per_em() as f32;
-        Some(Self { bytes, index, upem, cache: Mutex::new(HashMap::new()) })
+        Some(Self { bytes, index, upem, cache: Mutex::new(HashMap::default()) })
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -158,7 +158,7 @@ impl Default for FontLibrary {
 
 impl FontLibrary {
     pub fn new(use_system: bool) -> Self {
-        Self { registered: HashMap::new(), use_system, cache: Mutex::new(HashMap::new()) }
+        Self { registered: HashMap::default(), use_system, cache: Mutex::new(HashMap::default()) }
     }
 
     /// Registers a font that Word will have (e.g. one embedded into the DOCX).
@@ -297,7 +297,7 @@ type SystemIndex = HashMap<(String, bool, bool), (PathBuf, u32, u16)>;
 fn system_index() -> &'static SystemIndex {
     static INDEX: OnceLock<SystemIndex> = OnceLock::new();
     INDEX.get_or_init(|| {
-        let mut idx = SystemIndex::new();
+        let mut idx = SystemIndex::default();
         for d in font_dirs() {
             scan_dir(&d, 0, &mut idx);
         }
@@ -384,7 +384,7 @@ fn system_font(family: &str, bold: bool, italic: bool) -> Option<Arc<FontData>> 
     let key = [(bold, italic), (bold, false), (false, italic), (false, false)]
         .into_iter()
         .find_map(|(b, i)| idx.get(&(family.to_ascii_lowercase(), b, i)))?;
-    let loaded = LOADED.get_or_init(|| Mutex::new(HashMap::new()));
+    let loaded = LOADED.get_or_init(|| Mutex::new(HashMap::default()));
     let mut map = loaded.lock().ok()?;
     if let Some(f) = map.get(&(key.0.clone(), key.1)) {
         return Some(f.clone());

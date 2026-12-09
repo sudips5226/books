@@ -2,7 +2,7 @@
 //! programs open it: styled text, headings, lists, tables, pictures,
 //! footnotes and equations (MathML formula objects).
 
-use std::collections::HashMap;
+use crate::HashMap;
 use std::fmt::Write as _;
 use std::io::{Seek, Write};
 
@@ -122,7 +122,7 @@ impl<'a> Odt<'a> {
             pictures: Pictures::default(),
             formulas: Vec::new(),
             lists: Vec::new(),
-            list_ids: HashMap::new(),
+            list_ids: HashMap::default(),
             list_count: 0,
             notes: 0,
             table_count: 0,

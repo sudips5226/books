@@ -786,7 +786,7 @@ pub fn extract_display_equations(raw: &mut RawPage) -> (Vec<DisplayEquation>, Ve
             }
         }
     }
-    let mut comps: std::collections::HashMap<usize, Vec<usize>> = Default::default();
+    let mut comps: crate::HashMap<usize, Vec<usize>> = Default::default();
     for k in 0..total {
         if usable(k) {
             let r = find(&mut parent, k);

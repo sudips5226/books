@@ -348,7 +348,7 @@ pub(crate) fn mime(ext: &str) -> &'static str {
 #[derive(Default)]
 pub(crate) struct Pictures {
     pub files: Vec<(String, Vec<u8>)>,
-    seen: std::collections::HashMap<usize, String>,
+    seen: crate::HashMap<usize, String>,
 }
 
 impl Pictures {

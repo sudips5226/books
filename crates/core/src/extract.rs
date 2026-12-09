@@ -1,7 +1,7 @@
 //! Extraction of positioned glyphs, images, ruling lines and filled boxes from a
 //! PDF page using PDFium.
 
-use std::collections::HashMap;
+use crate::HashMap;
 use std::io::Cursor;
 
 use image::{DynamicImage, GenericImageView, ImageFormat};
@@ -316,7 +316,7 @@ pub fn extract_page(
     {
         let text = page.text()?;
         let mut pending_space = false;
-        let mut style_cache: HashMap<(String, u32, u8, Rgb), usize> = HashMap::new();
+        let mut style_cache: HashMap<(String, u32, u8, Rgb), usize> = HashMap::default();
         // Horizontal text on a rotated page is rotated in user space; accept either direction.
         let expected_angles = [tf.rotation_degrees() % 360.0, (360.0 - tf.rotation_degrees()) % 360.0];
 
@@ -691,7 +691,7 @@ fn dedupe_fake_bold(raw: &mut RawPage) {
     if raw.glyphs.len() < 2 {
         return;
     }
-    let mut buckets: HashMap<(char, i32), Vec<usize>> = HashMap::new();
+    let mut buckets: HashMap<(char, i32), Vec<usize>> = HashMap::default();
     let mut remove = vec![false; raw.glyphs.len()];
     let mut make_bold: Vec<usize> = Vec::new();
     for i in 0..raw.glyphs.len() {
@@ -844,7 +844,7 @@ fn cluster_graphics(raw: &RawPage, hints: &[Rect]) -> Vec<Rect> {
             }
         }
     }
-    let mut groups: HashMap<usize, (Rect, usize, usize)> = HashMap::new();
+    let mut groups: HashMap<usize, (Rect, usize, usize)> = HashMap::default();
     for i in 0..items.len() {
         let r = find(&mut parent, i);
         let e = groups.entry(r).or_insert((items[i], 0, 0));

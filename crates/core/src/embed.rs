@@ -11,7 +11,9 @@
 //! forbids embedding (`fsType` restricted) and Office's standard fonts are left
 //! alone.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+
+use crate::{HashMap, HashSet};
 use std::path::Path;
 
 use lopdf::{Document, Object};
@@ -84,7 +86,7 @@ pub fn read_pdf_fonts(path: &Path, password: Option<&str>) -> anyhow::Result<Vec
         None => Document::load_mem(&bytes)?,
     };
     let mut out = Vec::new();
-    let mut seen_programs: HashSet<(String, usize)> = HashSet::new();
+    let mut seen_programs: HashSet<(String, usize)> = HashSet::default();
     for object in doc.objects.values() {
         let Some(font) = as_dict(Some(object)) else { continue };
         if name_of(dict_get(&doc, font, b"Type")) != Some(b"Font") {
@@ -165,7 +167,7 @@ fn simple_truetype(doc: &Document, font: &lopdf::Dictionary, to_unicode: &HashMa
             .map(|g| g.0)
             .filter(|g| *g != 0)
     };
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     for (code, c) in code_to_char {
         let gid = lookup(ttf_parser::PlatformId::Windows, 0, 0xF000 + code)
             .or_else(|| lookup(ttf_parser::PlatformId::Windows, 0, code))
@@ -195,7 +197,7 @@ fn type0(doc: &Document, font: &lopdf::Dictionary, to_unicode: &HashMap<u32, Str
         Some(o @ Object::Stream(_)) => stream_data(Some(o)),
         _ => None,
     };
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     for (cid, s) in to_unicode {
         let mut it = s.chars();
         let (Some(c), None) = (it.next(), it.next()) else { continue };
@@ -255,7 +257,7 @@ impl Outlines {
         match self {
             Outlines::Type1(f) => f.glyph_names().map(|(g, n)| (n.to_string(), g.to_u32() as u16)).collect(),
             Outlines::Cff(d) => {
-                let Some(t) = ttf_parser::cff::Table::parse(d) else { return HashMap::new() };
+                let Some(t) = ttf_parser::cff::Table::parse(d) else { return HashMap::default() };
                 (0..t.number_of_glyphs()).filter_map(|g| Some((t.glyph_name(ttf_parser::GlyphId(g))?.to_string(), g))).collect()
             }
         }
@@ -316,8 +318,8 @@ fn descriptor_info(doc: &Document, desc: &lopdf::Dictionary, upem: u16) -> crate
 /// font units if the PDF gives one)) and returns it with its mapping.
 fn rebuild_outlines(program: &Outlines, info: &crate::truetype::FontInfo, chars: BTreeMap<char, (u16, Option<f32>)>) -> Option<(Vec<u8>, HashMap<char, u16>)> {
     let mut glyphs = vec![crate::truetype::Glyph::default()];
-    let mut made: HashMap<(u16, u32), u16> = HashMap::new();
-    let mut map = HashMap::new();
+    let mut made: HashMap<(u16, u32), u16> = HashMap::default();
+    let mut map = HashMap::default();
     for (c, (gid, width)) in chars {
         let key = (gid, width.map(|w| w.to_bits()).unwrap_or(u32::MAX));
         let new = match made.get(&key) {
@@ -465,7 +467,7 @@ fn cid_cff(doc: &Document, font: &lopdf::Dictionary, to_unicode: &HashMap<u32, S
     };
     let dw = dict_get(doc, desc_font, b"DW").and_then(num).unwrap_or(1000.0);
     // Widths: [c [w1 w2 …] c_first c_last w …].
-    let mut widths: HashMap<u32, f32> = HashMap::new();
+    let mut widths: HashMap<u32, f32> = HashMap::default();
     if let Some(Object::Array(w)) = dict_get(doc, desc_font, b"W") {
         let mut i = 0;
         while i < w.len() {
@@ -509,7 +511,7 @@ fn cid_cff(doc: &Document, font: &lopdf::Dictionary, to_unicode: &HashMap<u32, S
 /// Parses the `bfchar` / `bfrange` sections of a ToUnicode CMap.
 pub fn parse_cmap(data: &[u8]) -> HashMap<u32, String> {
     let text = String::from_utf8_lossy(data);
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     let tokens: Vec<&str> = tokenize(&text);
     let hex = |t: &str| -> Option<Vec<u8>> {
         let t = t.strip_prefix('<')?.strip_suffix('>')?;
@@ -897,7 +899,7 @@ type FaceUse = (HashSet<char>, Vec<(String, f32, f32)>);
 /// Characters used per (family, bold, italic) in the laid-out pages (a TeX
 /// font counted under its own name, not its Word stand-in's).
 fn used_chars(pages: &[PageLayout]) -> HashMap<FaceKey, FaceUse> {
-    let mut used: HashMap<FaceKey, FaceUse> = HashMap::new();
+    let mut used: HashMap<FaceKey, FaceUse> = HashMap::default();
     fn inl(v: &[Inline], used: &mut HashMap<FaceKey, FaceUse>) {
         for i in v {
             if let Inline::Text { text, style, pdf_width, .. } = i {

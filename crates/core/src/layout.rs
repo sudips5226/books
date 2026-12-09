@@ -1,7 +1,7 @@
 //! Layout reconstruction: glyphs → segments → regions (recursive XY-cut) →
 //! paragraphs, multi-column layouts, tables, lists, pictures and rules.
 
-use std::collections::HashMap;
+use crate::HashMap;
 
 use crate::model::*;
 
@@ -382,7 +382,7 @@ fn detect_ruled_tables(raw: &RawPage) -> (Vec<RuledTable>, Vec<bool>) {
             }
         }
     }
-    let mut comps: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut comps: HashMap<usize, Vec<usize>> = HashMap::default();
     for i in 0..n {
         let r = find(&mut parent, i);
         comps.entry(r).or_default().push(i);
@@ -439,7 +439,7 @@ fn detect_ruled_tables(raw: &RawPage) -> (Vec<RuledTable>, Vec<bool>) {
                 }
             }
         }
-        let mut groups: HashMap<usize, (usize, usize, usize, usize, usize)> = HashMap::new(); // r0,c0,r1,c1,count
+        let mut groups: HashMap<usize, (usize, usize, usize, usize, usize)> = HashMap::default(); // r0,c0,r1,c1,count
         for r in 0..nr {
             for c in 0..nc {
                 let root = find(&mut p, idx(r, c));
@@ -2669,7 +2669,7 @@ pub fn analyse_page(raw_in: &RawPage, opts: &LayoutOptions) -> PageLayout {
 /// Assigns heading levels across the whole document based on font size.
 pub fn detect_headings(pages: &mut [PageLayout]) {
     // Body size = most common size weighted by characters.
-    let mut hist: HashMap<i32, usize> = HashMap::new();
+    let mut hist: HashMap<i32, usize> = HashMap::default();
     fn walk<'a>(blocks: &'a [Block], f: &mut dyn FnMut(&'a Paragraph)) {
         for b in blocks {
             match b {

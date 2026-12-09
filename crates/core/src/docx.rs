@@ -113,7 +113,7 @@ struct Writer {
     next_drawing: usize,
     fonts: std::collections::BTreeMap<String, Generic>,
     /// Paragraph styles by id.
-    styles: std::collections::HashMap<String, StyleDef>,
+    styles: crate::HashMap<String, StyleDef>,
     /// Style of the paragraph being written: runs only carry what differs.
     base: Option<StyleDef>,
     /// Header/footer references and page setup shared by every section.
@@ -125,13 +125,13 @@ struct Writer {
     footer_room: f32,
     blank_first: (bool, bool),
     /// Pages without header / footer, and the blank parts their sections use.
-    no_header: std::collections::HashSet<usize>,
-    no_footer: std::collections::HashSet<usize>,
+    no_header: crate::HashSet<usize>,
+    no_footer: crate::HashSet<usize>,
     blank_refs: String,
     /// Running-title variants: their part ids (headers, footers) and each page's variant.
     running_ids: [Vec<String>; 2],
-    running_pages: [std::collections::HashMap<usize, usize>; 2],
-    page_numbers: std::collections::HashMap<usize, (i64, bool)>,
+    running_pages: [crate::HashMap<usize, usize>; 2],
+    page_numbers: crate::HashMap<usize, (i64, bool)>,
     title_page: bool,
     first_page_number: usize,
     sections: usize,

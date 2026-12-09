@@ -896,6 +896,9 @@ pages, two chapters, running heads on the outer side) come from `make_test_pdfs.
   columns in the installed IPA Gothic;
 * equations (fractions, radicals, n-ary operators, scripts), a matrix and a case
   distinction as Word matrices, and three aligned lines as one two-column array;
+* reproducible output: the same PDF converted four times in a row gives the same Word file and
+  web page byte for byte (maps of styles, fonts and sizes use a fixed hasher, so a tie between two
+  equally common ones goes the same way on every run; it used to depend on the run);
 * the other formats (`crates/core/tests/export.rs`): every XML part well formed; the web page's
   headings, lists, merged cell, links, scripts, pictures, MathML and notes; Markdown's lists, notes,
   tables, LaTeX equations and picture files; the e-book's chapters, contents and notes with links
