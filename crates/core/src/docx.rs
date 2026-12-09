@@ -83,7 +83,7 @@ fn esc(s: &str) -> String {
 
 struct Media {
     name: String,
-    bytes: Vec<u8>,
+    bytes: std::sync::Arc<[u8]>,
 }
 
 /// Page setup of one section.
@@ -1235,7 +1235,7 @@ impl Writer {
         };
         let sect = self.sect_pr_geom(&geom);
         if last {
-            out.push_str(&sect.replace("<w:sectPr>", "<w:sectPr_BODY>"));
+            out.push_str(&sect);
         } else {
             self.spacer(&mut out, 1.0, Some(&sect));
         }
@@ -1305,7 +1305,7 @@ impl Writer {
             if self.mode == LayoutMode::Exact {
                 self.spacer(&mut out, 1.0, None);
             }
-            out.push_str(&sect.replace("<w:sectPr>", "<w:sectPr_BODY>"));
+            out.push_str(&sect);
         } else {
             self.spacer(&mut out, 1.0, Some(&sect));
         }
@@ -1718,11 +1718,9 @@ pub fn write_docx<W: Write + Seek>(out: W, pages: &[PageLayout], meta: &DocMeta,
 
     // Default font: most used family.
     let default_font = w.fonts.keys().next().cloned().unwrap_or_else(|| "Times New Roman".into());
-    let body = std::mem::take(&mut w.body).replace("<w:sectPr_BODY>", "<w:sectPr>");
-    let document = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:document {NS}><w:body>{body}</w:body></w:document>"#
-    );
+    // The body can be most of the memory a long document takes: it is
+    // written out in place, not copied into a whole part first.
+    let body = std::mem::take(&mut w.body);
 
     let doc_rels = rels_xml(
         &w.rels,
@@ -1812,7 +1810,10 @@ pub fn write_docx<W: Write + Seek>(out: W, pages: &[PageLayout], meta: &DocMeta,
     zip.start_file("docProps/app.xml", deflate)?;
     zip.write_all(APP_XML.as_bytes())?;
     zip.start_file("word/document.xml", deflate)?;
-    zip.write_all(document.as_bytes())?;
+    write!(zip, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:document {NS}><w:body>")?;
+    zip.write_all(body.as_bytes())?;
+    drop(body);
+    zip.write_all(b"</w:body></w:document>")?;
     zip.start_file("word/styles.xml", deflate)?;
     zip.write_all(styles_xml(st, &default_font, 11.0).as_bytes())?;
     zip.start_file("word/settings.xml", deflate)?;
@@ -1875,7 +1876,6 @@ mod tests {
             assert!(doc.contains("Hello &amp; world"));
             assert!(doc.contains("<w:hyperlink"));
             assert_eq!(doc.matches("<w:sectPr>").count(), 2);
-            assert!(!doc.contains("sectPr_BODY"));
         }
     }
 }

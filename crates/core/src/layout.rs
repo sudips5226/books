@@ -1974,7 +1974,7 @@ fn solid_png(c: Rgb) -> Option<ImageData> {
     let img = image::RgbImage::from_pixel(8, 8, image::Rgb([c.0, c.1, c.2]));
     let mut buf = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgb8(img).write_to(&mut buf, image::ImageFormat::Png).ok()?;
-    Some(ImageData { bytes: buf.into_inner(), ext: "png", px_width: 8, px_height: 8 })
+    Some(ImageData { bytes: buf.into_inner().into(), ext: "png", px_width: 8, px_height: 8 })
 }
 
 fn min_x0(lines: &[&Line]) -> f32 {

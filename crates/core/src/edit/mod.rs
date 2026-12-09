@@ -29,7 +29,7 @@ mod flow;
 mod fontmatch;
 mod fonts;
 mod history;
-mod lazy;
+pub(crate) mod lazy;
 mod links;
 mod objects;
 mod quality;

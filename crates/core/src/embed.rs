@@ -80,10 +80,21 @@ fn stream_data(o: Option<&Object>) -> Option<Vec<u8>> {
 /// Reads all embedded font programs of a PDF (Type 1 and CFF ones rebuilt as
 /// TrueType).
 pub fn read_pdf_fonts(path: &Path, password: Option<&str>) -> anyhow::Result<Vec<PdfFontProgram>> {
-    let bytes = std::fs::read(path)?;
-    let doc = match password {
-        Some(p) => Document::load_mem_with_options(&bytes, lopdf::LoadOptions::with_password(p))?,
-        None => Document::load_mem(&bytes)?,
+    // Only the fonts are read (with their programs), not the whole file.
+    let is_font = |d: &lopdf::Dictionary| match d.get(b"Type") {
+        Ok(Object::Name(n)) => n == b"Font",
+        Ok(Object::Reference(_)) => true,
+        _ => false,
+    };
+    let doc = match crate::edit::lazy::load_matching(path, password, b"Font", is_font) {
+        Some(doc) => doc,
+        None => {
+            let bytes = std::fs::read(path)?;
+            match password {
+                Some(p) => Document::load_mem_with_options(&bytes, lopdf::LoadOptions::with_password(p))?,
+                None => Document::load_mem(&bytes)?,
+            }
+        }
     };
     let mut out = Vec::new();
     let mut seen_programs: HashSet<(String, usize)> = HashSet::default();

@@ -359,7 +359,7 @@ impl Pictures {
             return n.clone();
         }
         let name = format!("image{}.{}", self.files.len() + 1, if data.ext == "jpeg" { "jpg" } else { data.ext });
-        self.files.push((name.clone(), data.bytes.clone()));
+        self.files.push((name.clone(), data.bytes.to_vec()));
         self.seen.insert(key, name.clone());
         name
     }

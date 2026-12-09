@@ -4,7 +4,7 @@
   "repeat": 1,
   "pages": 117,
   "bytes": 5321132,
-  "peak_mb": 151,
+  "peak_mb": 135,
   "steps": {
    "inspect": 0.021,
    "render a page": 0.0211,
@@ -32,10 +32,10 @@
    "compact after an edit": 23,
    "find a word": 1,
    "find a common word": 1,
-   "convert (flow)": 49,
-   "convert (continuous)": 51,
-   "convert (exact)": 49,
-   "convert to Markdown": 49
+   "convert (flow)": 45,
+   "convert (continuous)": 45,
+   "convert (exact)": 45,
+   "convert to Markdown": 45
   }
  },
  "ten books": {
@@ -43,7 +43,7 @@
   "repeat": 10,
   "pages": 1170,
   "bytes": 54792405,
-  "peak_mb": 791,
+  "peak_mb": 552,
   "steps": {
    "inspect": 0.0221,
    "render a page": 0.0334,
@@ -68,7 +68,7 @@
    "compact after an edit": 202,
    "find a word": 1,
    "find a common word": 2,
-   "convert (flow)": 476
+   "convert (flow)": 234
   }
  }
 }

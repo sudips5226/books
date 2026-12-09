@@ -169,3 +169,62 @@ fn edits_are_the_same_read_on_demand_or_whole() {
     let _ = std::fs::remove_dir_all(&root);
     assert!(compared > 20, "too few edits compared ({compared})");
 }
+
+/// A font program read for embedding: name, bytes, characters to glyphs.
+type FontRead = (String, Vec<u8>, Vec<(char, u16)>);
+
+/// What conversion reads from the PDF with lopdf (font programs to embed,
+/// annotation colours and styles) is read on demand too: it must be what
+/// the whole load gives, and so must the converted documents.
+#[test]
+fn conversions_read_the_same_on_demand_or_whole() {
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let read = |path: &Path| {
+        let fonts: Vec<FontRead> = pdf2word_core::embed::read_pdf_fonts(path, None)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| {
+                let mut map: Vec<(char, u16)> = f.unicode_to_gid.into_iter().collect();
+                map.sort();
+                (f.base_font, f.data, map)
+            })
+            .collect();
+        let details = format!("{:?}", pdf2word_core::annots::read_details(path, None));
+        (fonts, details)
+    };
+    let mut fonts = 0;
+    for path in fixtures() {
+        let lazy = read(&path);
+        std::env::set_var("PDF2WORD_FULL_LOAD", "1");
+        let whole = read(&path);
+        std::env::remove_var("PDF2WORD_FULL_LOAD");
+        assert!(lazy.0 == whole.0, "{}: fonts read differently on demand", path.display());
+        assert_eq!(lazy.1, whole.1, "{}: annotations read differently on demand", path.display());
+        fonts += lazy.0.len();
+    }
+    assert!(fonts > 5, "too few fonts compared ({fonts})");
+
+    if let Err(e) = pdf2word_core::load_pdfium(None) {
+        eprintln!("skipping the conversions: {e}");
+        return;
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let root = std::env::temp_dir().join(format!("pdf2word-lazy-convert-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    for name in ["fonts.pdf", "cff.pdf", "embedded.pdf", "annotated.pdf", "markup.pdf", "book.pdf"] {
+        let mut outputs = Vec::new();
+        for whole in [false, true] {
+            let out = root.join(format!("{name}.{whole}.docx"));
+            if whole {
+                std::env::set_var("PDF2WORD_FULL_LOAD", "1");
+            }
+            let opts = pdf2word_core::ConvertOptions { ocr_mode: pdf2word_core::OcrMode::Never, ..Default::default() };
+            let r = pdf2word_core::convert(&dir.join(name), &out, &opts, None, &mut |_| {});
+            std::env::remove_var("PDF2WORD_FULL_LOAD");
+            r.unwrap();
+            outputs.push(std::fs::read(&out).unwrap());
+        }
+        assert!(outputs[0] == outputs[1], "{name}: converted differently when read on demand");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -683,7 +683,7 @@ pub fn encode_image(img: &DynamicImage, max_px: u32) -> Option<ImageData> {
         img.write_to(&mut buf, ImageFormat::Png).ok()?;
         "png"
     };
-    Some(ImageData { bytes: buf.into_inner(), ext, px_width: w, px_height: h })
+    Some(ImageData { bytes: buf.into_inner().into(), ext, px_width: w, px_height: h })
 }
 
 /// Text drawn twice with a tiny offset ("fake bold") is collapsed into a single bold glyph.
@@ -1074,7 +1074,7 @@ fn render_overlays(page: &PdfPage, tf: &PageTransform, raw: &mut RawPage, rects:
         image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
         raw.images.push(RawImage {
             bbox: Rect::new(x as f32 / sx, y as f32 / sy, (x + w) as f32 / sx, (y + h) as f32 / sy),
-            data: ImageData { bytes: png, ext: "png", px_width: w, px_height: h },
+            data: ImageData { bytes: png.into(), ext: "png", px_width: w, px_height: h },
             behind_text: false,
             overlay: true,
             vector: None,

@@ -345,8 +345,9 @@ pub const CONTROL_BASE: u32 = 0xF0000;
 
 #[derive(Clone, Debug)]
 pub struct ImageData {
-    /// Encoded bytes (PNG or JPEG).
-    pub bytes: Vec<u8>,
+    /// Encoded bytes (PNG or JPEG), shared by the copies of a picture (a
+    /// writer takes one without copying the bytes).
+    pub bytes: std::sync::Arc<[u8]>,
     pub ext: &'static str,
     pub px_width: u32,
     pub px_height: u32,
@@ -404,6 +405,18 @@ pub struct RawPage {
 }
 
 impl RawPage {
+    /// Gives back the room the lists were given beyond what they hold (a
+    /// page is kept until every page has been read).
+    pub fn shrink_to_fit(&mut self) {
+        self.glyphs.shrink_to_fit();
+        self.styles.shrink_to_fit();
+        self.images.shrink_to_fit();
+        self.rules.shrink_to_fit();
+        self.boxes.shrink_to_fit();
+        self.links.shrink_to_fit();
+        self.rotated.shrink_to_fit();
+    }
+
     /// Interns a style and returns its index.
     pub fn style_id(&mut self, style: TextStyle) -> usize {
         if let Some(i) = self.styles.iter().position(|s| *s == style) {

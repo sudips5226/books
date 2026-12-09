@@ -1101,8 +1101,8 @@ below are from one Linux machine (4 cores):
 | edit a line and save | 0.03 s | 0.13 s | 106 MB |
 | find a word | 0.19 s | 2.0 s | 1 MB |
 | find a common word ("die") | 0.28 s | 3.1 s | 2 MB |
-| convert (flow) | 2.5 s | 24 s | 476 MB |
-| peak memory of the process | 151 MB | 791 MB | |
+| convert (flow) | 2.5 s | 24 s | 234 MB |
+| peak memory of the process | 135 MB | 552 MB | |
 
 Machines differ, so the check does not judge the times: it fails when a step
 grows from the book to the ten books more than 1.6 times as much as in
@@ -1128,9 +1128,34 @@ Measuring found what made long documents slow, each now fixed:
   longer rewritten.
 
 Conversion now takes time in proportion to the pages (it took 119 s for the
-ten books before). Of the peak memory about a quarter is PDFium's own
-caches and the rest the pages read and their layouts, which are all kept
-until the document is written.
+ten books before). See below for its memory.
+
+#### Memory when converting
+
+A conversion looks at the whole document before it writes anything
+(headers and footers repeated on many pages, headings, lists and footnotes
+that go on across pages, links between pages), so every page's layout is
+kept until the Word file is written. What else it held was cut: on the ten
+books a conversion allocated 476 MB (peak 475 MB of Rust memory, 791 MB for
+the process with the edits before it) and now allocates 234 MB (process
+peak 552 MB), in the same time:
+
+* Annotation colours and styles, and the font programs to embed, were read
+  by loading the whole file with lopdf (200 MB each time). They are now read
+  on demand like editing does: the page tree and annotations, and only the
+  font dictionaries with what they use.
+* A page's glyphs and pictures as read are let go as soon as its layout is
+  made, not once every layout is; their lists are trimmed to what they hold
+  while they wait.
+* A picture's bytes are shared by its copies (the page read, its layout, the
+  Word file's media) instead of being copied.
+* The text of the Word file (60 MB of XML on the ten books) is written into
+  the file as it is, not copied first.
+
+The files written are byte for byte what they were: conversions are
+reproducible (no hash map's order depends on the run), so outputs before and
+after a change can be compared, and `crates/core/tests/lazy.rs` converts
+fixtures read on demand and whole and compares the files.
 
 #### Reading on demand
 
@@ -1175,8 +1200,9 @@ the time aside). Setting `PDF2WORD_FULL_LOAD=1` loads every file whole, as
 before.
 
 Text edits, page details (text, notes, links, comments of one page) and the
-document's status read on demand. Work on the whole document still loads it
-whole: converting, compacting and shrinking, page operations (joining,
+document's status read on demand, as does conversion for what it reads with
+lopdf (annotation details, fonts to embed). Work on the whole document still
+loads it whole: compacting and shrinking, page operations (joining,
 splitting, rotating), signing and checking signatures, form fields, tagging
 for accessibility and the PDF/UA check, and lists over every page (all
 notes, all comments).

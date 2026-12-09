@@ -1102,6 +1102,13 @@ impl Partial {
     /// `marker` (how the mark is written) are looked at, and those in object
     /// streams.
     pub(crate) fn load_matching(&mut self, doc: &mut Document, marker: &[u8], test: impl Fn(&Dictionary) -> bool) {
+        for a in self.read_matching(marker, test) {
+            doc.objects.entry(a).or_insert_with(|| self.base.objects[&a].clone());
+        }
+    }
+
+    /// [`Self::load_matching`] into [`Self::base`] only; returns the objects read.
+    fn read_matching(&mut self, marker: &[u8], test: impl Fn(&Dictionary) -> bool) -> Vec<ObjectId> {
         let index = self.index.clone();
         let added = self.with_reader(|p, reader| {
             let mut found = Vec::new();
@@ -1115,10 +1122,57 @@ impl Partial {
             }
             p.load(reader, found)
         });
-        for a in added.unwrap_or_default() {
-            doc.objects.entry(a).or_insert_with(|| self.base.objects[&a].clone());
+        added.unwrap_or_default()
+    }
+}
+
+/// The objects of a file read one at a time as they are asked for, streams
+/// without their data, and its page tree: for looking through dictionaries
+/// (annotations) without loading the whole file.
+pub(crate) struct Heads {
+    partial: Partial,
+}
+
+impl Heads {
+    /// `None` when the file is to be loaded whole.
+    pub(crate) fn open(path: &Path, password: Option<&str>) -> Option<Heads> {
+        Some(Heads { partial: Partial::open(index(path, password)?, &[])? })
+    }
+
+    /// The page objects, in page order.
+    pub(crate) fn pages(&self) -> &[ObjectId] {
+        &self.partial.pages
+    }
+
+    /// Object `id` (a stream without its data), followed to what it refers
+    /// to if it is a reference, as lopdf's `get_object` does.
+    pub(crate) fn get(&mut self, id: ObjectId) -> Option<Object> {
+        let mut seen = HashSet::new();
+        let mut id = id;
+        loop {
+            let o = match self.partial.base.objects.get(&id) {
+                Some(o) => o.clone(),
+                None => self.partial.head(id)?,
+            };
+            match o {
+                // A loop of references: lopdf gives up too.
+                Object::Reference(next) if !seen.insert(next) => return None,
+                Object::Reference(next) => id = next,
+                o => return Some(o),
+            }
         }
     }
+}
+
+/// The dictionaries of `path` for which `test` holds, with all they use
+/// (stream data too), in a document that has nothing else but the page
+/// tree: for code that looks through all objects for one kind (fonts).
+/// Only objects whose bytes contain `marker` are looked at, and those in
+/// object streams. `None` when the file is to be loaded whole.
+pub(crate) fn load_matching(path: &Path, password: Option<&str>, marker: &[u8], test: impl Fn(&Dictionary) -> bool) -> Option<Document> {
+    let mut partial = Partial::open(index(path, password)?, &[])?;
+    partial.read_matching(marker, test);
+    Some(std::mem::take(&mut partial.base))
 }
 
 /// The index of `path`, kept for the next call while the file is unchanged.
