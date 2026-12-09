@@ -28,6 +28,8 @@ lopdf = { version = "0.47", default-features = false }
 whatlang = "0.16"
 hypher = "0.1"
 regex = "1"
+# Fast search of a file's bytes (marks of earlier edits).
+memchr = "2"
 spellbook = "0.4"
 # Digital signatures: keys and certificates from PKCS#12 files, RSA and ECDSA.
 p12-keystore = "0.4"

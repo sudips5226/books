@@ -1173,7 +1173,7 @@ pub fn auto_tag(input: &Path, password: Option<&str>, language: Option<&str>, ou
         s.plans.push(plan);
         page_tags.push((p, tags_here, links, form_streams));
     }
-    let mut doc = s.finish()?;
+    let (mut doc, _) = s.finish()?;
     report.links = build_tree(&mut doc, &page_tags)?;
     if let Some(l) = language.map(str::trim).filter(|l| !l.is_empty()) {
         doc.catalog_mut()?.set("Lang", text_string(l));

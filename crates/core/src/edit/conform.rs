@@ -21,7 +21,7 @@ pub struct DocumentStatus {
 
 /// Reads the status of a PDF.
 pub fn document_status(input: &Path, password: Option<&str>) -> anyhow::Result<DocumentStatus> {
-    let doc = super::shared_lopdf(input, password)?;
+    let doc = super::shared_lopdf(input, password, super::Scope::Document)?;
     Ok(status_of(&doc))
 }
 

@@ -29,6 +29,7 @@ mod flow;
 mod fontmatch;
 mod fonts;
 mod history;
+mod lazy;
 mod links;
 mod objects;
 mod quality;
@@ -41,6 +42,7 @@ mod sign;
 mod tags;
 mod typeset;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -60,6 +62,8 @@ pub use comments::{comment_summary, page_comments, CommentChange, CommentItem, C
 pub use compare::{compare_pdfs, mark_changes, Change, ChangeKind, Comparison, PageComparison};
 pub use conform::{document_status, DocumentStatus};
 pub use history::{History, Step};
+#[doc(hidden)]
+pub use lazy::read_all_for_test;
 pub use links::{page_links, LinkChange, LinkItem, LinkTarget};
 pub use quality::{check_edits, EditQuality, PageQuality};
 pub use trials::{edit_trials, EditTrial};
@@ -701,7 +705,7 @@ pub fn page_text(input: &Path, password: Option<&str>, page: usize, pdfium_path:
     // A scan whose lines were rewritten (visible text over it now) is
     // marked so by the edit.
     if !pt.scanned && pt.images.iter().any(|i| i.w * i.h > 0.5) {
-        pt.scanned = std::fs::read(input).ok().and_then(|b| load_lopdf(&b, password).ok()).is_some_and(|d| {
+        pt.scanned = shared_lopdf(input, password, Scope::Document).ok().is_some_and(|d| {
             d.get_pages().get(&(page as u32 + 1)).and_then(|id| d.get_dictionary(*id).ok()).is_some_and(|dict| dict.get(SCAN_MARK).ok().and_then(|o| o.as_bool().ok()) == Some(true))
         });
     }
@@ -973,9 +977,19 @@ fn apply_edits_once(input: &Path, password: Option<&str>, edits: &[TextEdit], ou
     let pdfium = crate::load_pdfium(pdfium_path)?;
     let bytes = std::fs::read(input).with_context(|| format!("could not read {}", input.display()))?;
     let pdoc = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
-    let prev = load_lopdf(&bytes, password)?;
-    let status = conform::status_of(&prev);
-    let mut s = Session::new(&pdoc, prev.clone())?;
+    // Only the pages edited are read (more if text flows on or fonts are learned).
+    let mut pages: Vec<usize> = edits.iter().map(|e| e.page()).collect();
+    for e in edits {
+        if let TextEdit::Story { frames, .. } = e {
+            pages.extend(frames.iter().map(|f| f.page));
+        }
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    let (doc, base) = open_lopdf(input, &bytes, password, &pages, true)?;
+    let status = conform::status_of(&doc);
+    let mut s = Session::new(&pdoc, doc)?;
+    s.base = base;
     s.pdfa1 = status.pdfa.as_deref().is_some_and(|p| p.starts_with("PDF/A-1"));
     // Stories become text in each of their boxes.
     let mut expanded = Vec::new();
@@ -1020,9 +1034,14 @@ fn apply_edits_once(input: &Path, password: Option<&str>, edits: &[TextEdit], ou
         notes.push(format!("The edited PDF keeps {p} conformance: new fonts are embedded, dates and metadata are updated together."));
     }
     let report = EditReport { notes };
-    let mut doc = s.finish()?;
+    let (mut doc, base) = s.finish()?;
+    let (prev, partial) = base.into_document().ok_or_else(|| anyhow!("the file as it was is not kept"))?;
     conform::touch(&mut doc);
-    save_incremental(bytes, prev, doc, output)?;
+    if partial {
+        save_appended(bytes, prev, doc, output)?;
+    } else {
+        save_incremental(bytes, prev, doc, output)?;
+    }
     drop(pdoc);
     pdfium.load_pdf_from_file(output, password).map_err(|e| anyhow!("the edited PDF could not be read back ({e})"))?;
     Ok(report)
@@ -1047,8 +1066,10 @@ pub fn check_glyphs(input: &Path, password: Option<&str>, page: usize, objects: 
     let pdfium = crate::load_pdfium(pdfium_path)?;
     let bytes = std::fs::read(input).with_context(|| format!("could not read {}", input.display()))?;
     let pdoc = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
-    let doc = load_lopdf(&bytes, password)?;
+    let (doc, base) = open_lopdf(input, &bytes, password, &[page], false)?;
+    drop(bytes);
     let mut s = Session::new(&pdoc, doc)?;
+    s.base = base;
     let ppage = s.pdoc.pages().get(page as PdfPageIndex)?;
     let a = analyse(&ppage)?;
     s.learn_page(page);
@@ -1416,11 +1437,55 @@ struct ParsedFile {
 
 static PARSED: std::sync::Mutex<Option<ParsedFile>> = std::sync::Mutex::new(None);
 
-/// The parsed file for reading only, kept for the next call while the file
-/// is unchanged: showing one page after another of a long document (its
-/// annotations, links, comments and status) parses it once, not four times
-/// a page.
-pub(crate) fn shared_lopdf(input: &Path, password: Option<&str>) -> anyhow::Result<std::sync::Arc<lopdf::Document>> {
+/// What a reading-only call needs of a document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// The catalog, the page tree and the page dictionaries.
+    Document,
+    /// That and one page (0-based) with everything it uses.
+    Page(usize),
+    /// Every object.
+    All,
+}
+
+/// Documents read in part lately (the same page is asked for several times
+/// when it is shown).
+static PARTS: std::sync::Mutex<Vec<PartRead>> = std::sync::Mutex::new(Vec::new());
+
+/// A document read in part: of which file, how far, and the objects.
+type PartRead = (std::sync::Arc<lazy::Index>, Scope, std::sync::Arc<lopdf::Document>);
+
+/// The file parsed for reading only, as far as `scope` needs: a page of a
+/// long document is read with what it uses, not the whole file. Kept for the
+/// next call while the file is unchanged.
+pub(crate) fn shared_lopdf(input: &Path, password: Option<&str>, scope: Scope) -> anyhow::Result<std::sync::Arc<lopdf::Document>> {
+    if scope != Scope::All {
+        if let Some(index) = lazy::index(input, password) {
+            let mut parts = PARTS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, _, d)) = parts.iter().find(|(i, s, _)| std::sync::Arc::ptr_eq(i, &index) && *s == scope) {
+                return Ok(d.clone());
+            }
+            let pages: Vec<usize> = match scope {
+                Scope::Page(p) => vec![p],
+                _ => Vec::new(),
+            };
+            if let Some(partial) = lazy::Partial::open(index.clone(), &pages) {
+                let doc = std::sync::Arc::new(partial.base);
+                parts.retain(|(i, _, _)| std::sync::Arc::ptr_eq(i, &index));
+                if parts.len() >= 4 {
+                    parts.remove(0);
+                }
+                parts.push((index, scope, doc.clone()));
+                return Ok(doc);
+            }
+        }
+    }
+    shared_whole(input, password)
+}
+
+/// The whole file parsed for reading only, kept for the next call while the
+/// file is unchanged.
+fn shared_whole(input: &Path, password: Option<&str>) -> anyhow::Result<std::sync::Arc<lopdf::Document>> {
     let meta = std::fs::metadata(input).with_context(|| format!("could not read {}", input.display()))?;
     let path = input.canonicalize().unwrap_or_else(|_| input.to_path_buf());
     let (len, modified) = (meta.len(), meta.modified().ok());
@@ -1476,6 +1541,23 @@ pub(crate) fn save_incremental(bytes: Vec<u8>, prev: lopdf::Document, mut doc: l
     Ok(())
 }
 
+/// Like [`save_incremental`] for a document read in part (`prev`: the
+/// objects read, as they were): it can only be saved as an update.
+fn save_appended(bytes: Vec<u8>, prev: lopdf::Document, doc: lopdf::Document, output: &Path) -> anyhow::Result<()> {
+    let changed: Vec<(ObjectId, Object)> = doc.objects.iter().filter(|(id, o)| prev.objects.get(id) != Some(o)).map(|(id, o)| (*id, o.clone())).collect();
+    let info = doc.trailer.get(b"Info").ok().filter(|i| prev.trailer.get(b"Info").ok() != Some(*i)).cloned();
+    let mut inc = lopdf::IncrementalDocument::create_from(bytes, prev);
+    for (id, o) in changed {
+        inc.new_document.set_object(id, o);
+    }
+    if let Some(info) = info {
+        inc.new_document.trailer.set("Info", info);
+    }
+    inc.new_document.max_id = inc.new_document.max_id.max(doc.max_id);
+    inc.save(output).with_context(|| format!("could not write {}", output.display()))?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Page analysis
 // ---------------------------------------------------------------------------
@@ -1507,8 +1589,10 @@ fn analyse(page: &PdfPage) -> anyhow::Result<Analysis> {
 /// a tagged PDF.
 fn tag_blocks(input: &Path, password: Option<&str>, pdoc: &PdfDocument, page: usize, a: &Analysis) -> anyhow::Result<Vec<Option<(ObjectId, String)>>> {
     let bytes = std::fs::read(input).with_context(|| format!("could not read {}", input.display()))?;
-    let doc = load_lopdf(&bytes, password)?;
+    let (doc, base) = open_lopdf(input, &bytes, password, &[page], false)?;
+    drop(bytes);
     let mut s = Session::new(pdoc, doc)?;
+    s.base = base;
     let mut plan = PagePlan { page, page_id: s.page_ids[page], containers: Vec::new() };
     let c = s.container(&mut plan, &a.po, &[])?;
     let cp = &plan.containers[c];
@@ -1861,6 +1945,42 @@ struct Session<'a, 'b> {
     pending_aps: Vec<annots::PendingAp>,
     /// Changes to the scanned pictures under edited scan lines.
     erase: Vec<ScanOp>,
+    /// The file's objects as they were, where pages are read on demand.
+    base: Base,
+    /// The fonts of pages `learn_for` looked at (so they are read once).
+    page_fonts: HashMap<usize, HashSet<fonts::FontKey>>,
+}
+
+/// The objects of the file being edited as they were before the edit.
+enum Base {
+    /// Not kept (nothing is saved).
+    None,
+    /// The whole file.
+    Whole(Box<lopdf::Document>),
+    /// What has been read of it: more pages are read when they are reached.
+    Partial(Box<lazy::Partial>),
+}
+
+impl Base {
+    /// The objects as they were (for an incremental save), and whether that is only part of the file.
+    fn into_document(self) -> Option<(lopdf::Document, bool)> {
+        match self {
+            Base::None => None,
+            Base::Whole(d) => Some((*d, false)),
+            Base::Partial(p) => Some((p.base, true)),
+        }
+    }
+}
+
+/// The document to edit pages `pages` (0-based) of, and the objects as they
+/// were: read on demand where the file allows it, whole otherwise (`keep`:
+/// whether a whole copy is kept for saving).
+fn open_lopdf(input: &Path, bytes: &[u8], password: Option<&str>, pages: &[usize], keep: bool) -> anyhow::Result<(lopdf::Document, Base)> {
+    if let Some(partial) = lazy::index(input, password).and_then(|i| lazy::Partial::open(i, pages)) {
+        return Ok((partial.base.clone(), Base::Partial(Box::new(partial))));
+    }
+    let doc = load_lopdf(bytes, password)?;
+    Ok(if keep { (doc.clone(), Base::Whole(Box::new(doc))) } else { (doc, Base::None) })
 }
 
 /// A change to the scanned pictures under an edited scan line: a quad
@@ -1898,42 +2018,100 @@ fn page_resources(doc: &lopdf::Document, page_id: ObjectId) -> Dictionary {
     Dictionary::new()
 }
 
-/// Whether a page draws with font `key`: its resources, or those of the
-/// forms it draws (to a few levels), name the font.
-fn uses_font(doc: &lopdf::Document, page_id: ObjectId, key: &fonts::FontKey) -> bool {
-    fn in_resources(doc: &lopdf::Document, res: &Dictionary, owner: ObjectId, key: &fonts::FontKey, depth: usize, seen: &mut HashSet<ObjectId>) -> bool {
-        if let Ok(fonts) = res.get(b"Font").map(|f| deref(doc, f)).and_then(|f| f.as_dict()) {
-            let found = fonts.iter().any(|(name, v)| match v {
-                Object::Reference(id) => key.1.is_empty() && *id == key.0,
-                _ => key.0 == owner && *name == key.1,
-            });
-            if found {
-                return true;
+/// Every font page `page_id` draws with: those its resources name, and
+/// those of the forms it draws (to a few levels). A font referred to is
+/// keyed by its object, one written out in a resource dictionary by the
+/// owner of that dictionary and its name there.
+fn fonts_used(doc: &lopdf::Document, page_id: ObjectId) -> HashSet<fonts::FontKey> {
+    fonts_used_in(page_id, &mut |id| doc.objects.get(&id).map(Cow::Borrowed))
+}
+
+/// An object found by number (in a document, or read from the file).
+type Look<'l, 'a> = &'l mut dyn FnMut(ObjectId) -> Option<Cow<'a, Object>>;
+
+/// lopdf's `dereference`: references followed (at most 128), `Err` with the
+/// object itself if one is missing.
+fn dereference_in<'a>(o: Cow<'a, Object>, look: Look<'_, 'a>) -> Result<Cow<'a, Object>, Cow<'a, Object>> {
+    let mut cur: Option<Cow<'a, Object>> = None;
+    let mut n = 0;
+    while let Object::Reference(r) = cur.as_deref().unwrap_or(&o) {
+        match look(*r) {
+            Some(x) => cur = Some(x),
+            None => return Err(o),
+        }
+        n += 1;
+        if n > 128 {
+            return Err(o);
+        }
+    }
+    Ok(cur.unwrap_or(o))
+}
+
+/// [`fonts::deref`] through `look`.
+fn deref_in<'a>(o: Cow<'a, Object>, look: Look<'_, 'a>) -> Cow<'a, Object> {
+    dereference_in(o, look).unwrap_or_else(|o| o)
+}
+
+/// lopdf's `get_object` through `look`.
+fn get_object_in<'a>(id: ObjectId, look: Look<'_, 'a>) -> Option<Cow<'a, Object>> {
+    let o = look(id)?;
+    dereference_in(o, look).ok()
+}
+
+/// [`fonts_used`] with objects found by `look`: in a document, or read
+/// from the file without what pages draw.
+fn fonts_used_in<'a>(page_id: ObjectId, look: Look<'_, 'a>) -> HashSet<fonts::FontKey> {
+    fn in_resources<'a>(res: &Dictionary, owner: ObjectId, depth: usize, seen: &mut HashSet<ObjectId>, out: &mut HashSet<fonts::FontKey>, look: Look<'_, 'a>) {
+        if let Ok(f) = res.get(b"Font") {
+            if let Ok(fonts) = deref_in(Cow::Owned(f.clone()), look).as_dict() {
+                for (name, v) in fonts.iter() {
+                    out.insert(match v {
+                        Object::Reference(id) => (*id, Vec::new()),
+                        _ => (owner, name.clone()),
+                    });
+                }
             }
         }
         if depth == 0 {
-            return false;
+            return;
         }
-        let Ok(x) = res.get(b"XObject").map(|o| deref(doc, o)).and_then(|o| o.as_dict()) else { return false };
+        let Ok(x) = res.get(b"XObject") else { return };
+        let x = deref_in(Cow::Owned(x.clone()), look);
+        let Ok(x) = x.as_dict() else { return };
         for v in x.iter().filter_map(|(_, v)| v.as_reference().ok()) {
             if !seen.insert(v) {
                 continue;
             }
-            let Ok(stream) = doc.get_object(v).and_then(|o| o.as_stream()) else { continue };
+            let Some(object) = get_object_in(v, look) else { continue };
+            let Ok(stream) = object.as_stream() else { continue };
             if stream.dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) != Some(b"Form".as_slice()) {
                 continue;
             }
             let inner = match stream.dict.get(b"Resources") {
-                Ok(r) => deref(doc, r).as_dict().cloned().unwrap_or_default(),
+                Ok(r) => deref_in(Cow::Owned(r.clone()), look).as_dict().cloned().unwrap_or_default(),
                 Err(_) => res.clone(),
             };
-            if in_resources(doc, &inner, v, key, depth - 1, seen) {
-                return true;
-            }
+            in_resources(&inner, v, depth - 1, seen, out, look);
         }
-        false
     }
-    in_resources(doc, &page_resources(doc, page_id), page_id, key, 4, &mut HashSet::new())
+    // The page's resources, or those it inherits (as `page_resources`).
+    let mut res = Dictionary::new();
+    let mut id = page_id;
+    for _ in 0..64 {
+        let Some(object) = get_object_in(id, look) else { break };
+        let Ok(d) = object.as_dict() else { break };
+        if let Ok(r) = d.get(b"Resources") {
+            res = deref_in(Cow::Owned(r.clone()), look).as_dict().cloned().unwrap_or_default();
+            break;
+        }
+        match d.get(b"Parent").and_then(|o| o.as_reference()) {
+            Ok(p) => id = p,
+            Err(_) => break,
+        }
+    }
+    let mut out = HashSet::new();
+    in_resources(&res, page_id, 4, &mut HashSet::new(), &mut out, look);
+    out
 }
 
 /// Names of the XObjects of a subtype ("Form", "Image") in a resource dictionary.
@@ -1965,7 +2143,14 @@ impl<'a, 'b> Session<'a, 'b> {
         if page_ids.len() != pdoc.pages().len() as usize {
             bail!("this PDF cannot be edited (its page tree is damaged)");
         }
-        Ok(Session { pdoc, doc, page_ids, ctx: Ctx::new(), plans: Vec::new(), learning: false, carry: None, pdfa1: false, pending_aps: Vec::new(), erase: Vec::new() })
+        Ok(Session { pdoc, doc, page_ids, ctx: Ctx::new(), plans: Vec::new(), learning: false, carry: None, pdfa1: false, pending_aps: Vec::new(), erase: Vec::new(), base: Base::None, page_fonts: HashMap::new() })
+    }
+
+    /// Reads page `page` (and what it uses) if it has not been read yet.
+    fn ensure(&mut self, page: usize) {
+        if let Base::Partial(p) = &mut self.base {
+            p.ensure_page(&mut self.doc, page);
+        }
     }
 
     /// Builds (or finds) the plan for content stream `path` of a page.
@@ -2077,14 +2262,40 @@ impl<'a, 'b> Session<'a, 'b> {
             if !missing(self) {
                 break;
             }
-            if self.ctx.learned_pages.contains(&page) || !uses_font(&self.doc, self.page_ids[page], meta_key) {
+            if self.ctx.learned_pages.contains(&page) {
                 continue;
             }
+            if !self.page_fonts.contains_key(&page) {
+                // Read on demand, only the page's resources are looked at
+                // (not what it draws).
+                let id = self.page_ids[page];
+                let used = match &mut self.base {
+                    Base::Partial(p) => {
+                        let doc = &self.doc;
+                        fonts_used_in(id, &mut |o| doc.objects.get(&o).map(Cow::Borrowed).or_else(|| p.head(o).map(Cow::Owned)))
+                    }
+                    _ => fonts_used(&self.doc, id),
+                };
+                self.page_fonts.insert(page, used);
+            }
+            if !self.page_fonts[&page].contains(meta_key) {
+                continue;
+            }
+            // A page read only to learn from is forgotten again, so a long
+            // document is not read whole for a font on every page.
+            let added = match &mut self.base {
+                Base::Partial(p) => p.ensure_page(&mut self.doc, page),
+                _ => Vec::new(),
+            };
             self.learn_page(page);
+            if let (Base::Partial(p), false) = (&mut self.base, added.is_empty()) {
+                p.forget(&mut self.doc, page, &added);
+            }
         }
     }
 
     fn edit_page(&mut self, page: usize, edits: &[&TextEdit]) -> anyhow::Result<()> {
+        self.ensure(page);
         let ppage = self.pdoc.pages().get(page as PdfPageIndex)?;
         let a = analyse(&ppage)?;
         self.learn_page(page);
@@ -4141,7 +4352,14 @@ impl<'a, 'b> Session<'a, 'b> {
     }
 
     /// Embeds fonts, writes the new content streams, and returns the document.
-    fn finish(mut self) -> anyhow::Result<lopdf::Document> {
+    fn finish(mut self) -> anyhow::Result<(lopdf::Document, Base)> {
+        // Fonts embedded by earlier edits are extended, not embedded again:
+        // they are found among all the file's objects.
+        if self.ctx.fallbacks.iter().any(|f| !f.glyphs.is_empty()) {
+            if let Base::Partial(p) = &mut self.base {
+                p.load_matching(&mut self.doc, b"/P2WFont", |d| d.has(b"P2WFont"));
+            }
+        }
         for i in 0..self.ctx.fallbacks.len() {
             if self.ctx.fallbacks[i].glyphs.is_empty() {
                 continue;
@@ -4224,7 +4442,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 }
             }
         }
-        Ok(self.doc)
+        Ok((self.doc, self.base))
     }
 
     fn font_name(&self, cp: &mut CPlan, f: &RunFont) -> anyhow::Result<Vec<u8>> {
