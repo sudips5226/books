@@ -97,7 +97,7 @@ are left out:
 * `crates/cli`: `pdf2word` command-line front-end
 * `crates/gui`: Qt Quick application (`src/converter.rs` QObject bridge + `qml/Main.qml`)
 * `tools/`: `fetch-pdfium.sh` (prebuilt PDFium download), `make_test_pdfs.py` and `math-fixture.tex`
-  (sample documents), `eval.py` (quality harness), `gen_metrics.py` (built-in font metrics), `make_icons.py` (application icon)
+  (sample documents), `eval.py` (quality harness), `bench.py` (speed on large files, with `crates/core/examples/bench.rs`), `gen_metrics.py` (built-in font metrics), `make_icons.py` (application icon)
 * `packaging/`: icons, Windows resource and Inno Setup script, macOS `Info.plist`, Linux `.desktop`
 
 ## Downloads
@@ -286,6 +286,8 @@ whole words, as a regular expression, or only in bold, italic, a font or a
 size) to tick before replacing, and can give the replacement its own look
 (bold, italic, underlined, coloured); **Check spelling** lists the words the
 installed Hunspell dictionaries do not know, each with suggestions to click.
+On a long document the matches show up while the search goes on, with the
+page it has reached; **Stop** ends it and keeps the matches found so far.
 While you type, in a line or a paragraph, unknown words get a wavy red
 underline: right-click one for suggestions (a swapped pair of letters, as in
 "teh", comes first), to ignore it for the session or to add it to your
@@ -969,8 +971,8 @@ python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pill
 python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
 ```
 
-Twenty-five scenes open a fixture in the app off screen, run one of its demos
-(opening a PDF, the detected structure of a page of equations and of a page of review marks, a LaTeX paper converted with its Type 1 fonts embedded, a small book converted with headers that follow its chapters, a report converted to an e-book, a folder watched with its PDFs converted in the jobs list, Hebrew and Arabic lists found, a paragraph of vertical Japanese rewritten down its columns, editing a line, find and replace, a paragraph flowing around
+Twenty-six scenes open a fixture in the app off screen, run one of its demos
+(opening a PDF, the detected structure of a page of equations and of a page of review marks, a LaTeX paper converted with its Type 1 fonts embedded, a small book converted with headers that follow its chapters, a report converted to an e-book, a folder watched with its PDFs converted in the jobs list, Hebrew and Arabic lists found, a paragraph of vertical Japanese rewritten down its columns, editing a line, find and replace, a search through a book stopped part way, a paragraph flowing around
 a table on to the next page, comments, headers and a
 watermark, a shape, the accessibility panel, a file made PDF/UA-1, form fields placed, a file made smaller, a file signed, comparing, a scan made
 searchable and searched, a line of a scan rewritten, words of a scan
@@ -1070,6 +1072,54 @@ the word before them. Measuring found one bug: PDFium gave the 1-bit picture
 back two pixels smaller than it is stored, so writing the edited picture
 resampled the whole page and the edit scored 0. Edits now work on the stored
 picture.
+
+### Speed
+
+```sh
+cargo build --release -p pdf2word-core --example bench
+python3 tools/bench.py run        # eval/report/bench.json
+python3 tools/bench.py compare eval/report/bench.json eval/bench-baseline.json
+```
+
+`bench.py run` times the steps of `crates/core/examples/bench.rs` on
+geotopo-book (117 pages, 5 MB, from the corpus) and on the same book joined
+ten times (1,170 pages, 55 MB). The times below are from one Linux machine
+(4 cores):
+
+| step | book | ten books |
+|---|---|---|
+| open a page for editing (text, notes, links, comments, status) | 0.05 s | 0.16 s |
+| turn to the next page | 0.03 s | 0.02 s |
+| edit a line and save | 0.06 s | 0.30 s |
+| find a word | 0.23 s | 3.1 s |
+| find a common word ("die") | 0.34 s | 5.3 s |
+| convert (flow) | 2.9 s | 31 s |
+| peak memory | 157 MB | 911 MB |
+
+Machines differ, so the check does not judge the times: it fails when a step
+grows from the book to the ten books more than 1.6 times as much as in
+`eval/bench-baseline.json` (a page that reads the whole document again, say).
+Measuring found what made long documents slow, each now fixed:
+
+* Every page the editor opened read the whole file again with lopdf for its
+  notes, links, comments and status; the parsed file is now kept while it
+  does not change (its length and time stamp are checked).
+* Editing a line learned the codes of its font from every page; now only
+  from pages that use the font, and none it has already read (15 s → 0.3 s
+  on the ten books).
+* Search analysed the layout of every page; a page whose plain text cannot
+  hold the word is now skipped.
+* PDFium's characters were looked up object by object, each lookup going
+  through all the characters of the page; they are now grouped once.
+* Decoding a picture made pdfium-render rewrite the page's content, which
+  cost more the longer the document and cropped some figures (geotopo-book
+  scores 0.86 instead of 0.79 since); pages that are only read are no
+  longer rewritten.
+
+Conversion now takes time in proportion to the pages (it took 119 s for the
+ten books before). Of the peak memory about a quarter is PDFium's own
+caches and the rest the pages read and their layouts, which are all kept
+until the document is written.
 
 ## Limitations
 

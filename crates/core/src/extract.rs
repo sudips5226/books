@@ -261,6 +261,15 @@ fn is_garbage(ch: char) -> bool {
 }
 
 /// Extracts the content of a page.
+/// A page that is only read. Decoding a picture with its mask moves the
+/// picture for a moment, and pdfium-render then has the page's content
+/// rewritten (twice) unless told not to: that took a second a picture in a
+/// book of a thousand pages, the time growing with the document.
+pub fn read_only(mut page: PdfPage<'_>) -> PdfPage<'_> {
+    page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
+    page
+}
+
 pub fn extract_page(
     document: &PdfDocument,
     page: &PdfPage,

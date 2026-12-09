@@ -422,7 +422,7 @@ pub fn convert(
                 bail!("conversion cancelled");
             }
             progress(Progress::PageStarted { page: index + 1, done, total: selection.len() });
-            let page = document.pages().get(index as PdfPageIndex)?;
+            let page = extract::read_only(document.pages().get(index as PdfPageIndex)?);
             let (mut raw, stats) = extract::extract_page(&document, &page, index, &extract_opts).with_context(|| format!("page {}", index + 1))?;
 
             // A scanned page with an invisible OCR text layer: drop the scan image, keep the text.
@@ -862,7 +862,7 @@ fn with_annotation_details(opts: &extract::ExtractOptions, input: &Path, passwor
 pub fn page_structure(input: &Path, password: Option<&str>, page: usize, pdfium_path: Option<&Path>) -> anyhow::Result<Vec<StructureBox>> {
     let pdfium = load_pdfium(pdfium_path)?;
     let document = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
-    let p = document.pages().get(page as PdfPageIndex)?;
+    let p = extract::read_only(document.pages().get(page as PdfPageIndex)?);
     let opts = ConvertOptions::default();
     let (raw, _) = extract::extract_page(&document, &p, page, &with_annotation_details(&opts.extract, input, password))?;
     let mut layouts = vec![layout::analyse_page(&raw, &opts.layout)];

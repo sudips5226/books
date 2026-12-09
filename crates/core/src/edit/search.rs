@@ -56,6 +56,12 @@ impl StyleFilter {
     }
 }
 
+/// The letters and digits of `text`, case folded as [`super::find_in`]
+/// folds them.
+fn skeleton(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).map(|c| c.to_lowercase().next().unwrap_or(c)).collect()
+}
+
 /// A compiled query.
 pub(crate) enum Finder {
     Literal(String, FindOptions),
@@ -75,6 +81,21 @@ impl Finder {
         let pattern = if opts.whole_word { format!(r"\b(?:{query})\b") } else { query.to_string() };
         let re = regex::RegexBuilder::new(&pattern).case_insensitive(!opts.match_case).build().map_err(|e| anyhow!("invalid regular expression: {e}"))?;
         Ok(Finder::Regex(re))
+    }
+
+    /// Whether a page whose plain text (as PDFium reads it) is `page_text`
+    /// can hold a match, so that pages that cannot are not analysed. Only
+    /// letters and digits are compared, case folded, so text the analysis
+    /// joins differently (lines, hyphens, spaces) is still found; queries
+    /// in Arabic script, whose letters the analysis may reorder, and
+    /// regular expressions always say yes.
+    pub fn may_match(&self, page_text: &str) -> bool {
+        let Finder::Literal(q, _) = self else { return true };
+        let key = skeleton(q);
+        if key.is_empty() || key.chars().any(|c| matches!(c as u32, 0x600..=0x6ff | 0x750..=0x77f | 0x8a0..=0x8ff | 0xfb50..=0xfdff | 0xfe70..=0xfeff)) {
+            return true;
+        }
+        skeleton(page_text).contains(&key)
     }
 
     /// Matches in `text`: char offsets and, for regular expressions, the
@@ -594,6 +615,17 @@ mod tests {
         assert_eq!(expand("${2}x$$", &g), "05x$");
         assert_eq!(expand("$9", &g), "");
         assert_eq!(expand("$1", &[]), "$1");
+    }
+
+    #[test]
+    fn pages_are_skipped_only_when_they_cannot_match() {
+        let f = Finder::new("Geo-metrie", FindOptions::default()).unwrap();
+        assert!(f.may_match("Die GEOME-\ntrie und Topologie"));
+        assert!(!f.may_match("Die Topologie"));
+        // Regular expressions and Arabic are always looked at.
+        assert!(Finder::new("G.o", FindOptions { regex: true, ..Default::default() }).unwrap().may_match("xyz"));
+        assert!(Finder::new("للانتقال", FindOptions::default()).unwrap().may_match("abc"));
+        assert!(Finder::new("", FindOptions::default()).unwrap().may_match("abc"));
     }
 
     #[test]

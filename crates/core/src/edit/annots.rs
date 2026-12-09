@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-use anyhow::{anyhow, bail, Context};
+use anyhow::{anyhow, bail};
 use lopdf::content::Content;
 use lopdf::{Dictionary, Object, ObjectId, Stream, StringFormat};
 
@@ -353,8 +353,7 @@ pub(crate) fn items_of(doc: &lopdf::Document, page: usize, page_id: ObjectId) ->
 /// The text of the annotations and form fields of a page (0-based), or of
 /// every page.
 pub fn annotation_texts(input: &Path, password: Option<&str>, page: Option<usize>) -> anyhow::Result<Vec<AnnotItem>> {
-    let bytes = std::fs::read(input).with_context(|| format!("could not read {}", input.display()))?;
-    let doc = super::load_lopdf(&bytes, password)?;
+    let doc = super::shared_lopdf(input, password)?;
     let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
     let mut out = Vec::new();
     for (i, id) in pages.iter().enumerate() {

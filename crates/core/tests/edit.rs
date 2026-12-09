@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use lopdf::{dictionary, Document, Object, Stream};
 use pdf2word_core::edit::{
-    annotation_texts, apply_edits, check_edits, compact, find_replace, find_text, find_text_with, replace_matches_styled, spell_check, StyleFilter, outlined_text, page_text, replace_matches, text_items, Align, FindOptions, ImageChange, NewTextStyle, ParagraphFormat,
+    annotation_texts, apply_edits, check_edits, compact, find_replace, find_text, find_text_progress, find_text_with, replace_matches_styled, spell_check, StyleFilter, outlined_text, page_text, replace_matches, text_items, Align, FindOptions, ImageChange, NewTextStyle, ParagraphFormat,
     AnnotKind, Script, StyleChange, StyledSpan, TextEdit, TextItem,
 };
 
@@ -1670,6 +1670,34 @@ fn two_font_pdf(name: &str, content: &str) -> PathBuf {
     res.get_mut(b"Font").unwrap().as_dict_mut().unwrap().set("F2", bold);
     doc.save(&path).unwrap();
     path
+}
+
+#[test]
+fn long_searches_report_progress_and_can_be_stopped() {
+    if !pdfium_available() {
+        return;
+    }
+    let page = two_font_pdf("find-progress-page.pdf", "BT /F1 12 Tf 72 700 Td (A word on every page.) Tj ET");
+    let input = tmp("find-progress.pdf");
+    let copies: Vec<_> = (0..5).map(|_| (page.clone(), None)).collect();
+    pdf2word_core::pages::merge(&copies, &input).unwrap();
+    let mut seen = Vec::new();
+    let found = find_text_progress(&input, None, "word", FindOptions::default(), &StyleFilter::default(), None, None, &mut |done, total, so_far| {
+        seen.push((done, total, so_far.len()))
+    })
+    .unwrap();
+    assert_eq!(found.len(), 5);
+    assert_eq!(seen, vec![(1, 5, 1), (2, 5, 2), (3, 5, 3), (4, 5, 4), (5, 5, 5)]);
+
+    // Stopped after the second page: the matches so far are kept.
+    let cancel = pdf2word_core::CancelToken::new();
+    let found = find_text_progress(&input, None, "word", FindOptions::default(), &StyleFilter::default(), None, Some(&cancel), &mut |done, _, _| {
+        if done == 2 {
+            cancel.cancel()
+        }
+    })
+    .unwrap();
+    assert_eq!(found.len(), 2);
 }
 
 #[test]

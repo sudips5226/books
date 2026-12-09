@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use anyhow::{anyhow, bail, Context};
+use anyhow::{anyhow, bail};
 use lopdf::{dictionary, Dictionary, Object, ObjectId, Stream};
 
 use super::annots::{decode_text, text_string};
@@ -162,8 +162,7 @@ fn color_of(doc: &lopdf::Document, d: &Dictionary) -> Option<[u8; 3]> {
 
 /// The comments of a page (from 0), or of every page.
 pub fn page_comments(input: &Path, password: Option<&str>, page: Option<usize>) -> anyhow::Result<Vec<CommentItem>> {
-    let bytes = std::fs::read(input).with_context(|| format!("could not read {}", input.display()))?;
-    let doc = super::load_lopdf(&bytes, password)?;
+    let doc = super::shared_lopdf(input, password)?;
     let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
     if let Some(p) = page {
         if p >= pages.len() {

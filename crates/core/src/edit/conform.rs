@@ -4,7 +4,6 @@
 
 use std::path::Path;
 
-use anyhow::Context;
 use lopdf::{Object, Stream};
 
 use super::fonts::deref;
@@ -22,8 +21,7 @@ pub struct DocumentStatus {
 
 /// Reads the status of a PDF.
 pub fn document_status(input: &Path, password: Option<&str>) -> anyhow::Result<DocumentStatus> {
-    let bytes = std::fs::read(input).with_context(|| format!("could not read {}", input.display()))?;
-    let doc = super::load_lopdf(&bytes, password)?;
+    let doc = super::shared_lopdf(input, password)?;
     Ok(status_of(&doc))
 }
 

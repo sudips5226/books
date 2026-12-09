@@ -42,7 +42,7 @@ mod tags;
 mod typeset;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context};
 use lopdf::{Dictionary, Object, ObjectId, Stream};
@@ -1103,6 +1103,23 @@ pub fn find_text(input: &Path, password: Option<&str>, query: &str, opts: FindOp
 /// Finds `query` in text that looks like `style` (font, bold, italic, size,
 /// colour). With an empty query, finds all text of that look.
 pub fn find_text_with(input: &Path, password: Option<&str>, query: &str, opts: FindOptions, style: &StyleFilter, pdfium_path: Option<&Path>) -> anyhow::Result<Vec<Match>> {
+    find_text_progress(input, password, query, opts, style, pdfium_path, None, &mut |_, _, _| {})
+}
+
+/// Like [`find_text_with`], for long documents: `progress` is told after each
+/// page how many pages are done, of how many, and the matches so far; when
+/// `cancel` is set the search stops and returns the matches found until then.
+#[allow(clippy::too_many_arguments)]
+pub fn find_text_progress(
+    input: &Path,
+    password: Option<&str>,
+    query: &str,
+    opts: FindOptions,
+    style: &StyleFilter,
+    pdfium_path: Option<&Path>,
+    cancel: Option<&crate::CancelToken>,
+    progress: &mut dyn FnMut(usize, usize, &[Match]),
+) -> anyhow::Result<Vec<Match>> {
     if query.is_empty() && style.is_empty() {
         return Ok(Vec::new());
     }
@@ -1110,7 +1127,19 @@ pub fn find_text_with(input: &Path, password: Option<&str>, query: &str, opts: F
     let pdfium = crate::load_pdfium(pdfium_path)?;
     let document = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
     let mut out = Vec::new();
+    let total = document.pages().len() as usize;
     for (page, p) in document.pages().iter().enumerate() {
+        if page > 0 {
+            progress(page, total, &out);
+        }
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Ok(out);
+        }
+        // The page's plain text first: most pages of a long document are
+        // ruled out without analysing them.
+        if !p.text().map(|t| finder.may_match(&t.all())).unwrap_or(true) {
+            continue;
+        }
         let a = analyse(&p)?;
         for (pi, para) in a.paras.iter().enumerate() {
             let styles = (!style.is_empty()).then(|| search::char_styles(&a, &para.src, style));
@@ -1140,6 +1169,7 @@ pub fn find_text_with(input: &Path, password: Option<&str>, query: &str, opts: F
             }
         }
     }
+    progress(total, total, &out);
     Ok(out)
 }
 
@@ -1372,6 +1402,40 @@ fn find_in(text: &str, query: &str, opts: FindOptions) -> Vec<(usize, usize)> {
         i += 1;
     }
     out
+}
+
+/// The last file parsed by [`shared_lopdf`], with what identifies its
+/// contents.
+struct ParsedFile {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    password: Option<String>,
+    doc: std::sync::Arc<lopdf::Document>,
+}
+
+static PARSED: std::sync::Mutex<Option<ParsedFile>> = std::sync::Mutex::new(None);
+
+/// The parsed file for reading only, kept for the next call while the file
+/// is unchanged: showing one page after another of a long document (its
+/// annotations, links, comments and status) parses it once, not four times
+/// a page.
+pub(crate) fn shared_lopdf(input: &Path, password: Option<&str>) -> anyhow::Result<std::sync::Arc<lopdf::Document>> {
+    let meta = std::fs::metadata(input).with_context(|| format!("could not read {}", input.display()))?;
+    let path = input.canonicalize().unwrap_or_else(|_| input.to_path_buf());
+    let (len, modified) = (meta.len(), meta.modified().ok());
+    let password = password.filter(|p| !p.is_empty()).map(str::to_string);
+    let same = |c: &ParsedFile| c.path == path && c.len == len && c.modified == modified && c.password == password && modified.is_some();
+    if let Some(c) = PARSED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|c| same(c)) {
+        return Ok(c.doc.clone());
+    }
+    let bytes = std::fs::read(input).with_context(|| format!("could not read {}", input.display()))?;
+    let doc = std::sync::Arc::new(load_lopdf(&bytes, password.as_deref())?);
+    // Changed while it was read: not kept.
+    if std::fs::metadata(input).ok().and_then(|m| m.modified().ok()) == modified && bytes.len() as u64 == len {
+        *PARSED.lock().unwrap_or_else(|e| e.into_inner()) = Some(ParsedFile { path, len, modified, password, doc: doc.clone() });
+    }
+    Ok(doc)
 }
 
 pub(crate) fn load_lopdf(bytes: &[u8], password: Option<&str>) -> anyhow::Result<lopdf::Document> {
@@ -1834,6 +1898,44 @@ fn page_resources(doc: &lopdf::Document, page_id: ObjectId) -> Dictionary {
     Dictionary::new()
 }
 
+/// Whether a page draws with font `key`: its resources, or those of the
+/// forms it draws (to a few levels), name the font.
+fn uses_font(doc: &lopdf::Document, page_id: ObjectId, key: &fonts::FontKey) -> bool {
+    fn in_resources(doc: &lopdf::Document, res: &Dictionary, owner: ObjectId, key: &fonts::FontKey, depth: usize, seen: &mut HashSet<ObjectId>) -> bool {
+        if let Ok(fonts) = res.get(b"Font").map(|f| deref(doc, f)).and_then(|f| f.as_dict()) {
+            let found = fonts.iter().any(|(name, v)| match v {
+                Object::Reference(id) => key.1.is_empty() && *id == key.0,
+                _ => key.0 == owner && *name == key.1,
+            });
+            if found {
+                return true;
+            }
+        }
+        if depth == 0 {
+            return false;
+        }
+        let Ok(x) = res.get(b"XObject").map(|o| deref(doc, o)).and_then(|o| o.as_dict()) else { return false };
+        for v in x.iter().filter_map(|(_, v)| v.as_reference().ok()) {
+            if !seen.insert(v) {
+                continue;
+            }
+            let Ok(stream) = doc.get_object(v).and_then(|o| o.as_stream()) else { continue };
+            if stream.dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) != Some(b"Form".as_slice()) {
+                continue;
+            }
+            let inner = match stream.dict.get(b"Resources") {
+                Ok(r) => deref(doc, r).as_dict().cloned().unwrap_or_default(),
+                Err(_) => res.clone(),
+            };
+            if in_resources(doc, &inner, v, key, depth - 1, seen) {
+                return true;
+            }
+        }
+        false
+    }
+    in_resources(doc, &page_resources(doc, page_id), page_id, key, 4, &mut HashSet::new())
+}
+
 /// Names of the XObjects of a subtype ("Form", "Image") in a resource dictionary.
 fn xobject_names(doc: &lopdf::Document, res: &Dictionary, subtype: &[u8]) -> HashSet<Vec<u8>> {
     let mut out = HashSet::new();
@@ -1966,12 +2068,17 @@ impl<'a, 'b> Session<'a, 'b> {
     }
 
     /// Learns from other pages until `meta`'s font is known to have all of `text`.
+    /// Only pages that use the font are read (a long document is not read
+    /// page by page for a font found on a few of them).
     fn learn_for(&mut self, meta_key: &fonts::FontKey, text: &str) {
         let chars: HashSet<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+        let missing = |s: &Self| chars.iter().any(|c| !s.ctx.learned.get(meta_key).is_some_and(|l| l.codes.contains_key(c)));
         for page in 0..self.page_ids.len() {
-            let missing = chars.iter().any(|c| !self.ctx.learned.get(meta_key).is_some_and(|l| l.codes.contains_key(c)));
-            if !missing {
+            if !missing(self) {
                 break;
+            }
+            if self.ctx.learned_pages.contains(&page) || !uses_font(&self.doc, self.page_ids[page], meta_key) {
+                continue;
             }
             self.learn_page(page);
         }
@@ -2934,7 +3041,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 }
             }
         }
-        let p = self.pdoc.pages().get(page as PdfPageIndex)?;
+        let p = crate::extract::read_only(self.pdoc.pages().get(page as PdfPageIndex)?);
         let obj = p.objects().get(path[0] as PdfPageObjectIndex)?;
         let img = find(self.pdoc, &obj, &path[1..])?;
         // Transparent pixels are paper.

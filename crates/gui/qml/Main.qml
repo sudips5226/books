@@ -2024,7 +2024,14 @@ ApplicationWindow {
             spacing: 8
             RowLayout {
                 TextField { id: findField; Layout.fillWidth: true; placeholderText: "Find"; onAccepted: findDialog.search() }
-                Button { text: "Find"; enabled: !conv.findBusy && (findField.text.length > 0 || findDialog.hasFilter()); onClicked: findDialog.search() }
+                Button { text: "Find"; visible: !conv.findBusy; enabled: findField.text.length > 0 || findDialog.hasFilter(); onClicked: findDialog.search() }
+                Button {
+                    text: "Stop"
+                    visible: conv.findBusy
+                    onClicked: conv.stopFind()
+                    ToolTip.text: "Stop searching and keep the matches found so far"
+                    ToolTip.visible: hovered
+                }
                 Button {
                     text: "Check spelling"
                     enabled: !conv.findBusy
@@ -2067,7 +2074,9 @@ ApplicationWindow {
                 BusyIndicator { running: conv.findBusy; visible: running; implicitHeight: 24; implicitWidth: 24 }
                 Label {
                     color: window.subtle
-                    text: findDialog.results.length === 0 ? "" : findDialog.results.length + (findDialog.results.length === 1 ? " match" : " matches")
+                    // While a long document is searched: the page reached and the matches so far.
+                    text: conv.findBusy && conv.status.startsWith("Searching") ? conv.status.replace("Searching… ", "")
+                          : findDialog.results.length === 0 ? "" : findDialog.results.length + (findDialog.results.length === 1 ? " match" : " matches")
                 }
             }
             ListView {
@@ -5149,7 +5158,8 @@ ApplicationWindow {
         onTriggered: editor.apply(-1)
     }
     readonly property bool ocrDemo: conv.editDemo === "ocr"
-    readonly property bool findDemo: conv.editDemo.startsWith("find:")
+    // "findstop:N:word" searches for the word and stops after N pages, as Stop would.
+    readonly property bool findDemo: conv.editDemo.startsWith("find:") || conv.editDemo.startsWith("findstop:")
     readonly property bool pageDemo: conv.editDemo.startsWith("page:")
     // "box:text" adds a text box; "narrow:" narrows the longest paragraph by its handle.
     readonly property bool boxDemo: conv.editDemo.startsWith("box:")
@@ -5777,7 +5787,7 @@ ApplicationWindow {
         interval: 8000
         onTriggered: jobsPopup.open()
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "pdfua" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit|sign|flow|vertical):/.test(conv.editDemo) || conv.editDemo === "fields" || conv.editDemo === "shrink" || conv.editDemo === "structure" || conv.editDemo === "jobs"
+    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "pdfua" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|findstop|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit|sign|flow|vertical):/.test(conv.editDemo) || conv.editDemo === "fields" || conv.editDemo === "shrink" || conv.editDemo === "structure" || conv.editDemo === "jobs"
     Timer {
         running: window.richDemo
         interval: 4000
@@ -5840,7 +5850,7 @@ ApplicationWindow {
         interval: 3500
         onTriggered: {
             findDialog.open()
-            findField.text = conv.editDemo.substring(5)
+            findField.text = conv.editDemo.startsWith("find:") ? conv.editDemo.substring(5) : conv.editDemo.replace(/^findstop:\d+:/, "")
             findDialog.search()
         }
     }

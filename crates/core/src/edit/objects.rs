@@ -1,6 +1,8 @@
 //! Text as PDFium sees it: objects (also inside form XObjects), runs, lines
 //! and paragraphs.
 
+use std::collections::HashMap;
+
 use pdfium_render::prelude::*;
 
 use super::content::{apply, mul, Mat, IDENTITY};
@@ -134,13 +136,74 @@ fn pdf_mat(m: &PdfMatrix) -> Mat {
     [m.a() as f64, m.b() as f64, m.c() as f64, m.d() as f64, m.e() as f64, m.f() as f64]
 }
 
+/// A text object's matrix, as bits: what ties a character of the page's
+/// text to its text object.
+type MatrixKey = [u32; 6];
+
+fn matrix_key(m: &PdfMatrix) -> MatrixKey {
+    [m.a().to_bits(), m.b().to_bits(), m.c().to_bits(), m.d().to_bits(), m.e().to_bits(), m.f().to_bits()]
+}
+
+/// The characters of a page grouped by their text object, read in one pass.
+/// (Asking PDFium for one object's characters goes through all the
+/// characters of the page, which made reading a page of long text slow:
+/// each of its hundreds of objects went through its thousands of
+/// characters.) Objects are told apart by their matrix; objects that share
+/// one are left to the slow way.
+struct CharsByObject<'a> {
+    chars: HashMap<MatrixKey, Vec<PdfPageTextChar<'a>>>,
+    objects: HashMap<MatrixKey, usize>,
+}
+
+impl<'a> CharsByObject<'a> {
+    fn new(page: &PdfPage, tp: &'a PdfPageText<'a>) -> Self {
+        fn count(object: &PdfPageObject, depth: usize, objects: &mut HashMap<MatrixKey, usize>) {
+            match object {
+                PdfPageObject::Text(t) => {
+                    if let Ok(m) = t.matrix() {
+                        *objects.entry(matrix_key(&m)).or_default() += 1;
+                    }
+                }
+                PdfPageObject::XObjectForm(f) if depth < 4 => {
+                    for child in f.iter() {
+                        count(&child, depth + 1, objects);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut objects = HashMap::new();
+        for object in page.objects().iter() {
+            count(&object, 0, &mut objects);
+        }
+        let mut chars: HashMap<MatrixKey, Vec<PdfPageTextChar<'a>>> = HashMap::new();
+        let all = tp.chars();
+        for i in 0..all.len() {
+            let Ok(ch) = all.get(i) else { continue };
+            let Some(key) = ch.text_object().ok().and_then(|o| o.matrix().ok()).map(|m| matrix_key(&m)) else { continue };
+            chars.entry(key).or_default().push(ch);
+        }
+        CharsByObject { chars, objects }
+    }
+
+    /// The characters of text object `t`, in the page's order.
+    fn take(&mut self, tp: &'a PdfPageText<'a>, t: &PdfPageTextObject, m: &PdfMatrix) -> Vec<PdfPageTextChar<'a>> {
+        let key = matrix_key(m);
+        if self.objects.get(&key) == Some(&1) {
+            return self.chars.remove(&key).unwrap_or_default();
+        }
+        tp.chars_for_object(t).map(|c| (0..c.len()).filter_map(|i| c.get(i).ok()).collect()).unwrap_or_default()
+    }
+}
+
 pub(crate) fn page_objects(page: &PdfPage) -> anyhow::Result<PageObjects> {
     let tp = page.text()?;
     let mut out = PageObjects { objs: Vec::new(), containers: Vec::new(), obstacles: Vec::new(), glyph_paths: Vec::new(), images: Vec::new(), shapes: Vec::new() };
     let mut forms = Vec::new();
     let mut images = Vec::new();
+    let mut chars = CharsByObject::new(page, &tp);
     for (index, object) in page.objects().iter().enumerate() {
-        visit(&tp, &object, vec![index], IDENTITY, 0, &mut out, &mut forms, &mut images);
+        visit(&tp, &mut chars, &object, vec![index], IDENTITY, 0, &mut out, &mut forms, &mut images);
     }
     out.containers.push(ContainerInfo { path: Vec::new(), to_page: IDENTITY, forms, images });
     Ok(out)
@@ -195,14 +258,14 @@ pub(crate) fn transform_rect(m: &Mat, r: [f64; 4]) -> [f64; 4] {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn visit(tp: &PdfPageText, object: &PdfPageObject, path: ObjPath, to_page: Mat, depth: usize, out: &mut PageObjects, forms: &mut Vec<usize>, images: &mut Vec<usize>) {
+fn visit<'a>(tp: &'a PdfPageText<'a>, by_object: &mut CharsByObject<'a>, object: &PdfPageObject, path: ObjPath, to_page: Mat, depth: usize, out: &mut PageObjects, forms: &mut Vec<usize>, images: &mut Vec<usize>) {
     match object {
         PdfPageObject::Text(t) => {
             let Ok(m) = t.matrix() else { return };
             let mut seq = Vec::new();
             let mut boxes = Vec::new();
-            if let Ok(chars) = tp.chars_for_object(t) {
-                for ch in chars.iter() {
+            {
+                for ch in by_object.take(tp, t, &m) {
                     let generated = ch.is_generated().unwrap_or(false);
                     let c = ch.unicode_char().unwrap_or('\u{FFFD}');
                     if generated && (c == '\r' || c == '\n') {
@@ -268,7 +331,7 @@ fn visit(tp: &PdfPageText, object: &PdfPageObject, path: ObjPath, to_page: Mat, 
             for (k, child) in f.iter().enumerate() {
                 let mut p = path.clone();
                 p.push(k);
-                visit(tp, &child, p, inner_to_page, depth + 1, out, &mut inner_forms, &mut inner_images);
+                visit(tp, by_object, &child, p, inner_to_page, depth + 1, out, &mut inner_forms, &mut inner_images);
             }
             out.containers.push(ContainerInfo { path, to_page: inner_to_page, forms: inner_forms, images: inner_images });
         }

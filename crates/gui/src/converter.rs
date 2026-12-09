@@ -346,6 +346,11 @@ pub mod qobject {
         #[cxx_name = "findText"]
         fn find_text(self: Pin<&mut Converter>, query: &QString, match_case: bool, whole_word: bool, options: &QString);
 
+        /// Stops the search under way, keeping the matches found so far.
+        #[qinvokable]
+        #[cxx_name = "stopFind"]
+        fn stop_find(self: Pin<&mut Converter>);
+
         /// Replaces the found matches with these indices (JSON array).
         #[qinvokable]
         #[cxx_name = "replaceFound"]
@@ -826,6 +831,8 @@ pub struct ConverterRust {
 
     queue: Vec<QueueItem>,
     cancel: Option<CancelToken>,
+    /// Stops the search under way.
+    find_cancel: Option<CancelToken>,
     /// Text of the previewed page (`page_text_json`): runs, then runs recognised in outlines.
     page_text: Option<pdf2word_core::edit::PageText>,
     outlined: Vec<pdf2word_core::edit::TextItem>,
@@ -1097,6 +1104,7 @@ impl Default for ConverterRust {
             glyph_hint: QString::default(),
             queue: Vec::new(),
             cancel: None,
+            find_cancel: None,
             page_text: None,
             outlined: Vec::new(),
             ocr_pages: Default::default(),
@@ -1210,6 +1218,18 @@ static PREVIEW_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// An edit of a PDF: (source, password, output) → (changes made, notes for the user).
 type EditJob = Box<dyn FnOnce(&Path, Option<&str>, &Path) -> anyhow::Result<(usize, Vec<String>)> + Send>;
+
+/// Shows matches in the find dialog (`findJson`) and keeps them for replacing.
+fn show_matches(mut obj: Pin<&mut qobject::Converter>, matches: Vec<pdf2word_core::edit::Match>, source: PathBuf) {
+    let v: Vec<Value> = matches
+        .iter()
+        .enumerate()
+        .map(|(i, m)| json!({ "i": i, "page": m.page + 1, "before": m.before, "found": m.found, "after": m.after }))
+        .collect();
+    obj.as_mut().rust_mut().matches = matches;
+    obj.as_mut().rust_mut().matches_source = source;
+    obj.as_mut().set_find_json(QString::from(&Value::Array(v).to_string()));
+}
 
 fn opt_string(s: &QString) -> Option<String> {
     let s = s.to_string();
@@ -3134,28 +3154,61 @@ impl qobject::Converter {
         }
         let password = opt_string(self.password());
         self.as_mut().set_find_busy(true);
+        self.as_mut().set_status(QString::from("Searching…"));
+        let cancel = CancelToken::new();
+        self.as_mut().rust_mut().find_cancel = Some(cancel.clone());
+        // Screenshot demo: Stop pressed once this many pages are searched.
+        let stop_after: Option<usize> = self.edit_demo().to_string().strip_prefix("findstop:").and_then(|r| r.split(':').next()?.parse().ok());
         let qt_thread = self.qt_thread();
         std::thread::spawn(move || {
             let opts = pdf2word_core::edit::FindOptions { match_case, whole_word, regex };
-            let result = pdf2word_core::edit::find_text_with(&source, password.as_deref(), &query, opts, &filter, None);
+            // On a long document the matches so far are shown while the search
+            // goes on, a few times a second.
+            let mut last = std::time::Instant::now();
+            let mut shown = usize::MAX;
+            let mut progress = |done: usize, total: usize, so_far: &[pdf2word_core::edit::Match]| {
+                if stop_after.is_some_and(|n| done >= n) {
+                    cancel.cancel();
+                }
+                if done == total || last.elapsed() < std::time::Duration::from_millis(300) {
+                    return;
+                }
+                last = std::time::Instant::now();
+                let new = (shown != so_far.len()).then(|| so_far.to_vec());
+                shown = so_far.len();
+                let (source, count) = (source.clone(), so_far.len());
+                let _ = qt_thread.queue(move |mut obj| {
+                    if !*obj.find_busy() {
+                        return;
+                    }
+                    obj.as_mut().set_status(QString::from(&format!("Searching… page {} of {total} ({count} found)", done + 1)));
+                    if let Some(matches) = new {
+                        show_matches(obj.as_mut(), matches, source);
+                    }
+                });
+            };
+            let result = pdf2word_core::edit::find_text_progress(&source, password.as_deref(), &query, opts, &filter, None, Some(&cancel), &mut progress);
+            let stopped = cancel.is_cancelled();
             let _ = qt_thread.queue(move |mut obj| {
                 obj.as_mut().set_find_busy(false);
+                obj.as_mut().rust_mut().find_cancel = None;
                 match result {
                     Ok(matches) => {
-                        let v: Vec<Value> = matches
-                            .iter()
-                            .enumerate()
-                            .map(|(i, m)| json!({ "i": i, "page": m.page + 1, "before": m.before, "found": m.found, "after": m.after }))
-                            .collect();
-                        obj.as_mut().set_status(QString::from(&format!("{} match{} found", matches.len(), if matches.len() == 1 { "" } else { "es" })));
-                        obj.as_mut().rust_mut().matches = matches;
-                        obj.as_mut().rust_mut().matches_source = source;
-                        obj.as_mut().set_find_json(QString::from(&Value::Array(v).to_string()));
+                        let n = matches.len();
+                        let what = format!("{n} match{}", if n == 1 { "" } else { "es" });
+                        obj.as_mut().set_status(QString::from(&if stopped { format!("Search stopped: {what} so far") } else { format!("{what} found") }));
+                        show_matches(obj.as_mut(), matches, source);
                     }
                     Err(e) => obj.as_mut().set_status(QString::from(&format!("Search failed: {e:#}"))),
                 }
             });
         });
+    }
+
+    pub fn stop_find(self: Pin<&mut Self>) {
+        if let Some(c) = &self.rust().find_cancel {
+            c.cancel();
+        }
     }
 
     pub fn replace_found(mut self: Pin<&mut Self>, indices: &QString, replacement: &QString, style: &QString) {

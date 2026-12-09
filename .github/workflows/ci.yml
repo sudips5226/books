@@ -111,6 +111,18 @@ jobs:
       - name: Compare the scans with the baseline
         if: always()
         run: python3 tools/eval.py compare-scans eval/report/scans.json eval/scan-baseline.json
+      # Speed on large files: geotopo-book and the same book joined ten
+      # times, each step's growth checked against eval/bench-baseline.json.
+      - name: Speed
+        if: always()
+        env:
+          PDFIUM_DYNAMIC_LIB_PATH: ${{ github.workspace }}/pdfium
+        run: |
+          cargo build --release -p pdf2word-core --example bench
+          python3 tools/bench.py run
+      - name: Compare the speed with the baseline
+        if: always()
+        run: python3 tools/bench.py compare eval/report/bench.json eval/bench-baseline.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
