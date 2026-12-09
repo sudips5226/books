@@ -1,22 +1,29 @@
-//! `pdf2word` – command-line PDF to DOCX converter.
+//! `pdf2word` – command-line PDF to DOCX (and ODT, HTML, Markdown, EPUB, XLSX) converter.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context};
 use clap::Parser;
+use pdf2word_core::export::OutputFormat;
 use pdf2word_core::{convert, CancelToken, ConvertOptions, LayoutMode, OcrMode, Progress};
 
 #[derive(Parser, Debug)]
-#[command(name = "pdf2word", version, about = "Convert PDF to Word (DOCX) preserving layout and formatting, with OCR for scanned pages")]
+#[command(name = "pdf2word", version, about = "Convert PDF to Word (DOCX) preserving layout and formatting, with OCR for scanned pages; also to ODT, HTML, Markdown, EPUB, or an Excel workbook of the tables")]
 struct Args {
     /// Input PDF file(s).
     #[arg(required = true)]
     inputs: Vec<PathBuf>,
 
-    /// Output DOCX file (single input) or directory (multiple inputs).
+    /// Output file (single input) or directory (multiple inputs). Its
+    /// extension chooses the format unless --format is given.
     #[arg(short, long)]
     output: Option<PathBuf>,
+
+    /// What to write: `docx` (default), `odt`, `html`, `md` (Markdown, pictures
+    /// in a folder beside it), `epub`, or `xlsx` (the tables, a sheet each).
+    #[arg(short, long)]
+    format: Option<OutputFormat>,
 
     /// Layout strategy: `flow` (editable paragraphs, page by page), `continuous`
     /// (one flowing document: Word columns, paragraphs and tables joined across
@@ -915,6 +922,7 @@ fn run(args: Args) -> anyhow::Result<()> {
         threads: args.threads,
         annotations: !args.no_comments,
         pdfium_path: args.pdfium.clone(),
+        format: args.format,
         ..Default::default()
     };
     opts.ocr.language = args.lang.clone();
@@ -939,10 +947,11 @@ fn run(args: Args) -> anyhow::Result<()> {
         if !input.exists() {
             bail!("{} does not exist", input.display());
         }
+        let ext = args.format.unwrap_or(OutputFormat::Docx).extension();
         let output = match (&args.output, multi) {
             (Some(o), false) => o.clone(),
-            (Some(dir), true) => dir.join(input.with_extension("docx").file_name().unwrap()),
-            (None, _) => input.with_extension("docx"),
+            (Some(dir), true) => dir.join(input.with_extension(ext).file_name().unwrap()),
+            (None, _) => input.with_extension(ext),
         };
         let start = Instant::now();
         let quiet = args.quiet;

@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QList, QString, QUrl};
 use pdf2word_core::edit::History;
+use pdf2word_core::export::OutputFormat;
 use pdf2word_core::{CancelToken, ConvertOptions, LayoutMode, OcrMode, Progress};
 use serde_json::{json, Value};
 
@@ -48,6 +49,7 @@ pub mod qobject {
         #[qproperty(QString, log)]
         #[qproperty(QString, last_output, cxx_name = "lastOutput")]
         #[qproperty(i32, layout_mode, cxx_name = "layoutMode")]
+        #[qproperty(i32, output_format, cxx_name = "outputFormat")]
         #[qproperty(i32, ocr_mode, cxx_name = "ocrMode")]
         #[qproperty(QString, ocr_language, cxx_name = "ocrLanguage")]
         #[qproperty(i32, ocr_dpi, cxx_name = "ocrDpi")]
@@ -139,6 +141,12 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "setOutputText"]
         fn set_output_text(self: Pin<&mut Converter>, text: &QString);
+
+        /// Chooses what conversions write (an index into Word, OpenDocument,
+        /// web page, Markdown, e-book, workbook): the outputs take its extension.
+        #[qinvokable]
+        #[cxx_name = "setFormat"]
+        fn set_format(self: Pin<&mut Converter>, index: i32);
 
         /// Puts the documents of the waiting files into this folder (empty URL: next to each PDF).
         #[qinvokable]
@@ -658,6 +666,7 @@ pub struct ConverterRust {
     log: QString,
     last_output: QString,
     layout_mode: i32,
+    output_format: i32,
     ocr_mode: i32,
     ocr_language: QString,
     ocr_dpi: i32,
@@ -924,6 +933,7 @@ impl Default for ConverterRust {
             log: QString::default(),
             last_output: QString::default(),
             layout_mode: 0,
+            output_format: 0,
             ocr_mode: 0,
             ocr_language: QString::from("auto"),
             ocr_dpi: 300,
@@ -992,6 +1002,10 @@ impl Default for ConverterRust {
         if let Some(v) = settings_file().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
             s.apply_settings(&v);
         }
+        // PDF2WORD_AUTOCONVERT=epub (or another format) converts to that format.
+        if let Some(f) = std::env::var("PDF2WORD_AUTOCONVERT").ok().and_then(|f| f.parse::<OutputFormat>().ok()) {
+            s.output_format = format_index(f);
+        }
         s
     }
 }
@@ -1000,6 +1014,7 @@ impl ConverterRust {
     fn settings_json(&self) -> Value {
         json!({
             "layoutMode": self.layout_mode,
+            "outputFormat": self.output_format,
             "ocrMode": self.ocr_mode,
             "ocrLanguage": self.ocr_language.to_string(),
             "ocrDpi": self.ocr_dpi,
@@ -1036,6 +1051,7 @@ impl ConverterRust {
             self.text_styles = QString::from(&styles.to_string());
         }
         self.layout_mode = i("layoutMode", self.layout_mode).clamp(0, 2);
+        self.output_format = i("outputFormat", self.output_format).clamp(0, OutputFormat::ALL.len() as i32 - 1);
         self.ocr_mode = i("ocrMode", self.ocr_mode).clamp(0, 2);
         if let Some(l) = st("ocrLanguage").filter(|l| !l.trim().is_empty()) {
             self.ocr_language = QString::from(&l);
@@ -1388,11 +1404,20 @@ fn parse_spans(v: &Value) -> Vec<pdf2word_core::edit::StyledSpan> {
         .unwrap_or_default()
 }
 
-fn output_for(input: &Path, folder: Option<&Path>) -> PathBuf {
+fn output_for(input: &Path, folder: Option<&Path>, format: OutputFormat) -> PathBuf {
     match (folder, input.file_stem()) {
-        (Some(f), Some(stem)) => f.join(stem).with_extension("docx"),
-        _ => input.with_extension("docx"),
+        (Some(f), Some(stem)) => f.join(stem).with_extension(format.extension()),
+        _ => input.with_extension(format.extension()),
     }
+}
+
+/// The format at an index of the format menu (Word for any other).
+fn format_at(index: i32) -> OutputFormat {
+    usize::try_from(index).ok().and_then(|i| OutputFormat::ALL.get(i).copied()).unwrap_or_default()
+}
+
+fn format_index(f: OutputFormat) -> i32 {
+    OutputFormat::ALL.iter().position(|x| *x == f).unwrap_or(0) as i32
 }
 
 /// The lines recognised on `page` (from 1): a scanned page's, or the text
@@ -1492,7 +1517,7 @@ impl qobject::Converter {
         if let Some(i) = self.rust().queue.iter().position(|q| q.input == path) {
             return i;
         }
-        let output = output_for(&path, self.folder().as_deref());
+        let output = output_for(&path, self.folder().as_deref(), format_at(*self.output_format()));
         let history = load_session(&path);
         let restored = history.undo_count();
         // Where it was saved, and whether the version restored is the one saved.
@@ -1655,8 +1680,9 @@ impl qobject::Converter {
     }
 
     fn set_selected_output(mut self: Pin<&mut Self>, mut p: PathBuf) {
-        if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("docx")) {
-            p.set_extension("docx");
+        let ext = format_at(*self.output_format()).extension();
+        if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case(ext)) {
+            p.set_extension(ext);
         }
         if let Ok(i) = usize::try_from(*self.selected()) {
             let mut rust = self.as_mut().rust_mut();
@@ -1684,11 +1710,28 @@ impl qobject::Converter {
     pub fn set_output_folder_url(mut self: Pin<&mut Self>, url: &QUrl) {
         let folder = url_to_path(url).filter(|p| p.is_dir());
         self.as_mut().set_output_folder(folder.as_deref().map(qs).unwrap_or_default());
+        let format = format_at(*self.output_format());
         for item in self.as_mut().rust_mut().queue.iter_mut() {
             if !item.custom_output && item.status != ItemStatus::Converting {
-                item.output = output_for(&item.input, folder.as_deref());
+                item.output = output_for(&item.input, folder.as_deref(), format);
             }
         }
+        self.sync_queue();
+    }
+
+    pub fn set_format(mut self: Pin<&mut Self>, index: i32) {
+        let format = format_at(index);
+        self.as_mut().set_output_format(format_index(format));
+        // Files not yet converted (or to convert again) take the new extension.
+        for item in self.as_mut().rust_mut().queue.iter_mut() {
+            if item.status != ItemStatus::Converting {
+                item.output.set_extension(format.extension());
+                if item.status == ItemStatus::Done {
+                    item.status = ItemStatus::Waiting;
+                }
+            }
+        }
+        self.save_settings();
         self.sync_queue();
     }
 
@@ -1810,6 +1853,7 @@ impl qobject::Converter {
             annotations: *self.comments(),
             straighten_scans: *self.straighten(),
             picture_text: *self.picture_text(),
+            format: Some(format_at(*self.output_format())),
             ..Default::default()
         };
         o.ocr.language = opt_string(self.ocr_language()).unwrap_or_else(|| "auto".into());
@@ -1838,6 +1882,7 @@ impl qobject::Converter {
         }
         self.save_settings();
         let opts = self.options();
+        let opts_format = opts.format.unwrap_or_default();
         // A page range only makes sense for a single file.
         let single = jobs.len() == 1;
         let token = CancelToken::new();
@@ -1962,7 +2007,15 @@ impl qobject::Converter {
                         1 if ok == 1 => format!("; {}", heads[0]),
                         n => format!("; running heads kept in {n} of them"),
                     };
-                    format!("{ok} Word document{} created in {secs:.1}s{embedded}{running}", if ok == 1 { "" } else { "s" })
+                    let (one, many) = match opts_format {
+                        OutputFormat::Docx => ("Word document", "Word documents"),
+                        OutputFormat::Odt => ("OpenDocument file", "OpenDocument files"),
+                        OutputFormat::Html => ("web page", "web pages"),
+                        OutputFormat::Markdown => ("Markdown file", "Markdown files"),
+                        OutputFormat::Epub => ("e-book", "e-books"),
+                        OutputFormat::Xlsx => ("workbook", "workbooks"),
+                    };
+                    format!("{ok} {} created in {secs:.1}s{embedded}{running}", if ok == 1 { one } else { many })
                 } else {
                     format!("{ok} converted, {failed} failed")
                 };

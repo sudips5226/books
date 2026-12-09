@@ -38,13 +38,15 @@ from eval import TRIAL_FONT_DIRS  # noqa: E402
 WORK = Path("/tmp/pdf2word-ui")
 
 # name, fixture, demo (PDF2WORD_EDIT_DEMO, or "convert" to convert the file
-# with PDF2WORD_AUTOCONVERT), what it shows
+# with PDF2WORD_AUTOCONVERT, "convert:epub" to convert it to that format),
+# what it shows
 SCENES = [
     ("start", "report.pdf", "", "a PDF opened, with the conversion settings"),
     ("equations", "aligned.pdf", "structure", "the detected structure of a LaTeX page: equations labelled with the matrix, case distinction and aligned lines they become in Word"),
     ("annotations", "markup.pdf", "structure", "review marks read for Word: the free-text note found as a text box, the highlight's note as a comment"),
     ("convert-fonts", "math.pdf", "convert", "a LaTeX paper converted: its Type 1 fonts (CMR10, CMBX12, …) rebuilt as TrueType and embedded, as the queue says"),
     ("convert-book", "book.pdf", "convert", "a small book converted: its running heads become header fields that follow the chapter and section headings, as the queue says"),
+    ("convert-epub", "report.pdf", "convert:epub", "a report converted to an e-book: the format chosen in the Output box, the layout choice set aside for Word"),
     ("rtl-lists", "rtl-lists.pdf", "structure", "Hebrew and Arabic lists found as Word lists: numbers, bullets, Hebrew and Arabic letters, a nested level"),
     ("vertical", "vertical.pdf", "vertical:\u3000春になると、川沿いの桜が一斉に咲き始める。花びらは水面に浮かび、ゆっくりと下流へ流れていく。町の人々は、この景色を毎年楽しみにしている。",
      "a paragraph of vertical writing edited: typed beside it, the page shows the new columns right to left"),
@@ -167,9 +169,9 @@ def shoot(app, cli, pdfium, out):
         shot = out / f"{name}.png"
         shot.unlink(missing_ok=True)
         e = dict(env, PDF2WORD_SCREENSHOT=str(shot), PDF2WORD_EDIT_DEMO=demo.replace("{old}", str(old)).replace("{fixtures}", str(FIXTURES)))
-        if demo == "convert":
-            # Not an edit demo: the file is converted, then the window saved.
-            e.update(PDF2WORD_EDIT_DEMO="", PDF2WORD_AUTOCONVERT="1")
+        if demo == "convert" or demo.startswith("convert:"):
+            # Not an edit demo: the file is converted (to the format named), then the window saved.
+            e.update(PDF2WORD_EDIT_DEMO="", PDF2WORD_AUTOCONVERT=demo.partition(":")[2] or "1")
         t0 = time.time()
         p = subprocess.run([str(app), str(pdf)], env=e, capture_output=True, text=True, timeout=120)
         if not shot.exists():

@@ -2,6 +2,9 @@
 
 Converts PDF documents to editable Word (`.docx`) files while keeping the
 layout and formatting of the original, including scanned pages through OCR.
+The same analysis also writes OpenDocument text (`.odt`), web pages
+(`.html`), Markdown (`.md`), EPUB e-books and Excel workbooks of the
+tables (`.xlsx`).
 
 * **Rust** conversion engine (`pdf2word-core`), command-line tool (`pdf2word`)
   and a **Qt 6 / QML** desktop application (`pdf2word-gui`, built with [CXX-Qt](https://kdab.github.io/cxx-qt/)).
@@ -44,6 +47,18 @@ Three layout modes:
   position, with pictures and tables anchored there too. This gives the highest
   visual fidelity and suits forms and complex layouts.
 
+Other formats (chosen by the output's extension or with `-f/--format`) are
+flowing text built from the same analysis; headers, footers and comments
+are left out:
+
+| Format | What it holds |
+|---|---|
+| OpenDocument text (`.odt`) | paragraph and heading styles, character formatting with each run's font, lists with their numbering (also Hebrew and Arabic letters, right to left), tables with merged cells, borders, shading and header rows, pictures, footnotes, links and bookmarks, equations as **formula objects** (MathML) that LibreOffice opens and edits; the page size and margins of the first page |
+| Web page (`.html`) | one page with its pictures inside (`data:` URLs), headings with anchors, nested lists, tables (`colspan`/`rowspan`, header rows, shading), links, bold, italic, scripts, colours, equations as **MathML**, the notes at the end with links there and back, the document's language |
+| Markdown (`.md`) | headings, nested lists, GitHub tables (HTML for tables with merged cells), links, emphasis, footnotes (`[^1]`), equations as LaTeX (`$…$`, `$$…$$`); the pictures go in a folder beside the file (`report_files/`) |
+| E-book (`.epub`) | EPUB 3: a chapter at each top-level heading, a table of contents from the headings, the pictures as files, the notes on a page of their own, links between chapters kept |
+| Excel workbook (`.xlsx`) | each data table on a sheet of its own (named by table and page), merged cells, a bold header row that stays in view, **numbers as numbers** (thousands separators, currency signs, percentages, negatives in brackets), column widths from the PDF; a document without tables makes no workbook |
+
 ## Architecture
 
 ```
@@ -66,6 +81,7 @@ Three layout modes:
                                                                              links, TOC, comments
                                                                                     │
                                                           reflow.rs (continuous) ───▶ docx.rs ──▶ .docx
+                                                                                  └──▶ export/ ──▶ .odt .html .md .epub .xlsx
 ```
 
 * `crates/core`: the library (`convert()`, `inspect()`, `render_page_png()`, `page_structure()`, progress events, cancellation;
@@ -75,7 +91,8 @@ Three layout modes:
   `ocr` and `scan` (Tesseract, straightening, language), `layout` (reconstruction, bidi, text boxes, tables),
   `structure` (headers/footers, lists, footnotes, styles), `navigate` (outline, links, TOC, comments, controls),
   `reflow` (continuous mode), `math` (equations → OMML), `metrics` (font widths, compensation),
-  `embed` (font embedding), `truetype` (Type 1/CFF outlines rebuilt as TrueType), `docx` (writer), `edit` (PDF text editing)
+  `embed` (font embedding), `truetype` (Type 1/CFF outlines rebuilt as TrueType), `docx` (writer),
+  `export` (the ODT, HTML, Markdown, EPUB and XLSX writers), `edit` (PDF text editing)
 * `crates/cli`: `pdf2word` command-line front-end
 * `crates/gui`: Qt Quick application (`src/converter.rs` QObject bridge + `qml/Main.qml`)
 * `tools/`: `fetch-pdfium.sh` (prebuilt PDFium download), `make_test_pdfs.py` and `math-fixture.tex`
@@ -186,7 +203,9 @@ folder**. Page through the preview of the selected file; **Show detected
 structure** draws the headings, paragraphs, lists, tables, columns,
 pictures, editable figures, equations and comments the converter finds on the page;
 an equation says what it becomes (a matrix, a case distinction, aligned lines).
-Choose the layout mode and the content, structure and OCR options; they are
+Choose the **format** in the Output box (Word, OpenDocument, web page,
+Markdown, e-book, or an Excel workbook of the tables: the files' names take
+its extension), the layout mode (for Word) and the content, structure and OCR options; they are
 remembered for the next start. Conversions run in the background and can be
 cancelled.
 
@@ -712,6 +731,9 @@ start and end of the line are kept as they were too.
 ```sh
 pdf2word report.pdf                         # → report.docx
 pdf2word report.pdf -o out.docx -m exact    # positioned frames
+pdf2word report.pdf -o report.odt           # OpenDocument (.html, .md, .epub, .xlsx likewise)
+pdf2word book.pdf -f epub                   # → book.epub, a chapter per top heading
+pdf2word statements/*.pdf -f xlsx -o tables/   # the tables of each, as workbooks
 pdf2word book.pdf -m continuous             # one flowing document, Word columns
 pdf2word scan.pdf --ocr always -l eng+deu   # force OCR, several languages
 pdf2word a.pdf b.pdf c.pdf -o converted/    # batch
@@ -741,7 +763,9 @@ pdf2word in.pdf --sign me.p12 --sign-password secret --sign-reason "Approved" --
 pdf2word scan.pdf --replace "2025=2026"     # rewrites the words in the scanned picture
 ```
 
-Run `pdf2word --help` for all options. Content: `--no-images`, `--no-figures`,
+Run `pdf2word --help` for all options. `-f/--format docx|odt|html|md|epub|xlsx`
+chooses what to write (otherwise the extension of `-o` does, and Word
+without one). Content: `--no-images`, `--no-figures`,
 `--no-shapes`, `--no-tables`, `--no-headings`, `--no-embed-fonts`,
 `--no-width-compensation`. Structure: `--no-headers-footers`, `--no-lists`,
 `--no-footnotes`, `--no-styles`, `--no-navigation`, `--no-comments`. OCR:
@@ -791,6 +815,8 @@ use pdf2word_core::{convert, ConvertOptions, LayoutMode};
 let opts = ConvertOptions { layout_mode: LayoutMode::Flow, ..Default::default() };
 let report = convert("in.pdf".as_ref(), "out.docx".as_ref(), &opts, None, &mut |p| println!("{p:?}"))?;
 println!("{} pages, {} tables", report.pages, report.tables);
+// Any other format by its extension, or with `format: Some(export::OutputFormat::Epub)`.
+convert("in.pdf".as_ref(), "out.epub".as_ref(), &ConvertOptions::default(), None, &mut |_| {})?;
 ```
 
 ## Testing
@@ -803,7 +829,9 @@ Unit tests cover geometry, font names and metrics, width compensation,
 ToUnicode parsing, font rebuilding and obfuscation, bidi reordering, list
 markers, hyphenation, paragraph and column detection, the equation parser,
 skew estimation, language detection, table-of-contents lines, paragraph and
-table joining and the DOCX writer. Integration tests
+table joining, the DOCX writer and the other formats' writers (list
+numbering in ODT, Markdown escaping, numbers read from table cells).
+Integration tests
 (`crates/core/tests/convert.rs`) convert the sample PDFs in
 `crates/core/tests/fixtures`. Regenerate them with
 `python3 tools/make_test_pdfs.py DIR`, which needs `reportlab`, `pypdf`,
@@ -838,6 +866,11 @@ pages, two chapters, running heads on the outer side) come from `make_test_pdfs.
   columns in the installed IPA Gothic;
 * equations (fractions, radicals, n-ary operators, scripts), a matrix and a case
   distinction as Word matrices, and three aligned lines as one two-column array;
+* the other formats (`crates/core/tests/export.rs`): every XML part well formed; the web page's
+  headings, lists, merged cell, links, scripts, pictures, MathML and notes; Markdown's lists, notes,
+  tables, LaTeX equations and picture files; the e-book's chapters, contents and notes with links
+  both ways; the OpenDocument file's styles, lists, Hebrew numbering, tables, pictures, notes and
+  formula objects; the workbook's sheets, header rows and numbers, and no workbook without tables;
 * OCR: table rulings from pixels, bold/italic/font class, a sideways and skewed scan
   turned upright, parallel OCR with automatic language, and a signed letter
   (`signed.pdf`) whose signature, margin note and stamp stay pictures;
@@ -908,8 +941,8 @@ python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pill
 python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
 ```
 
-Twenty-three scenes open a fixture in the app off screen, run one of its demos
-(opening a PDF, the detected structure of a page of equations and of a page of review marks, a LaTeX paper converted with its Type 1 fonts embedded, a small book converted with headers that follow its chapters, Hebrew and Arabic lists found, a paragraph of vertical Japanese rewritten down its columns, editing a line, find and replace, a paragraph flowing around
+Twenty-four scenes open a fixture in the app off screen, run one of its demos
+(opening a PDF, the detected structure of a page of equations and of a page of review marks, a LaTeX paper converted with its Type 1 fonts embedded, a small book converted with headers that follow its chapters, a report converted to an e-book, Hebrew and Arabic lists found, a paragraph of vertical Japanese rewritten down its columns, editing a line, find and replace, a paragraph flowing around
 a table on to the next page, comments, headers and a
 watermark, a shape, the accessibility panel, a file made PDF/UA-1, form fields placed, a file made smaller, a file signed, comparing, a scan made
 searchable and searched, a line of a scan rewritten, words of a scan
@@ -1052,6 +1085,12 @@ picture.
 * **OCR** classifies fonts as serif, sans or monospace only, not by name.
   Very short words inherit bold or italic from their line. Automatic language
   detection chooses among the installed languages only.
+* **Other formats** are flowing text: pages, headers, footers, comments,
+  exact positions and the PDF's fonts are not kept (ODT names each run's
+  font). Markdown loses colours, underlines and the direction of
+  right-to-left text. ODT formula objects get their size when
+  the office program opens them. The workbook holds only tables the layout
+  analysis found; dates stay text.
 * **Right-to-left** lists: markers in Arabic-Indic digits (١., ٢.) and
   numbers with several levels (1.2) stay typed text.
 * **PDF text editing.** Letters missing from an embedded font subset come from

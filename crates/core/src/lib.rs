@@ -22,6 +22,7 @@ pub mod annots;
 pub mod docx;
 pub mod edit;
 pub mod embed;
+pub mod export;
 pub mod extract;
 pub mod fonts;
 pub mod layout;
@@ -124,6 +125,9 @@ pub struct ConvertOptions {
     pub threads: Option<usize>,
     /// Explicit path to the PDFium library (file or directory).
     pub pdfium_path: Option<PathBuf>,
+    /// The kind of file to write (None = from the output's extension, Word
+    /// when it names none of the others).
+    pub format: Option<export::OutputFormat>,
 }
 
 impl Default for ConvertOptions {
@@ -150,6 +154,7 @@ impl Default for ConvertOptions {
             picture_text: true,
             threads: None,
             pdfium_path: None,
+            format: None,
         }
     }
 }
@@ -639,8 +644,10 @@ pub fn convert(
         structure.styles = structure::assign_styles(&mut layouts, &mut structure.footnotes);
         structure.styles.extend(toc_styles);
     }
+    let format = opts.format.unwrap_or_else(|| export::OutputFormat::from_path(output));
     let mut embedded = Vec::new();
-    if opts.embed_fonts {
+    // Only Word files carry the PDF's fonts.
+    if opts.embed_fonts && format == export::OutputFormat::Docx {
         match embed::read_pdf_fonts(input, opts.password.as_deref()) {
             Ok(programs) => embedded = embed::select(&mut layouts, &mut structure, &programs),
             Err(e) => log::debug!("font embedding skipped: {e}"),
@@ -669,15 +676,19 @@ pub fn convert(
     meta.fonts = embedded;
     meta.structure = structure;
     meta.first_page_number = (selection.first().map(|p| *p as i64 + 1).unwrap_or(1) + number_offset).max(1) as usize;
-    let tmp = output.with_extension("docx.part");
-    {
-        let file = std::fs::File::create(&tmp).with_context(|| format!("cannot create {}", tmp.display()))?;
-        let mut buf = std::io::BufWriter::new(file);
-        docx::write_docx(&mut buf, &layouts, &meta, opts.layout_mode)?;
-        use std::io::Write;
-        buf.flush()?;
+    if format == export::OutputFormat::Docx {
+        let tmp = output.with_extension("docx.part");
+        {
+            let file = std::fs::File::create(&tmp).with_context(|| format!("cannot create {}", tmp.display()))?;
+            let mut buf = std::io::BufWriter::new(file);
+            docx::write_docx(&mut buf, &layouts, &meta, opts.layout_mode)?;
+            use std::io::Write;
+            buf.flush()?;
+        }
+        std::fs::rename(&tmp, output).with_context(|| format!("cannot write {}", output.display()))?;
+    } else {
+        export::write(format, output, &layouts, &meta)?;
     }
-    std::fs::rename(&tmp, output).with_context(|| format!("cannot write {}", output.display()))?;
     report.pages = layouts.len();
     progress(Progress::Finished { output: output.to_path_buf() });
     Ok(report)

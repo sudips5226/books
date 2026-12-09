@@ -542,18 +542,29 @@ ApplicationWindow {
         onAccepted: conv.addUrls(selectedFiles)
     }
 
+    // What conversions write, in the order of the core's formats.
+    readonly property var formats: [
+        { label: "Word document (.docx)", ext: "docx", filter: "Word documents (*.docx)" },
+        { label: "OpenDocument text (.odt)", ext: "odt", filter: "OpenDocument text (*.odt)" },
+        { label: "Web page (.html)", ext: "html", filter: "Web pages (*.html *.htm)" },
+        { label: "Markdown (.md)", ext: "md", filter: "Markdown (*.md)" },
+        { label: "E-book (.epub)", ext: "epub", filter: "EPUB e-books (*.epub)" },
+        { label: "Excel workbook of the tables (.xlsx)", ext: "xlsx", filter: "Excel workbooks (*.xlsx)" }
+    ]
+    readonly property var format: formats[conv.outputFormat] || formats[0]
+
     FileDialog {
         id: saveDialog
-        title: "Save Word document as"
+        title: "Save " + window.format.label + " as"
         fileMode: FileDialog.SaveFile
-        defaultSuffix: "docx"
-        nameFilters: ["Word documents (*.docx)"]
+        defaultSuffix: window.format.ext
+        nameFilters: [window.format.filter]
         onAccepted: conv.setOutputUrl(selectedFile)
     }
 
     FolderDialog {
         id: folderDialog
-        title: "Folder for the Word documents"
+        title: "Folder for the converted files"
         onAccepted: conv.setOutputFolderUrl(selectedFolder)
     }
 
@@ -2047,7 +2058,7 @@ ApplicationWindow {
                 onClicked: conv.makeSearchable("")
             }
             Button {
-                text: conv.busy ? "Cancel" : (conv.pending > 1 ? "Convert " + conv.pending + " files" : "Convert to Word")
+                text: conv.busy ? "Cancel" : (conv.pending > 1 ? "Convert " + conv.pending + " files" : (conv.outputFormat === 0 ? "Convert to Word" : "Convert"))
                 highlighted: !conv.busy
                 enabled: conv.busy || conv.pending > 0
                 onClicked: conv.busy ? conv.cancel() : conv.convert()
@@ -4577,10 +4588,28 @@ ApplicationWindow {
                         anchors.fill: parent
                         columns: 3
                         columnSpacing: 8
+                        Label { text: "Format" }
+                        ComboBox {
+                            id: formatBox
+                            Layout.fillWidth: true
+                            Layout.columnSpan: 2
+                            model: window.formats.map(function(f) { return f.label })
+                            currentIndex: conv.outputFormat
+                            onActivated: (index) => conv.setFormat(index)
+                            ToolTip.text: [
+                                "Editable Word document, with the PDF's fonts",
+                                "For LibreOffice and other office programs: styles, lists, tables, pictures, notes and equations",
+                                "One web page with its pictures inside; equations as MathML",
+                                "Plain text with markup; pictures go in a folder beside it",
+                                "An e-book with a chapter at each top heading and a table of contents",
+                                "Each table found in the PDF on a sheet of its own, numbers as numbers"
+                            ][conv.outputFormat] || ""
+                            ToolTip.visible: hovered
+                        }
                         Label { text: "Document" }
                         TextField {
                             Layout.fillWidth: true
-                            placeholderText: "document.docx"
+                            placeholderText: "document." + window.format.ext
                             text: conv.outputPath
                             enabled: conv.selected >= 0
                             onEditingFinished: conv.setOutputText(text)
@@ -4623,6 +4652,7 @@ ApplicationWindow {
                         anchors.fill: parent
                         ComboBox {
                             Layout.fillWidth: true
+                            enabled: conv.outputFormat === 0
                             model: ["Flowing text, page by page", "Continuous text (reflow)", "Exact positions (frames)"]
                             currentIndex: conv.layoutMode
                             onActivated: (index) => conv.layoutMode = index
@@ -4632,7 +4662,9 @@ ApplicationWindow {
                             wrapMode: Text.WordWrap
                             color: window.subtle
                             font.pointSize: 9
-                            text: [
+                            text: conv.outputFormat > 0 ? (conv.outputFormat === 5
+                                ? "The workbook holds only the tables: each on a sheet, its header row bold and kept in view, numbers as numbers."
+                                : "This format is flowing text: headings, lists, tables, pictures, notes and equations keep their structure; the layout choice applies to Word documents.") : [
                                 "Paragraphs, columns, lists, tables and equations are rebuilt with the original fonts, indents and spacing; every PDF page stays a page. Best for editing.",
                                 "One flowing document: page breaks are dropped, text columns become Word columns, and paragraphs and tables split across pages are joined. Best for reusing the text.",
                                 "Every text block is placed in a frame at its exact position on the page. Best visual fidelity, harder to edit."
@@ -4675,6 +4707,7 @@ ApplicationWindow {
                         }
                         CheckBox {
                             text: "Embed the PDF's fonts (when their licence allows)"
+                            enabled: conv.outputFormat === 0  // Word documents only
                             checked: conv.embedFonts
                             onToggled: conv.embedFonts = checked
                             ToolTip.visible: hovered
@@ -4683,6 +4716,7 @@ ApplicationWindow {
                         }
                         CheckBox {
                             text: "Keep text widths when fonts are substituted"
+                            enabled: conv.outputFormat === 0  // Word documents only
                             checked: conv.keepWidths
                             onToggled: conv.keepWidths = checked
                         }
