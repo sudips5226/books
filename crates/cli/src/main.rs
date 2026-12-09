@@ -12,8 +12,27 @@ use pdf2word_core::{convert, CancelToken, ConvertOptions, LayoutMode, OcrMode, P
 #[command(name = "pdf2word", version, about = "Convert PDF to Word (DOCX) preserving layout and formatting, with OCR for scanned pages; also to ODT, HTML, Markdown, EPUB, or an Excel workbook of the tables")]
 struct Args {
     /// Input PDF file(s).
-    #[arg(required = true)]
+    #[arg(required_unless_present = "watch")]
     inputs: Vec<PathBuf>,
+
+    /// Watch a folder: every PDF put there (or changed) is converted once it
+    /// is completely written, into -o FOLDER or next to it, until Ctrl-C.
+    #[arg(long, value_name = "FOLDER")]
+    watch: Option<PathBuf>,
+
+    /// Seconds between looks at the watched folder.
+    #[arg(long, default_value_t = 2.0, value_name = "SECONDS")]
+    interval: f32,
+
+    /// With --watch: convert the PDFs waiting in the folder, then stop.
+    #[arg(long)]
+    once: bool,
+
+    /// Print one JSON object per file on standard output, for scripts
+    /// (conversions, --watch, --verify-signatures, --pdfua-check); messages
+    /// go to standard error.
+    #[arg(long)]
+    json: bool,
 
     /// Output file (single input) or directory (multiple inputs). Its
     /// extension chooses the format unless --format is given.
@@ -808,7 +827,7 @@ fn spell_check(args: &Args) -> anyhow::Result<()> {
 fn main() {
     pdf2word_core::ocr::limit_openmp_threads();
     let args = Args::parse();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(if args.quiet { "warn" } else { "info" }))
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(if args.quiet || args.json { "warn" } else { "info" }))
         .format_timestamp(None)
         .format_target(false)
         .init();
@@ -833,11 +852,23 @@ fn run(args: Args) -> anyhow::Result<()> {
         let mut failed = 0;
         for input in &args.inputs {
             let r = pdf2word_core::edit::check_pdfua(input, args.password.as_deref(), args.pdfium.as_deref())?;
+            failed += usize::from(!r.passes());
+            if args.json {
+                let issues: Vec<serde_json::Value> = r
+                    .issues
+                    .iter()
+                    .map(|i| {
+                        serde_json::json!({ "severity": if i.severity == pdf2word_core::edit::Severity::Error { "error" } else { "warning" },
+                        "code": i.code, "message": i.message, "page": i.page.map(|p| p + 1), "fixable": i.fixable })
+                    })
+                    .collect();
+                println!("{}", serde_json::json!({ "file": input.display().to_string(), "passes": r.passes(), "claimed": r.claimed, "errors": r.errors(), "issues": issues }));
+                continue;
+            }
             if args.inputs.len() > 1 {
                 println!("== {}", input.display());
             }
             print!("{}", r.report());
-            failed += usize::from(!r.passes());
         }
         if failed > 0 {
             bail!("{failed} file(s) do not meet PDF/UA-1");
@@ -848,6 +879,21 @@ fn run(args: Args) -> anyhow::Result<()> {
         let mut bad = 0;
         for input in &args.inputs {
             let checks = pdf2word_core::edit::verify_signatures(input, args.password.as_deref())?;
+            if args.json {
+                let list: Vec<serde_json::Value> = checks
+                    .iter()
+                    .map(|c| {
+                        serde_json::json!({ "field": c.field, "page": c.page.map(|p| p + 1), "signer": c.signer, "time": c.time, "reason": c.reason,
+                        "location": c.location, "valid": c.valid(), "digest_ok": c.digest_ok, "signature_ok": c.signature_ok,
+                        "covers_whole": c.covers_whole, "later_updates": c.later_updates, "hash": c.hash, "timestamped": c.timestamped,
+                        "problem": c.problem, "certificate": c.certificate.as_ref().map(|k| serde_json::json!({ "subject": k.subject,
+                        "organization": k.organization, "issuer": k.issuer, "not_before": k.not_before, "not_after": k.not_after, "self_signed": k.self_signed })) })
+                    })
+                    .collect();
+                bad += checks.iter().filter(|c| !c.valid()).count();
+                println!("{}", serde_json::json!({ "file": input.display().to_string(), "signatures": list }));
+                continue;
+            }
             if args.inputs.len() > 1 {
                 println!("== {}", input.display());
             }
@@ -933,14 +979,17 @@ fn run(args: Args) -> anyhow::Result<()> {
     opts.layout.detect_tables = !args.no_tables;
     opts.extract.vector_shapes = !args.no_shapes;
 
+    let cancel = CancelToken::new();
+    install_ctrlc(cancel.clone());
+    if let Some(dir) = &args.watch {
+        return watch(dir, &args, &opts, &cancel);
+    }
     let multi = args.inputs.len() > 1;
     if multi {
         if let Some(o) = &args.output {
             std::fs::create_dir_all(o).with_context(|| format!("cannot create {}", o.display()))?;
         }
     }
-    let cancel = CancelToken::new();
-    install_ctrlc(cancel.clone());
 
     let mut failures = 0;
     for input in &args.inputs {
@@ -953,44 +1002,128 @@ fn run(args: Args) -> anyhow::Result<()> {
             (Some(dir), true) => dir.join(input.with_extension(ext).file_name().unwrap()),
             (None, _) => input.with_extension(ext),
         };
-        let start = Instant::now();
-        let quiet = args.quiet;
-        let result = convert(input, &output, &opts, Some(&cancel), &mut |p| match p {
-            Progress::Opened { pages } if !quiet => log::info!("{}: {pages} page(s)", input.display()),
-            Progress::PageOcr { page } if !quiet => log::info!("  page {page}: running OCR"),
-            Progress::PageDone { page, done, total, ocr } if !quiet => {
-                log::info!("  page {page} done ({done}/{total}){}", if ocr { " [OCR]" } else { "" })
-            }
-            Progress::Warning(w) => log::warn!("{w}"),
-            _ => {}
-        });
-        match result {
-            Ok(r) => {
-                if !quiet {
-                    log::info!(
-                        "wrote {} ({} pages, {} paragraphs, {} tables, {} images{}{}{}) in {:.1}s",
-                        output.display(),
-                        r.pages,
-                        r.paragraphs,
-                        r.tables,
-                        r.images,
-                        if r.ocr_pages.is_empty() { String::new() } else { format!(", OCR on {} page(s)", r.ocr_pages.len()) },
-                        if r.embedded_fonts.is_empty() { String::new() } else { format!(", embedded fonts: {}", r.embedded_fonts.join(", ")) },
-                        r.running_heads.as_ref().map(|h| format!(", {h}")).unwrap_or_default(),
-                        start.elapsed().as_secs_f32()
-                    );
-                }
-            }
-            Err(e) => {
-                failures += 1;
-                log::error!("{}: {e:#}", input.display());
-                if !multi {
-                    return Err(e);
-                }
+        if let Err(e) = convert_file(input, &output, &opts, &cancel, &args) {
+            failures += 1;
+            if !multi && !args.json {
+                return Err(e);
             }
         }
     }
     if failures > 0 {
+        bail!("{failures} file(s) failed");
+    }
+    Ok(())
+}
+
+/// Converts one file, reporting it in the log or, with --json, as a JSON
+/// object on standard output.
+fn convert_file(input: &Path, output: &Path, opts: &ConvertOptions, cancel: &CancelToken, args: &Args) -> anyhow::Result<()> {
+    let start = Instant::now();
+    let quiet = args.quiet || args.json;
+    let mut warnings: Vec<String> = Vec::new();
+    let result = convert(input, output, opts, Some(cancel), &mut |p| match p {
+        Progress::Opened { pages } if !quiet => log::info!("{}: {pages} page(s)", input.display()),
+        Progress::PageOcr { page } if !quiet => log::info!("  page {page}: running OCR"),
+        Progress::PageDone { page, done, total, ocr } if !quiet => {
+            log::info!("  page {page} done ({done}/{total}){}", if ocr { " [OCR]" } else { "" })
+        }
+        Progress::Warning(w) => {
+            if !args.json {
+                log::warn!("{w}");
+            }
+            warnings.push(w);
+        }
+        _ => {}
+    });
+    let secs = start.elapsed().as_secs_f32();
+    let format = opts.format.unwrap_or_else(|| OutputFormat::from_path(output));
+    if args.json {
+        let record = match &result {
+            Ok(r) => serde_json::json!({
+                "input": input.display().to_string(), "output": output.display().to_string(), "format": format.extension(), "ok": true,
+                "pages": r.pages, "paragraphs": r.paragraphs, "tables": r.tables, "images": r.images,
+                "ocr_pages": r.ocr_pages.iter().map(|p| p + 1).collect::<Vec<_>>(), "ocr_language": r.ocr_language,
+                "embedded_fonts": r.embedded_fonts, "running_heads": r.running_heads, "warnings": warnings,
+                "seconds": (secs as f64 * 100.0).round() / 100.0,
+            }),
+            Err(e) => serde_json::json!({
+                "input": input.display().to_string(), "output": output.display().to_string(), "format": format.extension(), "ok": false,
+                "error": format!("{e:#}"), "seconds": (secs as f64 * 100.0).round() / 100.0,
+            }),
+        };
+        println!("{record}");
+    }
+    match result {
+        Ok(r) => {
+            if !quiet {
+                log::info!(
+                    "wrote {} ({} pages, {} paragraphs, {} tables, {} images{}{}{}) in {:.1}s",
+                    output.display(),
+                    r.pages,
+                    r.paragraphs,
+                    r.tables,
+                    r.images,
+                    if r.ocr_pages.is_empty() { String::new() } else { format!(", OCR on {} page(s)", r.ocr_pages.len()) },
+                    if r.embedded_fonts.is_empty() { String::new() } else { format!(", embedded fonts: {}", r.embedded_fonts.join(", ")) },
+                    r.running_heads.as_ref().map(|h| format!(", {h}")).unwrap_or_default(),
+                    secs
+                );
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if !args.json {
+                log::error!("{}: {e:#}", input.display());
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Converts the PDFs put into a folder as they arrive, until Ctrl-C (or,
+/// with --once, those waiting there now).
+fn watch(dir: &Path, args: &Args, opts: &ConvertOptions, cancel: &CancelToken) -> anyhow::Result<()> {
+    if !dir.is_dir() {
+        bail!("{} is not a folder", dir.display());
+    }
+    if let Some(o) = &args.output {
+        std::fs::create_dir_all(o).with_context(|| format!("cannot create {}", o.display()))?;
+    }
+    let format = args.format.unwrap_or(OutputFormat::Docx);
+    let opts = ConvertOptions { format: Some(format), pages: None, ..opts.clone() };
+    let mut watcher = pdf2word_core::batch::Watcher::new(dir, args.output.as_deref(), format);
+    let interval = std::time::Duration::from_secs_f32(args.interval.clamp(0.1, 3600.0));
+    if !args.once {
+        log::warn!("watching {} for PDFs (Ctrl-C to stop)", dir.display());
+    }
+    let (mut converted, mut failures) = (0usize, 0usize);
+    for look in 0.. {
+        for input in watcher.poll()? {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let output = watcher.output_for(&input);
+            match convert_file(&input, &output, &opts, cancel, args) {
+                Ok(()) => converted += 1,
+                Err(_) if cancel.is_cancelled() => break,
+                Err(_) => failures += 1,
+            }
+            // A file that failed is tried again only once it changes.
+            watcher.done(&input);
+        }
+        // Two looks find the files that are no longer being written.
+        if cancel.is_cancelled() || (args.once && look >= 1) {
+            break;
+        }
+        let until = Instant::now() + interval;
+        while Instant::now() < until && !cancel.is_cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(50).min(interval));
+        }
+    }
+    if !args.json && !args.quiet {
+        log::info!("{converted} converted, {failures} failed");
+    }
+    if failures > 0 && args.once {
         bail!("{failures} file(s) failed");
     }
     Ok(())

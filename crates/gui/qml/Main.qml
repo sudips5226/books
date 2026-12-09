@@ -630,6 +630,130 @@ ApplicationWindow {
         }
     }
 
+    // Conversions from the list and from a watched folder, newest first.
+    readonly property var jobs: JSON.parse(conv.jobsJson || "[]")
+    readonly property int activeJobs: jobs.filter(function(j) { return j.status === "waiting" || j.status === "converting" }).length
+    function duration(s) { return s < 1 ? "under a second" : s < 60 ? Math.round(s) + " s" : Math.floor(s / 60) + " min " + Math.round(s % 60) + " s" }
+    FolderDialog {
+        id: watchDialog
+        title: "Folder to watch for new PDFs"
+        onAccepted: conv.setWatchFolderUrl(selectedFolder)
+    }
+    Timer {
+        interval: 2000
+        repeat: true
+        running: conv.watching
+        onTriggered: conv.pollWatch()
+    }
+    Popup {
+        id: jobsPopup
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 80, 620)
+        height: Math.min(window.height - 80, 480)
+        padding: 12
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 6
+            Label { text: "Jobs"; font.bold: true }
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    text: conv.watching
+                        ? "Watching " + conv.watchFolder + ": each new PDF is converted to " + window.format.label + " once it stops changing."
+                        : "Watch a folder to convert each PDF that arrives in it, using the settings of the Output box."
+                    color: window.subtle
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                }
+                Button {
+                    text: conv.watching ? "Stop watching" : "Watch a folder…"
+                    onClicked: conv.watching ? conv.setWatchFolderUrl("") : watchDialog.open()
+                }
+            }
+            ListView {
+                id: jobsList
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                spacing: 2
+                ScrollBar.vertical: ScrollBar {}
+                model: window.jobs.slice().reverse()
+                delegate: Frame {
+                    id: job
+                    required property var modelData
+                    width: ListView.view.width
+                    padding: 6
+                    RowLayout {
+                        anchors.fill: parent
+                        spacing: 8
+                        Label {
+                            text: ({ waiting: "…", converting: "⟳", done: "✔", failed: "✖" })[job.modelData.status]
+                            color: job.modelData.status === "failed" ? "#c00000" : job.modelData.status === "done" ? "#2e7d32" : window.subtle
+                            font.pointSize: 12
+                        }
+                        ColumnLayout {
+                            spacing: 0
+                            Layout.fillWidth: true
+                            Label {
+                                text: job.modelData.name + " → " + job.modelData.outputName
+                                elide: Text.ElideMiddle
+                                Layout.fillWidth: true
+                            }
+                            Label {
+                                text: [
+                                    job.modelData.source === "watch" ? "watched folder" : "file list",
+                                    window.clock(job.modelData.time),
+                                    job.modelData.status === "waiting" ? "waiting" : job.modelData.status === "converting" ? "converting…" : window.duration(job.modelData.seconds),
+                                    job.modelData.message
+                                ].filter(function(x) { return x }).join(" · ")
+                                color: job.modelData.status === "failed" ? "#c00000" : window.subtle
+                                font.pointSize: 9
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                                ToolTip.text: job.modelData.message
+                                ToolTip.visible: job.modelData.message.length > 60 && jobHover.hovered
+                                HoverHandler { id: jobHover }
+                            }
+                        }
+                        ToolButton {
+                            text: "Open"
+                            visible: job.modelData.status === "done"
+                            onClicked: Qt.openUrlExternally("file://" + job.modelData.output)
+                        }
+                        ToolButton {
+                            text: "Retry"
+                            visible: job.modelData.status === "failed"
+                            onClicked: conv.retryJob(job.modelData.id)
+                        }
+                        ToolButton {
+                            text: "×"
+                            visible: job.modelData.status !== "converting"
+                            onClicked: conv.removeJob(job.modelData.id)
+                            ToolTip.text: "Remove from the list (the files stay)"
+                            ToolTip.visible: hovered
+                        }
+                    }
+                }
+                Label {
+                    anchors.centerIn: parent
+                    visible: window.jobs.length === 0
+                    text: "No jobs yet."
+                    color: window.subtle
+                }
+            }
+            RowLayout {
+                Button {
+                    text: "Clear finished"
+                    enabled: window.jobs.length > window.activeJobs
+                    onClicked: conv.clearJobs()
+                }
+                Item { Layout.fillWidth: true }
+                Button { text: "Close"; onClicked: jobsPopup.close() }
+            }
+        }
+    }
+
     // Files with edits left from earlier runs (after a crash it opens by itself).
     Dialog {
         id: recoverDialog
@@ -4567,6 +4691,13 @@ ApplicationWindow {
                                 }
                             }
                             Button {
+                                text: window.activeJobs > 0 ? "Jobs (" + window.activeJobs + ")…" : "Jobs…"
+                                highlighted: conv.watching
+                                onClicked: jobsPopup.open()
+                                ToolTip.text: conv.watching ? "Watching " + conv.watchFolder : "Past conversions, and watching a folder for new PDFs"
+                                ToolTip.visible: hovered
+                            }
+                            Button {
                                 readonly property int count: window.recoverable.length
                                 visible: count > 0
                                 text: "Unsaved edits (" + count + ")…"
@@ -5635,7 +5766,18 @@ ApplicationWindow {
         interval: 3000
         onTriggered: conv.compareWith(Qt.url("file://" + conv.editDemo.substring(8)))
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "pdfua" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit|sign|flow|vertical):/.test(conv.editDemo) || conv.editDemo === "fields" || conv.editDemo === "shrink" || conv.editDemo === "structure"
+    // "jobs": watches the opened file's folder, then shows the jobs.
+    Timer {
+        running: conv.editDemo === "jobs"
+        interval: 2000
+        onTriggered: conv.setWatchFolderUrl("file://" + conv.inputPath.substring(0, conv.inputPath.lastIndexOf("/")))
+    }
+    Timer {
+        running: conv.editDemo === "jobs"
+        interval: 8000
+        onTriggered: jobsPopup.open()
+    }
+    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "pdfua" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit|sign|flow|vertical):/.test(conv.editDemo) || conv.editDemo === "fields" || conv.editDemo === "shrink" || conv.editDemo === "structure" || conv.editDemo === "jobs"
     Timer {
         running: window.richDemo
         interval: 4000

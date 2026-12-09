@@ -50,6 +50,10 @@ pub mod qobject {
         #[qproperty(QString, last_output, cxx_name = "lastOutput")]
         #[qproperty(i32, layout_mode, cxx_name = "layoutMode")]
         #[qproperty(i32, output_format, cxx_name = "outputFormat")]
+        #[qproperty(QString, jobs_json, cxx_name = "jobsJson")]
+        #[qproperty(QString, watch_folder, cxx_name = "watchFolder")]
+        #[qproperty(bool, watching)]
+        #[qproperty(bool, jobs_busy, cxx_name = "jobsBusy")]
         #[qproperty(i32, ocr_mode, cxx_name = "ocrMode")]
         #[qproperty(QString, ocr_language, cxx_name = "ocrLanguage")]
         #[qproperty(i32, ocr_dpi, cxx_name = "ocrDpi")]
@@ -147,6 +151,32 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "setFormat"]
         fn set_format(self: Pin<&mut Converter>, index: i32);
+
+        /// Watches a folder: each PDF put there is converted (with the current
+        /// settings) once it is completely written. An empty URL stops it.
+        #[qinvokable]
+        #[cxx_name = "setWatchFolderUrl"]
+        fn set_watch_folder_url(self: Pin<&mut Converter>, url: &QUrl);
+
+        /// Looks at the watched folder again (the window calls it every few seconds).
+        #[qinvokable]
+        #[cxx_name = "pollWatch"]
+        fn poll_watch(self: Pin<&mut Converter>);
+
+        /// Converts a job of the jobs list again.
+        #[qinvokable]
+        #[cxx_name = "retryJob"]
+        fn retry_job(self: Pin<&mut Converter>, id: i32);
+
+        /// Takes a job off the list (not one that is running).
+        #[qinvokable]
+        #[cxx_name = "removeJob"]
+        fn remove_job(self: Pin<&mut Converter>, id: i32);
+
+        /// Takes the finished and failed jobs off the list.
+        #[qinvokable]
+        #[cxx_name = "clearJobs"]
+        fn clear_jobs(self: Pin<&mut Converter>);
 
         /// Puts the documents of the waiting files into this folder (empty URL: next to each PDF).
         #[qinvokable]
@@ -587,6 +617,86 @@ pub mod qobject {
     impl cxx_qt::Threading for Converter {}
 }
 
+/// A conversion of the jobs list: from the list of files or from a
+/// watched folder.
+#[derive(Clone, Debug)]
+struct Job {
+    id: u64,
+    input: PathBuf,
+    output: PathBuf,
+    format: OutputFormat,
+    /// It came from the watched folder.
+    watched: bool,
+    status: ItemStatus,
+    /// When it was added or started (seconds since 1970).
+    time: i64,
+    seconds: f32,
+    message: String,
+}
+
+impl Job {
+    fn json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.input.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            "input": self.input.display().to_string(),
+            "output": self.output.display().to_string(),
+            "outputName": self.output.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            "format": self.format.extension(),
+            "source": if self.watched { "watch" } else { "list" },
+            "status": match self.status {
+                ItemStatus::Waiting => "waiting",
+                ItemStatus::Converting => "converting",
+                ItemStatus::Done => "done",
+                ItemStatus::Failed => "failed",
+            },
+            "time": self.time,
+            "seconds": self.seconds,
+            "message": self.message,
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<Job> {
+        let st = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let status = match st("status").as_str() {
+            "done" => ItemStatus::Done,
+            "failed" => ItemStatus::Failed,
+            // A job cut short when the app closed.
+            _ => ItemStatus::Failed,
+        };
+        let interrupted = !matches!(st("status").as_str(), "done" | "failed");
+        Some(Job {
+            id: v.get("id")?.as_u64()?,
+            input: PathBuf::from(st("input")),
+            output: PathBuf::from(st("output")),
+            format: st("format").parse().unwrap_or_default(),
+            watched: st("source") == "watch",
+            status,
+            time: v.get("time").and_then(Value::as_i64).unwrap_or(0),
+            seconds: v.get("seconds").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+            message: if interrupted { "Interrupted when the app closed".into() } else { st("message") },
+        })
+    }
+}
+
+/// Seconds since 1970 (SOURCE_DATE_EPOCH when it is set, for screenshots).
+fn now_secs() -> i64 {
+    std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0))
+}
+
+fn jobs_file() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("jobs.json"))
+}
+
+/// The jobs of earlier runs (the latest 200).
+fn load_jobs() -> Vec<Job> {
+    let Some(text) = jobs_file().and_then(|p| std::fs::read_to_string(p).ok()) else { return Vec::new() };
+    serde_json::from_str::<Value>(&text).ok().and_then(|v| v.as_array().map(|a| a.iter().filter_map(Job::from_json).collect())).unwrap_or_default()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ItemStatus {
     Waiting,
@@ -667,6 +777,10 @@ pub struct ConverterRust {
     last_output: QString,
     layout_mode: i32,
     output_format: i32,
+    jobs_json: QString,
+    watch_folder: QString,
+    watching: bool,
+    jobs_busy: bool,
     ocr_mode: i32,
     ocr_language: QString,
     ocr_dpi: i32,
@@ -748,6 +862,9 @@ pub struct ConverterRust {
     goto_after_edit: Option<i32>,
     /// Incremented for every preview render, so that stale results are dropped.
     render_gen: u64,
+    jobs: Vec<Job>,
+    next_job: u64,
+    watcher: Option<pdf2word_core::batch::Watcher>,
 }
 
 impl Drop for ConverterRust {
@@ -934,6 +1051,10 @@ impl Default for ConverterRust {
             last_output: QString::default(),
             layout_mode: 0,
             output_format: 0,
+            jobs_json: QString::from("[]"),
+            watch_folder: QString::default(),
+            watching: false,
+            jobs_busy: false,
             ocr_mode: 0,
             ocr_language: QString::from("auto"),
             ocr_dpi: 300,
@@ -998,10 +1119,16 @@ impl Default for ConverterRust {
             queued_preview: None,
             goto_after_edit: None,
             render_gen: 0,
+            jobs: Vec::new(),
+            next_job: 1,
+            watcher: None,
         };
         if let Some(v) = settings_file().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
             s.apply_settings(&v);
         }
+        s.jobs = load_jobs();
+        s.next_job = s.jobs.iter().map(|j| j.id + 1).max().unwrap_or(1);
+        s.jobs_json = QString::from(&Value::Array(s.jobs.iter().map(Job::json).collect()).to_string());
         // PDF2WORD_AUTOCONVERT=epub (or another format) converts to that format.
         if let Some(f) = std::env::var("PDF2WORD_AUTOCONVERT").ok().and_then(|f| f.parse::<OutputFormat>().ok()) {
             s.output_format = format_index(f);
@@ -1716,12 +1843,177 @@ impl qobject::Converter {
                 item.output = output_for(&item.input, folder.as_deref(), format);
             }
         }
+        self.as_mut().rewatch();
         self.sync_queue();
+    }
+
+    /// Publishes the jobs list to QML (newest first there) and keeps it for the next start.
+    fn sync_jobs(mut self: Pin<&mut Self>) {
+        let jobs = &mut self.as_mut().rust_mut().jobs;
+        if jobs.len() > 200 {
+            // The oldest finished ones go first.
+            let extra = jobs.len() - 200;
+            let mut removed = 0;
+            jobs.retain(|j| {
+                let drop = removed < extra && matches!(j.status, ItemStatus::Done | ItemStatus::Failed);
+                removed += usize::from(drop);
+                !drop
+            });
+        }
+        let list = Value::Array(self.rust().jobs.iter().map(Job::json).collect());
+        if let Some(path) = jobs_file() {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&path, list.to_string());
+        }
+        self.as_mut().set_jobs_json(QString::from(&list.to_string()));
+    }
+
+    /// A new watcher for the folder watched, after the format or the output folder changed.
+    fn rewatch(mut self: Pin<&mut Self>) {
+        if self.rust().watcher.is_none() {
+            return;
+        }
+        let dir = PathBuf::from(self.watch_folder().to_string());
+        let out = self.folder();
+        let format = format_at(*self.output_format());
+        self.as_mut().rust_mut().watcher = Some(pdf2word_core::batch::Watcher::new(&dir, out.as_deref(), format));
+    }
+
+    pub fn set_watch_folder_url(mut self: Pin<&mut Self>, url: &QUrl) {
+        match url_to_path(url).filter(|p| p.is_dir()) {
+            Some(dir) => {
+                let out = self.folder();
+                let format = format_at(*self.output_format());
+                self.as_mut().rust_mut().watcher = Some(pdf2word_core::batch::Watcher::new(&dir, out.as_deref(), format));
+                self.as_mut().set_watch_folder(qs(&dir));
+                self.as_mut().set_watching(true);
+                self.as_mut().append_log(&format!("Watching {} for PDFs", dir.display()));
+                self.poll_watch();
+            }
+            None => {
+                self.as_mut().rust_mut().watcher = None;
+                self.as_mut().set_watching(false);
+                self.as_mut().set_watch_folder(QString::default());
+            }
+        }
+    }
+
+    pub fn poll_watch(mut self: Pin<&mut Self>) {
+        let ready = match self.as_mut().rust_mut().watcher.as_mut() {
+            Some(w) => w.poll().map(|files| files.into_iter().map(|f| (w.output_for(&f), f)).collect::<Vec<_>>()),
+            None => return,
+        };
+        let files = match ready {
+            Ok(f) => f,
+            Err(e) => {
+                self.as_mut().set_status(QString::from(&format!("Watching stopped: {e:#}")));
+                self.as_mut().rust_mut().watcher = None;
+                self.as_mut().set_watching(false);
+                return;
+            }
+        };
+        if files.is_empty() {
+            return;
+        }
+        let format = format_at(*self.output_format());
+        for (output, input) in files {
+            let mut rust = self.as_mut().rust_mut();
+            if rust.jobs.iter().any(|j| j.input == input && matches!(j.status, ItemStatus::Waiting | ItemStatus::Converting)) {
+                continue;
+            }
+            let id = rust.next_job;
+            rust.next_job += 1;
+            rust.jobs.push(Job { id, input, output, format, watched: true, status: ItemStatus::Waiting, time: now_secs(), seconds: 0.0, message: String::new() });
+        }
+        self.as_mut().sync_jobs();
+        self.run_next_job();
+    }
+
+    /// Starts the next waiting job, unless one is running or the list of
+    /// files is being converted.
+    fn run_next_job(mut self: Pin<&mut Self>) {
+        if *self.jobs_busy() || *self.busy() {
+            return;
+        }
+        let Some(k) = self.rust().jobs.iter().position(|j| j.status == ItemStatus::Waiting) else { return };
+        let mut opts = self.options();
+        opts.pages = None;
+        let job = {
+            let mut rust = self.as_mut().rust_mut();
+            let job = &mut rust.jobs[k];
+            job.status = ItemStatus::Converting;
+            job.time = now_secs();
+            job.message.clear();
+            job.clone()
+        };
+        opts.format = Some(job.format);
+        self.as_mut().set_jobs_busy(true);
+        self.as_mut().append_log(&format!("▶ {} → {}", job.input.display(), job.output.display()));
+        self.as_mut().sync_jobs();
+        let qt_thread = self.qt_thread();
+        std::thread::spawn(move || {
+            if let Some(dir) = job.output.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let start = std::time::Instant::now();
+            let result = pdf2word_core::convert(&job.input, &job.output, &opts, None, &mut |_| {});
+            let seconds = start.elapsed().as_secs_f32();
+            let (status, message) = match result {
+                Ok(r) => {
+                    let ocr = if r.ocr_pages.is_empty() { String::new() } else { format!(", OCR on {}", r.ocr_pages.len()) };
+                    let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+                    (ItemStatus::Done, format!("{}, {}{ocr}", plural(r.pages, "page"), plural(r.tables, "table")))
+                }
+                Err(e) => (ItemStatus::Failed, format!("{e:#}")),
+            };
+            let _ = qt_thread.queue(move |mut obj| {
+                let mark = if status == ItemStatus::Done { "✔" } else { "✖" };
+                obj.as_mut().append_log(&format!("{mark} {}: {message}", job.input.display()));
+                {
+                    let mut rust = obj.as_mut().rust_mut();
+                    if let Some(j) = rust.jobs.iter_mut().find(|j| j.id == job.id) {
+                        j.status = status;
+                        j.seconds = seconds;
+                        j.message = message;
+                    }
+                    if job.watched {
+                        if let Some(w) = rust.watcher.as_mut() {
+                            w.done(&job.input);
+                        }
+                    }
+                }
+                obj.as_mut().set_jobs_busy(false);
+                obj.as_mut().sync_jobs();
+                obj.run_next_job();
+            });
+        });
+    }
+
+    pub fn retry_job(mut self: Pin<&mut Self>, id: i32) {
+        if let Some(j) = self.as_mut().rust_mut().jobs.iter_mut().find(|j| j.id as i32 == id && matches!(j.status, ItemStatus::Done | ItemStatus::Failed)) {
+            j.status = ItemStatus::Waiting;
+            j.message.clear();
+        }
+        self.as_mut().sync_jobs();
+        self.run_next_job();
+    }
+
+    pub fn remove_job(mut self: Pin<&mut Self>, id: i32) {
+        self.as_mut().rust_mut().jobs.retain(|j| j.id as i32 != id || j.status == ItemStatus::Converting);
+        self.sync_jobs();
+    }
+
+    pub fn clear_jobs(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().jobs.retain(|j| matches!(j.status, ItemStatus::Waiting | ItemStatus::Converting));
+        self.sync_jobs();
     }
 
     pub fn set_format(mut self: Pin<&mut Self>, index: i32) {
         let format = format_at(index);
         self.as_mut().set_output_format(format_index(format));
+        self.as_mut().rewatch();
         // Files not yet converted (or to convert again) take the new extension.
         for item in self.as_mut().rust_mut().queue.iter_mut() {
             if item.status != ItemStatus::Converting {
@@ -1883,6 +2175,17 @@ impl qobject::Converter {
         self.save_settings();
         let opts = self.options();
         let opts_format = opts.format.unwrap_or_default();
+        // Each file is a job of the jobs list too.
+        let first_job = {
+            let mut rust = self.as_mut().rust_mut();
+            let first = rust.next_job;
+            rust.next_job += jobs.len() as u64;
+            for (k, (_, input, output)) in jobs.iter().enumerate() {
+                rust.jobs.push(Job { id: first + k as u64, input: input.clone(), output: output.clone(), format: opts_format, watched: false, status: ItemStatus::Waiting, time: now_secs(), seconds: 0.0, message: String::new() });
+            }
+            first
+        };
+        self.as_mut().sync_jobs();
         // A page range only makes sense for a single file.
         let single = jobs.len() == 1;
         let token = CancelToken::new();
@@ -1908,6 +2211,7 @@ impl qobject::Converter {
                     opts.pages = None;
                 }
                 let line = format!("▶ {} → {}", input.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), output.display());
+                let job_id = first_job + k as u64;
                 let _ = qt_thread.queue(move |mut obj| {
                     obj.as_mut().append_log(&line);
                     if let Some(item) = obj.as_mut().rust_mut().queue.get_mut(index) {
@@ -1915,6 +2219,11 @@ impl qobject::Converter {
                         item.progress = 0.0;
                         item.message.clear();
                     }
+                    if let Some(j) = obj.as_mut().rust_mut().jobs.iter_mut().find(|j| j.id == job_id) {
+                        j.status = ItemStatus::Converting;
+                        j.time = now_secs();
+                    }
+                    obj.as_mut().sync_jobs();
                     obj.as_mut().sync_queue();
                 });
                 if let Some(dir) = output.parent() {
@@ -1942,7 +2251,7 @@ impl qobject::Converter {
                                 set_item(&mut obj, done as f64 / pages.max(1) as f64 * 0.95);
                                 obj.as_mut().sync_queue();
                             }
-                            Progress::Writing => obj.as_mut().set_status(QString::from("Writing DOCX…")),
+                            Progress::Writing => obj.as_mut().set_status(QString::from("Writing…")),
                             Progress::Warning(w) => obj.as_mut().append_log(&format!("  ⚠ {w}")),
                             Progress::Finished { .. } => {}
                         }
@@ -1973,11 +2282,17 @@ impl qobject::Converter {
                 let _ = qt_thread.queue(move |mut obj| {
                     let mark = if status == ItemStatus::Done { "✔" } else { "✖" };
                     obj.as_mut().append_log(&format!("{mark} {message}"));
+                    if let Some(j) = obj.as_mut().rust_mut().jobs.iter_mut().find(|j| j.id == job_id) {
+                        j.status = status;
+                        j.seconds = secs;
+                        j.message = message.clone();
+                    }
                     if let Some(item) = obj.as_mut().rust_mut().queue.get_mut(index) {
                         item.status = status;
                         item.progress = if status == ItemStatus::Done { 1.0 } else { 0.0 };
                         item.message = message;
                     }
+                    obj.as_mut().sync_jobs();
                     obj.as_mut().sync_queue();
                 });
             }
@@ -1992,6 +2307,13 @@ impl qobject::Converter {
                         item.progress = 0.0;
                     }
                 }
+                for j in obj.as_mut().rust_mut().jobs.iter_mut() {
+                    if j.id >= first_job && j.id < first_job + total as u64 && matches!(j.status, ItemStatus::Waiting | ItemStatus::Converting) {
+                        j.status = ItemStatus::Failed;
+                        j.message = "Cancelled".into();
+                    }
+                }
+                obj.as_mut().sync_jobs();
                 obj.as_mut().set_busy(false);
                 obj.as_mut().sync_queue();
                 let msg = if cancelled {
@@ -2023,6 +2345,8 @@ impl qobject::Converter {
                 obj.as_mut().set_progress(if success { 1.0 } else { 0.0 });
                 obj.as_mut().set_status(QString::from(&msg));
                 obj.as_mut().finished(success, QString::from(&msg));
+                // Files from the watched folder waited for this.
+                obj.run_next_job();
             });
         });
     }

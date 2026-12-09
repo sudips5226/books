@@ -92,7 +92,8 @@ are left out:
   `structure` (headers/footers, lists, footnotes, styles), `navigate` (outline, links, TOC, comments, controls),
   `reflow` (continuous mode), `math` (equations → OMML), `metrics` (font widths, compensation),
   `embed` (font embedding), `truetype` (Type 1/CFF outlines rebuilt as TrueType), `docx` (writer),
-  `export` (the ODT, HTML, Markdown, EPUB and XLSX writers), `edit` (PDF text editing)
+  `export` (the ODT, HTML, Markdown, EPUB and XLSX writers), `batch` (watching a folder for
+  finished PDFs), `edit` (PDF text editing)
 * `crates/cli`: `pdf2word` command-line front-end
 * `crates/gui`: Qt Quick application (`src/converter.rs` QObject bridge + `qml/Main.qml`)
 * `tools/`: `fetch-pdfium.sh` (prebuilt PDFium download), `make_test_pdfs.py` and `math-fixture.tex`
@@ -208,6 +209,17 @@ Markdown, e-book, or an Excel workbook of the tables: the files' names take
 its extension), the layout mode (for Word) and the content, structure and OCR options; they are
 remembered for the next start. Conversions run in the background and can be
 cancelled.
+
+**Jobs…** under the file list shows every conversion, newest first, from the
+list and from a watched folder: when it ran, how long it took, what it made
+(pages, tables, OCR) or why it failed, with **Open**, **Retry** and **×**
+for each, and it is kept between sessions. **Watch a folder…** in it converts
+each PDF that arrives in that folder, with the Output box's format, options
+and output folder, as soon as the file has stopped changing (a PDF that
+is still being copied is left until it is whole); files whose converted
+copy is newer are skipped. The folder is checked every two seconds
+until **Stop watching**; files that arrive during a list conversion wait
+for it.
 
 **Edit text** outlines the page's text. In **Lines** mode click a line and
 type on the page itself (right-to-left lines from their right edge, a
@@ -737,6 +749,9 @@ pdf2word statements/*.pdf -f xlsx -o tables/   # the tables of each, as workbook
 pdf2word book.pdf -m continuous             # one flowing document, Word columns
 pdf2word scan.pdf --ocr always -l eng+deu   # force OCR, several languages
 pdf2word a.pdf b.pdf c.pdf -o converted/    # batch
+pdf2word --watch inbox/ -o converted/ -f odt   # convert each PDF that arrives, until Ctrl-C
+pdf2word --watch inbox/ --once --json       # what is there now, one JSON line per file
+pdf2word *.pdf --json | jq -r 'select(.ok|not).input'   # the files that failed
 pdf2word big.pdf -p 1-5,10-                 # page selection
 pdf2word in.pdf --replace "2023=2024" --replace "Acme=Acme Ltd" -o fixed.pdf
                                             # correct the PDF's text (no conversion)
@@ -806,6 +821,18 @@ not valid.
 `--searchable` gives the scanned pages an invisible text layer (default
 `<input>-searchable.pdf`), using `--lang`, `--ocr-dpi`, `--pages`,
 `--tessdata`, `--no-straighten` and `--threads`.
+`--watch FOLDER` converts each PDF that arrives in FOLDER (into `-o` if
+given, else next to it) once it has stopped changing, checking every
+`--interval` seconds (2 by default) until Ctrl-C; PDFs already converted
+(their output is newer) are skipped, and `--once` converts what is there
+and stops. `--json` prints one JSON object per line on standard output
+instead of the progress text (log messages go to standard error): for a
+conversion `input`, `output`, `format`, `ok`, `pages`, `paragraphs`,
+`tables`, `images`, `ocr_pages`, `ocr_language`, `embedded_fonts`,
+`running_heads`, `warnings` and `seconds` (or `error` when it failed); with
+`--pdfua-check` the file, whether it `passes`, whether it claims PDF/UA,
+and its `errors` and `issues`; with `--verify-signatures` the file and its
+`signatures`. The exit code is still non-zero when a file fails.
 
 ### Library
 
@@ -830,7 +857,8 @@ ToUnicode parsing, font rebuilding and obfuscation, bidi reordering, list
 markers, hyphenation, paragraph and column detection, the equation parser,
 skew estimation, language detection, table-of-contents lines, paragraph and
 table joining, the DOCX writer and the other formats' writers (list
-numbering in ODT, Markdown escaping, numbers read from table cells).
+numbering in ODT, Markdown escaping, numbers read from table cells), and a
+watched folder handing over a file only once it stops changing.
 Integration tests
 (`crates/core/tests/convert.rs`) convert the sample PDFs in
 `crates/core/tests/fixtures`. Regenerate them with
@@ -941,8 +969,8 @@ python3 tools/ui_shots.py check --bin target/release/pdf2word-gui   # needs Pill
 python3 tools/ui_shots.py update --bin target/release/pdf2word-gui  # after an intended change
 ```
 
-Twenty-four scenes open a fixture in the app off screen, run one of its demos
-(opening a PDF, the detected structure of a page of equations and of a page of review marks, a LaTeX paper converted with its Type 1 fonts embedded, a small book converted with headers that follow its chapters, a report converted to an e-book, Hebrew and Arabic lists found, a paragraph of vertical Japanese rewritten down its columns, editing a line, find and replace, a paragraph flowing around
+Twenty-five scenes open a fixture in the app off screen, run one of its demos
+(opening a PDF, the detected structure of a page of equations and of a page of review marks, a LaTeX paper converted with its Type 1 fonts embedded, a small book converted with headers that follow its chapters, a report converted to an e-book, a folder watched with its PDFs converted in the jobs list, Hebrew and Arabic lists found, a paragraph of vertical Japanese rewritten down its columns, editing a line, find and replace, a paragraph flowing around
 a table on to the next page, comments, headers and a
 watermark, a shape, the accessibility panel, a file made PDF/UA-1, form fields placed, a file made smaller, a file signed, comparing, a scan made
 searchable and searched, a line of a scan rewritten, words of a scan

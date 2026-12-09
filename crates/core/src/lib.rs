@@ -19,6 +19,7 @@
 #![allow(clippy::needless_range_loop)]
 
 pub mod annots;
+pub mod batch;
 pub mod docx;
 pub mod edit;
 pub mod embed;
