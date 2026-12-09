@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use anyhow::{anyhow, bail, Context};
+use anyhow::{anyhow, bail};
 use lopdf::{dictionary, Dictionary, Object, ObjectId};
 
 use super::fonts::{deref, obj_num};
@@ -46,8 +46,7 @@ pub enum LinkChange {
 
 /// The links of a page (from 0).
 pub fn page_links(input: &Path, password: Option<&str>, page: usize) -> anyhow::Result<Vec<LinkItem>> {
-    let bytes = std::fs::read(input).with_context(|| format!("could not read {}", input.display()))?;
-    let doc = super::load_lopdf(&bytes, password)?;
+    let doc = super::shared_lopdf(input, password)?;
     let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
     let page_id = *pages.get(page).ok_or_else(|| anyhow!("page {} does not exist", page + 1))?;
     Ok(links_of(&doc, &pages, page_id))
@@ -292,6 +291,11 @@ impl Geometry {
         let c = boxed(b"CropBox").or_else(|| boxed(b"MediaBox")).unwrap_or([0.0, 0.0, 612.0, 792.0]);
         let rot = inherited(b"Rotate").and_then(|o| o.as_i64().ok()).unwrap_or(0).rem_euclid(360);
         Geometry { c, rot }
+    }
+
+    /// The page's rotation in degrees (0, 90, 180 or 270).
+    pub(super) fn rotation(&self) -> i64 {
+        self.rot
     }
 
     /// User space (left, bottom, right, top) → (x, y, w, h) fractions of the display.

@@ -6,8 +6,10 @@
 //! encoding (simple TrueType) or CID-to-glyph map (Type0 / Identity-H), and
 //! rebuild a TrueType font with a proper Unicode `cmap`, a `name` table whose
 //! family matches the name used in the document, and the `OS/2`/`post` tables
-//! Word requires. Fonts whose licence forbids embedding (`fsType` restricted),
-//! CFF-flavoured fonts and Office's standard fonts are left alone.
+//! Word requires. Type 1 and CFF programs (LaTeX and print PDFs) are first
+//! rebuilt as TrueType outlines ([`crate::truetype`]). Fonts whose licence
+//! forbids embedding (`fsType` restricted) and Office's standard fonts are left
+//! alone.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -73,7 +75,8 @@ fn stream_data(o: Option<&Object>) -> Option<Vec<u8>> {
     }
 }
 
-/// Reads all embedded TrueType font programs of a PDF.
+/// Reads all embedded font programs of a PDF (Type 1 and CFF ones rebuilt as
+/// TrueType).
 pub fn read_pdf_fonts(path: &Path, password: Option<&str>) -> anyhow::Result<Vec<PdfFontProgram>> {
     let bytes = std::fs::read(path)?;
     let doc = match password {
@@ -90,8 +93,9 @@ pub fn read_pdf_fonts(path: &Path, password: Option<&str>) -> anyhow::Result<Vec
         let base_font = name_of(dict_get(&doc, font, b"BaseFont")).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default();
         let to_unicode = stream_data(dict_get(&doc, font, b"ToUnicode")).map(|d| parse_cmap(&d)).unwrap_or_default();
         let program = match name_of(dict_get(&doc, font, b"Subtype")) {
-            Some(b"TrueType") => simple_truetype(&doc, font, &to_unicode),
-            Some(b"Type0") => type0(&doc, font, &to_unicode),
+            Some(b"TrueType") => simple_truetype(&doc, font, &to_unicode).or_else(|| simple_outlines(&doc, font, &to_unicode)),
+            Some(b"Type1") | Some(b"MMType1") => simple_outlines(&doc, font, &to_unicode),
+            Some(b"Type0") => type0(&doc, font, &to_unicode).or_else(|| cid_cff(&doc, font, &to_unicode)),
             _ => None,
         };
         if let Some((data, map)) = program {
@@ -207,6 +211,299 @@ fn type0(doc: &Document, font: &lopdf::Dictionary, to_unicode: &HashMap<u32, Str
         }
     }
     Some((data, map))
+}
+
+/// Quadratic contours of a glyph (x, y, on curve).
+type Contours = Vec<Vec<(f32, f32, bool)>>;
+
+/// A Type 1 or CFF font program of a PDF font.
+enum Outlines {
+    Type1(Box<read_fonts::ps::type1::Type1Font>),
+    Cff(Vec<u8>),
+}
+
+impl Outlines {
+    /// The program in a font descriptor (`FontFile`, or `FontFile3` with CFF
+    /// data, bare or inside an OpenType font).
+    fn load(doc: &Document, desc: &lopdf::Dictionary) -> Option<Self> {
+        if let Some(data) = stream_data(dict_get(doc, desc, b"FontFile")) {
+            return read_fonts::ps::type1::Type1Font::new(&data).ok().map(|f| Outlines::Type1(Box::new(f)));
+        }
+        let file3 = dict_get(doc, desc, b"FontFile3")?;
+        let data = stream_data(Some(file3))?;
+        let cff = match as_dict(Some(file3)).and_then(|d| name_of(dict_get(doc, d, b"Subtype"))) {
+            Some(b"OpenType") => {
+                let face = ttf_parser::Face::parse(&data, 0).ok()?;
+                face.raw_face().table(ttf_parser::Tag::from_bytes(b"CFF "))?.to_vec()
+            }
+            _ => data,
+        };
+        ttf_parser::cff::Table::parse(&cff)?;
+        Some(Outlines::Cff(cff))
+    }
+
+    fn upem(&self) -> u16 {
+        let u = match self {
+            Outlines::Type1(f) => f.upem() as f32,
+            Outlines::Cff(d) => ttf_parser::cff::Table::parse(d).map(|t| t.matrix().sx).filter(|s| *s > 0.0).map(|s| 1.0 / s).unwrap_or(1000.0),
+        };
+        u.round().clamp(16.0, 16384.0) as u16
+    }
+
+    /// Glyph ids by glyph name.
+    fn names(&self) -> HashMap<String, u16> {
+        match self {
+            Outlines::Type1(f) => f.glyph_names().map(|(g, n)| (n.to_string(), g.to_u32() as u16)).collect(),
+            Outlines::Cff(d) => {
+                let Some(t) = ttf_parser::cff::Table::parse(d) else { return HashMap::new() };
+                (0..t.number_of_glyphs()).filter_map(|g| Some((t.glyph_name(ttf_parser::GlyphId(g))?.to_string(), g))).collect()
+            }
+        }
+    }
+
+    /// The glyph name and id the font's own encoding gives a code.
+    fn builtin(&self, code: u8) -> Option<(String, u16)> {
+        match self {
+            Outlines::Type1(f) => {
+                let enc = f.encoding()?;
+                Some((enc.glyph_name(code)?.to_string(), enc.map(code)?.to_u32() as u16))
+            }
+            Outlines::Cff(d) => {
+                let t = ttf_parser::cff::Table::parse(d)?;
+                let g = t.glyph_index(code)?;
+                Some((t.glyph_name(g).unwrap_or_default().to_string(), g.0))
+            }
+        }
+    }
+
+    /// A glyph's outline (font units) and its own advance width.
+    fn glyph(&self, gid: u16) -> Option<(Contours, f32)> {
+        let mut pen = crate::truetype::QuadPen::default();
+        let advance = match self {
+            Outlines::Type1(f) => f.draw(read_fonts::types::GlyphId::new(gid as u32), None, &mut pen).ok()?.unwrap_or(0.0),
+            Outlines::Cff(d) => {
+                let t = ttf_parser::cff::Table::parse(d)?;
+                let g = ttf_parser::GlyphId(gid);
+                let _ = t.outline(g, &mut pen);
+                t.glyph_width(g).unwrap_or(0) as f32
+            }
+        };
+        Some((pen.into_contours(), advance))
+    }
+}
+
+/// Font-wide values from a font descriptor, in font units.
+fn descriptor_info(doc: &Document, desc: &lopdf::Dictionary, upem: u16) -> crate::truetype::FontInfo {
+    let num = |k: &[u8]| match dict_get(doc, desc, k) {
+        Some(Object::Integer(i)) => Some(*i as f32),
+        Some(Object::Real(r)) => Some(*r),
+        _ => None,
+    };
+    let k = upem as f32 / 1000.0;
+    let ascent = num(b"Ascent").filter(|a| *a > 0.0).unwrap_or(800.0) * k;
+    let descent = num(b"Descent").filter(|d| *d < 0.0).unwrap_or(-200.0) * k;
+    let flags = num(b"Flags").unwrap_or(0.0) as u32;
+    crate::truetype::FontInfo {
+        upem,
+        ascent: ascent.round() as i16,
+        descent: descent.round() as i16,
+        italic_angle: num(b"ItalicAngle").unwrap_or(0.0),
+        fixed_pitch: flags & 1 != 0,
+    }
+}
+
+/// Builds the TrueType font of `chars` (character → (source glyph, width in
+/// font units if the PDF gives one)) and returns it with its mapping.
+fn rebuild_outlines(program: &Outlines, info: &crate::truetype::FontInfo, chars: BTreeMap<char, (u16, Option<f32>)>) -> Option<(Vec<u8>, HashMap<char, u16>)> {
+    let mut glyphs = vec![crate::truetype::Glyph::default()];
+    let mut made: HashMap<(u16, u32), u16> = HashMap::new();
+    let mut map = HashMap::new();
+    for (c, (gid, width)) in chars {
+        let key = (gid, width.map(|w| w.to_bits()).unwrap_or(u32::MAX));
+        let new = match made.get(&key) {
+            Some(n) => *n,
+            None => {
+                let Some((contours, own)) = program.glyph(gid) else { continue };
+                glyphs.push(crate::truetype::Glyph { contours, advance: width.unwrap_or(own) });
+                let n = (glyphs.len() - 1) as u16;
+                made.insert(key, n);
+                n
+            }
+        };
+        map.insert(c, new);
+    }
+    if map.is_empty() || glyphs.len() >= 65535 {
+        return None;
+    }
+    // Text between words needs a space (TeX fonts have none): an empty glyph
+    // a third of an em wide, as in Computer Modern.
+    if let std::collections::hash_map::Entry::Vacant(e) = map.entry(' ') {
+        glyphs.push(crate::truetype::Glyph { contours: Vec::new(), advance: (info.upem / 3) as f32 });
+        let n = (glyphs.len() - 1) as u16;
+        e.insert(n);
+        map.entry('\u{A0}').or_insert(n);
+    }
+    Some((crate::truetype::build(&glyphs, info), map))
+}
+
+fn char_of_name(name: &str) -> Option<char> {
+    glyph_name_to_char(name).or_else(|| read_fonts::ps::agl::name_to_char(name)).filter(|c| !c.is_control())
+}
+
+/// A simple Type 1 or CFF font (or a TrueType one with CFF outlines).
+fn simple_outlines(doc: &Document, font: &lopdf::Dictionary, to_unicode: &HashMap<u32, String>) -> Option<(Vec<u8>, HashMap<char, u16>)> {
+    let desc = as_dict(dict_get(doc, font, b"FontDescriptor"))?;
+    let program = Outlines::load(doc, desc)?;
+    let upem = program.upem();
+    let names = program.names();
+    // Glyph names from the PDF's encoding: Differences over a named base.
+    let enc = dict_get(doc, font, b"Encoding");
+    let base = match enc {
+        Some(Object::Name(n)) => Some(n.as_slice()),
+        Some(Object::Dictionary(d)) => name_of(dict_get(doc, d, b"BaseEncoding")),
+        _ => None,
+    };
+    let mut code_names: BTreeMap<u8, String> = BTreeMap::new();
+    if let Some(Object::Dictionary(d)) = enc {
+        if let Some(Object::Array(diffs)) = dict_get(doc, d, b"Differences") {
+            let mut code = 0i64;
+            for item in diffs {
+                match obj(doc, item) {
+                    Object::Integer(i) => code = *i,
+                    Object::Name(n) => {
+                        if let Ok(c) = u8::try_from(code) {
+                            code_names.insert(c, String::from_utf8_lossy(n).into_owned());
+                        }
+                        code += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let first = match dict_get(doc, font, b"FirstChar") {
+        Some(Object::Integer(i)) => *i,
+        _ => 0,
+    };
+    let widths: Vec<Option<f32>> = match dict_get(doc, font, b"Widths") {
+        Some(Object::Array(a)) => a
+            .iter()
+            .map(|o| match obj(doc, o) {
+                Object::Integer(i) => Some(*i as f32),
+                Object::Real(r) => Some(*r),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut chars: BTreeMap<char, (u16, Option<f32>)> = BTreeMap::new();
+    for code in 0u8..=255 {
+        // The glyph: by the encoding's name, else by the font's own encoding.
+        let (name, gid) = match code_names.get(&code) {
+            Some(n) => match names.get(n) {
+                Some(g) => (n.clone(), *g),
+                None => continue,
+            },
+            None => {
+                let from_base = base.and_then(|b| standard_encoding(Some(b), code)).and_then(|c| {
+                    let mut buf = [0u8; 64];
+                    let n = read_fonts::ps::agl::char_to_name(c as u32, &mut buf)?.to_string();
+                    let g = *names.get(&n)?;
+                    Some((n, g))
+                });
+                match from_base.or_else(|| program.builtin(code)) {
+                    Some(v) => v,
+                    None => continue,
+                }
+            }
+        };
+        if gid == 0 || name == ".notdef" {
+            continue;
+        }
+        let ch = match to_unicode.get(&(code as u32)) {
+            Some(s) => {
+                let mut it = s.chars();
+                match (it.next(), it.next()) {
+                    (Some(c), None) => Some(c),
+                    _ => None,
+                }
+            }
+            None => char_of_name(&name),
+        };
+        let Some(ch) = ch.filter(|c| !c.is_control()) else { continue };
+        let width = usize::try_from(code as i64 - first).ok().and_then(|i| widths.get(i).copied().flatten()).filter(|w| *w > 0.0).map(|w| w * upem as f32 / 1000.0);
+        chars.entry(ch).or_insert((gid, width));
+    }
+    let info = descriptor_info(doc, desc, upem);
+    rebuild_outlines(&program, &info, chars)
+}
+
+/// A Type 0 font with CID-keyed CFF outlines (Identity-H or Identity-V).
+fn cid_cff(doc: &Document, font: &lopdf::Dictionary, to_unicode: &HashMap<u32, String>) -> Option<(Vec<u8>, HashMap<char, u16>)> {
+    let enc = name_of(dict_get(doc, font, b"Encoding"))?;
+    if enc != b"Identity-H" && enc != b"Identity-V" {
+        return None;
+    }
+    let desc_font = match dict_get(doc, font, b"DescendantFonts") {
+        Some(Object::Array(a)) => as_dict(a.first().map(|o| obj(doc, o)))?,
+        _ => return None,
+    };
+    if name_of(dict_get(doc, desc_font, b"Subtype")) != Some(b"CIDFontType0") {
+        return None;
+    }
+    let desc = as_dict(dict_get(doc, desc_font, b"FontDescriptor"))?;
+    let program = Outlines::load(doc, desc)?;
+    let Outlines::Cff(data) = &program else { return None };
+    let table = ttf_parser::cff::Table::parse(data)?;
+    // CID → glyph (a font that is not CID-keyed uses glyph ids as CIDs).
+    let by_cid: HashMap<u32, u16> = (0..table.number_of_glyphs()).filter_map(|g| Some((table.glyph_cid(ttf_parser::GlyphId(g))? as u32, g))).collect();
+    let upem = program.upem();
+    let num = |o: &Object| match obj(doc, o) {
+        Object::Integer(i) => Some(*i as f32),
+        Object::Real(r) => Some(*r),
+        _ => None,
+    };
+    let dw = dict_get(doc, desc_font, b"DW").and_then(num).unwrap_or(1000.0);
+    // Widths: [c [w1 w2 …] c_first c_last w …].
+    let mut widths: HashMap<u32, f32> = HashMap::new();
+    if let Some(Object::Array(w)) = dict_get(doc, desc_font, b"W") {
+        let mut i = 0;
+        while i < w.len() {
+            let Some(c) = num(&w[i]) else { break };
+            match w.get(i + 1).map(|o| obj(doc, o)) {
+                Some(Object::Array(list)) => {
+                    for (k, v) in list.iter().enumerate() {
+                        if let Some(v) = num(v) {
+                            widths.insert(c as u32 + k as u32, v);
+                        }
+                    }
+                    i += 2;
+                }
+                Some(_) => {
+                    let (Some(last), Some(v)) = (w.get(i + 1).and_then(num), w.get(i + 2).and_then(num)) else { break };
+                    for cid in c as u32..=(last as u32).min(c as u32 + 0xFFFF) {
+                        widths.insert(cid, v);
+                    }
+                    i += 3;
+                }
+                None => break,
+            }
+        }
+    }
+    let mut chars: BTreeMap<char, (u16, Option<f32>)> = BTreeMap::new();
+    for (cid, s) in to_unicode {
+        let mut it = s.chars();
+        let (Some(c), None) = (it.next(), it.next()) else { continue };
+        let gid = if by_cid.is_empty() { u16::try_from(*cid).ok() } else { by_cid.get(cid).copied() };
+        let Some(gid) = gid.filter(|g| *g != 0) else { continue };
+        if c.is_control() {
+            continue;
+        }
+        let w = widths.get(cid).copied().unwrap_or(dw) * upem as f32 / 1000.0;
+        chars.entry(c).or_insert((gid, Some(w)));
+    }
+    let info = descriptor_info(doc, desc, upem);
+    rebuild_outlines(&program, &info, chars)
 }
 
 /// Parses the `bfchar` / `bfrange` sections of a ToUnicode CMap.
@@ -396,7 +693,7 @@ fn checksum(d: &[u8]) -> u32 {
     sum
 }
 
-fn write_font(tables: &BTreeMap<[u8; 4], Vec<u8>>) -> Vec<u8> {
+pub(crate) fn write_font(tables: &BTreeMap<[u8; 4], Vec<u8>>) -> Vec<u8> {
     let n = tables.len() as u16;
     let mut pow = 1u16;
     let mut log = 0u16;
@@ -597,13 +894,15 @@ type FaceKey = (String, bool, bool);
 /// Characters used by a face and its runs as (text, PDF width, size).
 type FaceUse = (HashSet<char>, Vec<(String, f32, f32)>);
 
-/// Characters used per (family, bold, italic) in the laid-out pages.
+/// Characters used per (family, bold, italic) in the laid-out pages (a TeX
+/// font counted under its own name, not its Word stand-in's).
 fn used_chars(pages: &[PageLayout]) -> HashMap<FaceKey, FaceUse> {
     let mut used: HashMap<FaceKey, FaceUse> = HashMap::new();
     fn inl(v: &[Inline], used: &mut HashMap<FaceKey, FaceUse>) {
         for i in v {
             if let Inline::Text { text, style, pdf_width, .. } = i {
-                let e = used.entry((style.font.clone(), style.bold, style.italic)).or_default();
+                let family = style.source_font.clone().unwrap_or_else(|| style.font.clone());
+                let e = used.entry((family, style.bold, style.italic)).or_default();
                 e.0.extend(text.chars().filter(|c| !c.is_whitespace()));
                 if *pdf_width > 0.0 {
                     e.1.push((text.clone(), *pdf_width, style.size));
@@ -629,8 +928,32 @@ fn used_chars(pages: &[PageLayout]) -> HashMap<FaceKey, FaceUse> {
     used
 }
 
-/// Chooses which PDF fonts to embed and rebuilds them.
-pub fn select(pages: &[PageLayout], programs: &[PdfFontProgram]) -> Vec<EmbeddedFont> {
+/// The family a PDF font is embedded under: a TeX font's own name, else the
+/// family its name gives.
+fn program_family(base_font: &str) -> String {
+    crate::fonts::tex_family(base_font).unwrap_or_else(|| analyse_font_name(base_font).family)
+}
+
+/// Chooses which PDF fonts to embed and rebuilds them. Runs set in a Word
+/// stand-in for a TeX font whose program is embedded take the font's own
+/// name back, in the pages and in the headers, footers and footnotes.
+pub fn select(pages: &mut [PageLayout], structure: &mut DocStructure, programs: &[PdfFontProgram]) -> Vec<EmbeddedFont> {
+    let out = choose(pages, programs);
+    let own: HashSet<&str> = out.iter().map(|f| f.family.as_str()).collect();
+    crate::navigate::for_all_paragraphs(pages, structure, &mut |p: &mut Paragraph| {
+        for i in p.inlines.iter_mut() {
+            if let Inline::Text { style, .. } = i {
+                match &style.source_font {
+                    Some(f) if own.contains(f.as_str()) => style.font = f.clone(),
+                    _ => {}
+                }
+            }
+        }
+    });
+    out
+}
+
+fn choose(pages: &[PageLayout], programs: &[PdfFontProgram]) -> Vec<EmbeddedFont> {
     let used = used_chars(pages);
     let mut out: Vec<EmbeddedFont> = Vec::new();
     for ((family, bold, italic), (chars, runs)) in &used {
@@ -641,7 +964,7 @@ pub fn select(pages: &[PageLayout], programs: &[PdfFontProgram]) -> Vec<Embedded
         let mut best: Option<&PdfFontProgram> = None;
         for p in programs {
             let info = analyse_font_name(&p.base_font);
-            if !info.family.eq_ignore_ascii_case(family) {
+            if !program_family(&p.base_font).eq_ignore_ascii_case(family) {
                 continue;
             }
             let covers = chars.iter().all(|c| p.unicode_to_gid.contains_key(c));

@@ -1,22 +1,48 @@
-//! `pdf2word` – command-line PDF to DOCX converter.
+//! `pdf2word` – command-line PDF to DOCX (and ODT, HTML, Markdown, EPUB, XLSX) converter.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context};
 use clap::Parser;
+use pdf2word_core::export::OutputFormat;
 use pdf2word_core::{convert, CancelToken, ConvertOptions, LayoutMode, OcrMode, Progress};
 
 #[derive(Parser, Debug)]
-#[command(name = "pdf2word", version, about = "Convert PDF to Word (DOCX) preserving layout and formatting, with OCR for scanned pages")]
+#[command(name = "pdf2word", version, about = "Convert PDF to Word (DOCX) preserving layout and formatting, with OCR for scanned pages; also to ODT, HTML, Markdown, EPUB, or an Excel workbook of the tables")]
 struct Args {
     /// Input PDF file(s).
-    #[arg(required = true)]
+    #[arg(required_unless_present = "watch")]
     inputs: Vec<PathBuf>,
 
-    /// Output DOCX file (single input) or directory (multiple inputs).
+    /// Watch a folder: every PDF put there (or changed) is converted once it
+    /// is completely written, into -o FOLDER or next to it, until Ctrl-C.
+    #[arg(long, value_name = "FOLDER")]
+    watch: Option<PathBuf>,
+
+    /// Seconds between looks at the watched folder.
+    #[arg(long, default_value_t = 2.0, value_name = "SECONDS")]
+    interval: f32,
+
+    /// With --watch: convert the PDFs waiting in the folder, then stop.
+    #[arg(long)]
+    once: bool,
+
+    /// Print one JSON object per file on standard output, for scripts
+    /// (conversions, --watch, --verify-signatures, --pdfua-check); messages
+    /// go to standard error.
+    #[arg(long)]
+    json: bool,
+
+    /// Output file (single input) or directory (multiple inputs). Its
+    /// extension chooses the format unless --format is given.
     #[arg(short, long)]
     output: Option<PathBuf>,
+
+    /// What to write: `docx` (default), `odt`, `html`, `md` (Markdown, pictures
+    /// in a folder beside it), `epub`, or `xlsx` (the tables, a sheet each).
+    #[arg(short, long)]
+    format: Option<OutputFormat>,
 
     /// Layout strategy: `flow` (editable paragraphs, page by page), `continuous`
     /// (one flowing document: Word columns, paragraphs and tables joined across
@@ -176,6 +202,93 @@ struct Args {
     #[arg(long)]
     auto_tag: bool,
 
+    /// Check each input against PDF/UA-1 (the accessible PDF standard): the
+    /// requirements a program can test, with what --pdfua would fix itself
+    /// (nothing is converted). Fails when a requirement is not met.
+    #[arg(long)]
+    pdfua_check: bool,
+
+    /// Check each input's digital signatures: whether the signed content is
+    /// unchanged, the signature was made with its certificate's key, and
+    /// the file was changed after signing. Fails when one is invalid. Trust
+    /// in the certificate (who issued it, revocation) is not checked.
+    #[arg(long)]
+    verify_signatures: bool,
+
+    /// Sign the PDF with the key and certificate in a PKCS #12 file
+    /// (.p12/.pfx), as a PAdES signature over the whole file, written as an
+    /// update so earlier signatures stay valid; to --output (default
+    /// `<input>-signed.pdf`). Invisible unless --sign-box is given.
+    #[arg(long, value_name = "P12")]
+    sign: Option<PathBuf>,
+
+    /// Make the PDF smaller, written to --output (default `<input>-small.pdf`):
+    /// lossless (unused objects, duplicates, compression, thumbnails),
+    /// medium (also pictures at 150 dpi, photos as JPEG quality 80; the
+    /// default) or strong (96 dpi, quality 60, for e-mail).
+    #[arg(long, value_name = "LEVEL", num_args = 0..=1, default_missing_value = "medium")]
+    shrink: Option<String>,
+
+    /// With --shrink: scale pictures down to this many pixels per inch.
+    #[arg(long, value_name = "DPI")]
+    image_dpi: Option<f32>,
+
+    /// With --shrink: JPEG quality (1–100) for photos.
+    #[arg(long, value_name = "Q")]
+    jpeg_quality: Option<u8>,
+
+    /// Add a form field (repeatable), written to --output (default
+    /// `<input>-form.pdf`): KIND[+FLAGS]:NAME[/EXPORT]@PAGE:X,Y,W,H[=VALUE].
+    /// KIND is text, check, radio, combo, list or signature (an empty field
+    /// to sign later, e.g. with --sign and --sign-field); FLAGS are multiline,
+    /// required, readonly and editable; EXPORT is a check box's or radio
+    /// button's value when selected (radio buttons with one NAME are one
+    /// choice); the box is in fractions of the page from its top left; VALUE
+    /// is the starting text or choice ("on" selects a button). Example:
+    /// text+required:Name@1:0.1,0.8,0.35,0.03
+    #[arg(long = "add-field", value_name = "FIELD")]
+    add_field: Vec<String>,
+
+    /// With --add-field: the choices of a combo or list box (repeatable).
+    #[arg(long = "field-choices", value_name = "NAME=A|B|C")]
+    field_choices: Vec<String>,
+
+    /// With --sign: the PKCS #12 file's password (or set PDF2WORD_SIGN_PASSWORD).
+    #[arg(long, value_name = "PASSWORD")]
+    sign_password: Option<String>,
+
+    /// With --sign: why it is signed ("Approved").
+    #[arg(long, value_name = "TEXT")]
+    sign_reason: Option<String>,
+
+    /// With --sign: where it is signed.
+    #[arg(long, value_name = "TEXT")]
+    sign_location: Option<String>,
+
+    /// With --sign: the signature field's name (default Signature1, …).
+    #[arg(long, value_name = "NAME")]
+    sign_field: Option<String>,
+
+    /// With --sign: show the signature on page N in a box at X,Y of size W×H,
+    /// all fractions of the page from its top left, e.g. 1:0.55,0.85,0.4,0.08.
+    #[arg(long, value_name = "N:X,Y,W,H")]
+    sign_box: Option<String>,
+
+    /// Make the PDF a PDF/UA-1 document: fix what needs no person (marks,
+    /// metadata, tab order, fonts not embedded …) and, if nothing is left,
+    /// write it to --output (default `<input>-ua.pdf`) marked as PDF/UA-1.
+    /// With --auto-tag, --title and --doc-lang it tags it first.
+    #[arg(long)]
+    pdfua: bool,
+
+    /// Make scanned pages searchable: recognise them (OCR, with --lang,
+    /// --ocr-dpi, --pages) and put the text over the scan as an invisible
+    /// layer, so it can be searched, selected and copied while the pages
+    /// look exactly as before. Pages that already have text are left alone.
+    /// Writes --output (default `<input>-searchable.pdf`).
+    #[arg(long)]
+    searchable: bool,
+
     /// With --auto-tag (or alone, writing a PDF): the document's title.
     #[arg(long, value_name = "TEXT")]
     title: Option<String>,
@@ -183,6 +296,13 @@ struct Args {
     /// With --auto-tag (or alone, writing a PDF): the document's language, e.g. en-US.
     #[arg(long, value_name = "LANG")]
     doc_lang: Option<String>,
+
+    /// Alternative text for a picture (or formula) of a tagged PDF, N
+    /// counting them from 1 in the order --accessibility lists them, e.g.
+    /// `--alt "1=Company logo"`. Repeat for more; with --auto-tag, they are
+    /// those it tagged.
+    #[arg(long, value_name = "N=TEXT")]
+    alt: Vec<String>,
 
     /// With --replace/--fill: render each edited page before and after and
     /// report anything that changed outside the edited text (and text that
@@ -271,16 +391,40 @@ fn pdf_tools(args: &Args) -> anyhow::Result<()> {
     std::fs::create_dir_all(&tmp)?;
     let mut current = input.clone();
     let mut total = 0;
-    for (i, pair) in args.replace.iter().enumerate() {
+    let mut pairs = Vec::new();
+    for pair in &args.replace {
         let Some((old, new)) = pair.split_once('=') else { bail!("--replace expects OLD=NEW, got '{pair}'") };
-        let next = tmp.join(format!("step{i}.pdf"));
-        let opts = pdf2word_core::edit::FindOptions { match_case: args.match_case, whole_word: args.whole_word, regex: args.regex };
         if old.is_empty() {
             bail!("--replace: nothing to find in '{pair}'");
         }
-        let matches = pdf2word_core::edit::find_text(&current, pw, old, opts, args.pdfium.as_deref())?;
-        let n = matches.len();
-        if n > 0 {
+        pairs.push((old, new));
+    }
+    let opts = pdf2word_core::edit::FindOptions { match_case: args.match_case, whole_word: args.whole_word, regex: args.regex };
+    // Scanned pages first, all the replacements at once: their lines are
+    // recognised and the changed words rewritten in the picture, each line
+    // once (finding in an OCR layer would only change the invisible text).
+    let (scanned, in_scans) = if pairs.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let (edits, in_scans, scanned) = pdf2word_core::edit::scan_replace(&current, pw, &pairs, opts, &[], &args.lang, args.pdfium.as_deref())?;
+        if !edits.is_empty() {
+            let next = tmp.join("scans.pdf");
+            let report = pdf2word_core::edit::apply_edits(&current, pw, &edits, &next, args.pdfium.as_deref())?;
+            for note in report.notes {
+                log::warn!("{note}");
+            }
+            if args.check {
+                check(&current, &next, pw, &edits, args, "scanned pages")?;
+            }
+            current = next;
+        }
+        (scanned, in_scans)
+    };
+    for (i, (old, new)) in pairs.iter().copied().enumerate() {
+        let next = tmp.join(format!("step{i}.pdf"));
+        let matches: Vec<_> = pdf2word_core::edit::find_text(&current, pw, old, opts, args.pdfium.as_deref())?.into_iter().filter(|m| !scanned.contains(&m.page)).collect();
+        let n = matches.len() + in_scans[i];
+        if !matches.is_empty() {
             let edits = pdf2word_core::edit::match_edits(&current, pw, &matches, new, &Default::default(), args.pdfium.as_deref())?;
             let report = pdf2word_core::edit::apply_edits(&current, pw, &edits, &next, args.pdfium.as_deref())?;
             for note in report.notes {
@@ -294,7 +438,7 @@ fn pdf_tools(args: &Args) -> anyhow::Result<()> {
             log::info!("'{old}' → '{new}': {n} occurrence(s) replaced");
         }
         total += n;
-        if n > 0 {
+        if !matches.is_empty() {
             current = next;
         }
     }
@@ -378,11 +522,133 @@ fn check(before: &Path, after: &Path, pw: Option<&str>, edits: &[pdf2word_core::
     Ok(())
 }
 
+fn shrink(args: &Args) -> anyhow::Result<()> {
+    let level = args.shrink.as_deref().unwrap_or("medium");
+    let mut opts = pdf2word_core::edit::ShrinkOptions::preset(level).ok_or_else(|| anyhow::anyhow!("--shrink is lossless, medium or strong, not {level}"))?;
+    if let Some(dpi) = args.image_dpi {
+        if !(10.0..=2400.0).contains(&dpi) {
+            bail!("--image-dpi takes 10 to 2400");
+        }
+        opts.image_dpi = Some(dpi);
+        opts.lossy = true;
+    }
+    if let Some(q) = args.jpeg_quality {
+        if !(1..=100).contains(&q) {
+            bail!("--jpeg-quality takes 1 to 100");
+        }
+        opts.jpeg_quality = q;
+    }
+    for input in &args.inputs {
+        let output = match (&args.output, args.inputs.len()) {
+            (Some(o), 1) => o.clone(),
+            (Some(dir), _) if dir.is_dir() => dir.join(format!("{}-small.pdf", input.file_stem().unwrap_or_default().to_string_lossy())),
+            (Some(_), _) => bail!("with several files, --output is a folder"),
+            (None, _) => input.with_file_name(format!("{}-small.pdf", input.file_stem().unwrap_or_default().to_string_lossy())),
+        };
+        let r = pdf2word_core::edit::shrink_pdf(input, args.password.as_deref(), &output, &opts, args.pdfium.as_deref())?;
+        println!("{}: {}", input.display(), r.summary());
+        for n in &r.notes {
+            println!("  {n}");
+        }
+        println!("  wrote {}", output.display());
+    }
+    Ok(())
+}
+
+/// "KIND[+FLAGS]:NAME[/EXPORT]@PAGE:X,Y,W,H[=VALUE]" → a field.
+fn parse_field(spec: &str) -> anyhow::Result<pdf2word_core::edit::NewField> {
+    use pdf2word_core::edit::{FieldKind, NewField};
+    let bad = |why: &str| anyhow::anyhow!("--add-field {spec}: {why} (KIND[+FLAGS]:NAME[/EXPORT]@PAGE:X,Y,W,H[=VALUE])");
+    let (head, value) = match spec.split_once('=') {
+        Some((h, v)) => (h, v.to_string()),
+        None => (spec, String::new()),
+    };
+    let (kind, rest) = head.split_once(':').ok_or_else(|| bad("no kind"))?;
+    let mut parts = kind.split('+');
+    let kind = FieldKind::parse(parts.next().unwrap_or_default()).ok_or_else(|| bad("the kind is text, check, radio, combo, list or signature"))?;
+    let mut f = NewField { kind, value, ..Default::default() };
+    for flag in parts {
+        match flag.trim().to_lowercase().as_str() {
+            "multiline" => f.multiline = true,
+            "required" => f.required = true,
+            "readonly" | "read-only" => f.read_only = true,
+            "editable" => f.editable = true,
+            other => return Err(bad(&format!("unknown flag {other}"))),
+        }
+    }
+    let (name, place) = rest.rsplit_once('@').ok_or_else(|| bad("no @PAGE:X,Y,W,H"))?;
+    let (name, export) = name.split_once('/').unwrap_or((name, ""));
+    f.name = name.trim().to_string();
+    f.export = export.trim().to_string();
+    let (page, rect) = place.split_once(':').ok_or_else(|| bad("no page"))?;
+    let page: usize = page.trim().parse().ok().filter(|p| *p > 0).ok_or_else(|| bad("pages count from 1"))?;
+    let v: Vec<f32> = rect.split(',').map(|x| x.trim().parse::<f32>()).collect::<Result<_, _>>().map_err(|_| bad("the box is four numbers"))?;
+    if v.len() != 4 || v.iter().any(|x| !(0.0..=1.0).contains(x)) {
+        return Err(bad("the box is four fractions of the page"));
+    }
+    f.page = page - 1;
+    f.rect = [v[0], v[1], v[2], v[3]];
+    Ok(f)
+}
+
+fn add_fields(args: &Args) -> anyhow::Result<()> {
+    let [input] = args.inputs.as_slice() else { bail!("this works on one PDF at a time") };
+    let output = args.output.clone().unwrap_or_else(|| input.with_file_name(format!("{}-form.pdf", input.file_stem().unwrap_or_default().to_string_lossy())));
+    if output.extension().is_none_or(|e| !e.eq_ignore_ascii_case("pdf")) {
+        bail!("the output is a PDF file: {}", output.display());
+    }
+    let mut fields = args.add_field.iter().map(|s| parse_field(s)).collect::<anyhow::Result<Vec<_>>>()?;
+    for c in &args.field_choices {
+        let (name, list) = c.split_once('=').ok_or_else(|| anyhow::anyhow!("--field-choices takes NAME=A|B|C, not {c}"))?;
+        let f = fields.iter_mut().find(|f| f.name == name.trim()).ok_or_else(|| anyhow::anyhow!("--field-choices {name}: no --add-field with that name"))?;
+        f.options = list.split('|').map(|o| o.trim().to_string()).filter(|o| !o.is_empty()).collect();
+    }
+    let names = pdf2word_core::edit::add_form_fields(input, args.password.as_deref(), &fields, &output, args.pdfium.as_deref())?;
+    println!("added {} field(s): {}", names.len(), names.join(", "));
+    println!("wrote {}", output.display());
+    Ok(())
+}
+
+fn sign(args: &Args) -> anyhow::Result<()> {
+    let [input] = args.inputs.as_slice() else { bail!("this works on one PDF at a time") };
+    let output = args.output.clone().unwrap_or_else(|| input.with_file_name(format!("{}-signed.pdf", input.file_stem().unwrap_or_default().to_string_lossy())));
+    if output.extension().is_none_or(|e| !e.eq_ignore_ascii_case("pdf")) {
+        bail!("the output is a PDF file: {}", output.display());
+    }
+    let visible = match &args.sign_box {
+        Some(b) => {
+            let bad = || anyhow::anyhow!("--sign-box takes N:X,Y,W,H (page, then fractions of the page), not {b}");
+            let (page, rect) = b.split_once(':').ok_or_else(bad)?;
+            let page: usize = page.trim().parse().map_err(|_| bad())?;
+            let v: Vec<f32> = rect.split(',').map(|x| x.trim().parse::<f32>()).collect::<Result<_, _>>().map_err(|_| bad())?;
+            if page == 0 || v.len() != 4 || v.iter().any(|x| !(0.0..=1.0).contains(x)) {
+                return Err(bad());
+            }
+            Some((page - 1, [v[0], v[1], v[2], v[3]]))
+        }
+        None => None,
+    };
+    let opts = pdf2word_core::edit::SignOptions {
+        certificate: args.sign.clone().unwrap_or_default(),
+        certificate_password: args.sign_password.clone().or_else(|| std::env::var("PDF2WORD_SIGN_PASSWORD").ok()).unwrap_or_default(),
+        field: args.sign_field.clone(),
+        reason: args.sign_reason.clone().unwrap_or_default(),
+        location: args.sign_location.clone().unwrap_or_default(),
+        contact: String::new(),
+        visible,
+    };
+    let c = pdf2word_core::edit::sign_pdf(input, args.password.as_deref(), &output, &opts)?;
+    println!("{}", c.summary());
+    println!("wrote {}", output.display());
+    Ok(())
+}
+
 fn tag_pdf(args: &Args) -> anyhow::Result<()> {
     use pdf2word_core::edit::{apply_access, auto_tag, AccessChange};
     let [input] = args.inputs.as_slice() else { bail!("this works on one PDF at a time") };
     let pw = args.password.as_deref();
-    let output = args.output.clone().unwrap_or_else(|| input.with_file_name(format!("{}-tagged.pdf", input.file_stem().unwrap_or_default().to_string_lossy())));
+    let suffix = if args.pdfua { "ua" } else { "tagged" };
+    let output = args.output.clone().unwrap_or_else(|| input.with_file_name(format!("{}-{suffix}.pdf", input.file_stem().unwrap_or_default().to_string_lossy())));
     if output.extension().is_none_or(|e| !e.eq_ignore_ascii_case("pdf")) {
         bail!("the output is a PDF file: {}", output.display());
     }
@@ -411,12 +677,83 @@ fn tag_pdf(args: &Args) -> anyhow::Result<()> {
         }
         source = output.clone();
     }
+    if !args.alt.is_empty() {
+        let info = pdf2word_core::edit::accessibility(&source, pw, args.pdfium.as_deref())?;
+        let pictures: Vec<usize> = info.elements.iter().filter(|e| matches!(e.role.as_str(), "Figure" | "Formula")).map(|e| e.id).collect();
+        for a in &args.alt {
+            let (n, text) = a.split_once('=').ok_or_else(|| anyhow::anyhow!("--alt takes N=TEXT, not {a}"))?;
+            let n: usize = n.trim().parse().map_err(|_| anyhow::anyhow!("--alt: {n} is not a picture number"))?;
+            let elem = *pictures.get(n.wrapping_sub(1)).ok_or_else(|| anyhow::anyhow!("--alt: there is no picture {n} ({} tagged)", pictures.len()))?;
+            changes.push(AccessChange::Alt { elem, text: text.to_string() });
+        }
+    }
     if !changes.is_empty() {
         let tmp = output.with_extension("access.pdf");
         apply_access(&source, pw, &changes, &tmp)?;
         std::fs::rename(&tmp, &output)?;
+        source = output.clone();
+    }
+    if args.pdfua {
+        let r = pdf2word_core::edit::mark_pdfua(&source, pw, &output, args.pdfium.as_deref())?;
+        if !r.passes() {
+            print!("{}", r.report());
+            let what = if args.auto_tag { "tagged" } else { "changed" };
+            let kept = if source == output { format!(" (the {what} PDF is in {}, not marked)", output.display()) } else { String::new() };
+            bail!("not marked as PDF/UA-1: {} problem(s) need a person (see above){kept}", r.left_for_people());
+        }
+        if !args.quiet {
+            for f in &r.fixed {
+                log::info!("Fixed: {f}");
+            }
+            log::info!("Marked as PDF/UA-1");
+        }
     }
     if !args.quiet {
+        log::info!("Written to {}", output.display());
+    }
+    Ok(())
+}
+
+fn searchable(args: &Args) -> anyhow::Result<()> {
+    use pdf2word_core::edit::{make_searchable, SearchableOptions};
+    let [input] = args.inputs.as_slice() else { bail!("this works on one PDF at a time") };
+    let pw = args.password.as_deref();
+    let output = args.output.clone().unwrap_or_else(|| input.with_file_name(format!("{}-searchable.pdf", input.file_stem().unwrap_or_default().to_string_lossy())));
+    if output.extension().is_none_or(|e| !e.eq_ignore_ascii_case("pdf")) {
+        bail!("the output is a PDF file: {}", output.display());
+    }
+    let pages = match &args.pages {
+        Some(spec) => Some(pdf2word_core::parse_page_range(spec, pdf2word_core::inspect(input, pw, args.pdfium.as_deref())?.pages)?),
+        None => None,
+    };
+    let opts = SearchableOptions {
+        language: args.lang.clone(),
+        tessdata: args.tessdata.clone(),
+        dpi: args.ocr_dpi.clamp(72.0, 600.0),
+        pages,
+        straighten: !args.no_straighten,
+        threads: args.threads,
+    };
+    let quiet = args.quiet;
+    let r = make_searchable(input, pw, &output, &opts, args.pdfium.as_deref(), &mut |done, total| {
+        if !quiet && done > 0 {
+            log::info!("Recognised {done} of {total} scanned page(s)");
+        }
+    })?;
+    if !quiet {
+        for n in &r.notes {
+            log::warn!("{n}");
+        }
+        let list = |p: &[usize]| p.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+        if !r.pages.is_empty() {
+            log::info!("{} word(s) made searchable on page(s) {} ({})", r.words, list(&r.pages), r.language);
+        }
+        if !r.empty.is_empty() {
+            log::warn!("No text found on scanned page(s) {}", list(&r.empty));
+        }
+        if !r.with_text.is_empty() {
+            log::info!("Page(s) with text already, left as they were: {}", list(&r.with_text));
+        }
         log::info!("Written to {}", output.display());
     }
     Ok(())
@@ -490,7 +827,7 @@ fn spell_check(args: &Args) -> anyhow::Result<()> {
 fn main() {
     pdf2word_core::ocr::limit_openmp_threads();
     let args = Args::parse();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(if args.quiet { "warn" } else { "info" }))
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(if args.quiet || args.json { "warn" } else { "info" }))
         .format_timestamp(None)
         .format_target(false)
         .init();
@@ -511,6 +848,88 @@ fn run(args: Args) -> anyhow::Result<()> {
     if let Some(old) = &args.compare {
         return compare(&args, old);
     }
+    if args.pdfua_check {
+        let mut failed = 0;
+        for input in &args.inputs {
+            let r = pdf2word_core::edit::check_pdfua(input, args.password.as_deref(), args.pdfium.as_deref())?;
+            failed += usize::from(!r.passes());
+            if args.json {
+                let issues: Vec<serde_json::Value> = r
+                    .issues
+                    .iter()
+                    .map(|i| {
+                        serde_json::json!({ "severity": if i.severity == pdf2word_core::edit::Severity::Error { "error" } else { "warning" },
+                        "code": i.code, "message": i.message, "page": i.page.map(|p| p + 1), "fixable": i.fixable })
+                    })
+                    .collect();
+                println!("{}", serde_json::json!({ "file": input.display().to_string(), "passes": r.passes(), "claimed": r.claimed, "errors": r.errors(), "issues": issues }));
+                continue;
+            }
+            if args.inputs.len() > 1 {
+                println!("== {}", input.display());
+            }
+            print!("{}", r.report());
+        }
+        if failed > 0 {
+            bail!("{failed} file(s) do not meet PDF/UA-1");
+        }
+        return Ok(());
+    }
+    if args.verify_signatures {
+        let mut bad = 0;
+        for input in &args.inputs {
+            let checks = pdf2word_core::edit::verify_signatures(input, args.password.as_deref())?;
+            if args.json {
+                let list: Vec<serde_json::Value> = checks
+                    .iter()
+                    .map(|c| {
+                        serde_json::json!({ "field": c.field, "page": c.page.map(|p| p + 1), "signer": c.signer, "time": c.time, "reason": c.reason,
+                        "location": c.location, "valid": c.valid(), "digest_ok": c.digest_ok, "signature_ok": c.signature_ok,
+                        "covers_whole": c.covers_whole, "later_updates": c.later_updates, "hash": c.hash, "timestamped": c.timestamped,
+                        "problem": c.problem, "certificate": c.certificate.as_ref().map(|k| serde_json::json!({ "subject": k.subject,
+                        "organization": k.organization, "issuer": k.issuer, "not_before": k.not_before, "not_after": k.not_after, "self_signed": k.self_signed })) })
+                    })
+                    .collect();
+                bad += checks.iter().filter(|c| !c.valid()).count();
+                println!("{}", serde_json::json!({ "file": input.display().to_string(), "signatures": list }));
+                continue;
+            }
+            if args.inputs.len() > 1 {
+                println!("== {}", input.display());
+            }
+            if checks.is_empty() {
+                println!("no signatures");
+            }
+            for c in &checks {
+                println!("{}", c.summary());
+                if let Some(cert) = &c.certificate {
+                    println!("  certificate: {} (issued by {}, valid {} to {}{})", cert.subject, cert.issuer, cert.not_before, cert.not_after, if cert.self_signed { ", self-signed" } else { "" });
+                }
+                for (k, v) in [("reason", &c.reason), ("location", &c.location)] {
+                    if !v.is_empty() {
+                        println!("  {k}: {v}");
+                    }
+                }
+                if !c.hash.is_empty() {
+                    println!("  {} {}{}", c.sub_filter, c.hash, if c.timestamped { ", timestamped" } else { "" });
+                }
+                bad += usize::from(!c.valid());
+            }
+        }
+        if bad > 0 {
+            bail!("{bad} signature(s) are not valid");
+        }
+        return Ok(());
+    }
+    if args.shrink.is_some() {
+        return shrink(&args);
+    }
+    if !args.add_field.is_empty() {
+        return add_fields(&args);
+    }
+    if args.sign.is_some() {
+        return sign(&args);
+    }
     if args.accessibility {
         for input in &args.inputs {
             let info = pdf2word_core::edit::accessibility(input, args.password.as_deref(), args.pdfium.as_deref())?;
@@ -521,7 +940,10 @@ fn run(args: Args) -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    if args.auto_tag || args.title.is_some() || args.doc_lang.is_some() {
+    if args.searchable {
+        return searchable(&args);
+    }
+    if args.auto_tag || args.pdfua || args.title.is_some() || args.doc_lang.is_some() || !args.alt.is_empty() {
         return tag_pdf(&args);
     }
     if !args.replace.is_empty() || !args.fill.is_empty() || page_tools {
@@ -546,6 +968,7 @@ fn run(args: Args) -> anyhow::Result<()> {
         threads: args.threads,
         annotations: !args.no_comments,
         pdfium_path: args.pdfium.clone(),
+        format: args.format,
         ..Default::default()
     };
     opts.ocr.language = args.lang.clone();
@@ -556,62 +979,151 @@ fn run(args: Args) -> anyhow::Result<()> {
     opts.layout.detect_tables = !args.no_tables;
     opts.extract.vector_shapes = !args.no_shapes;
 
+    let cancel = CancelToken::new();
+    install_ctrlc(cancel.clone());
+    if let Some(dir) = &args.watch {
+        return watch(dir, &args, &opts, &cancel);
+    }
     let multi = args.inputs.len() > 1;
     if multi {
         if let Some(o) = &args.output {
             std::fs::create_dir_all(o).with_context(|| format!("cannot create {}", o.display()))?;
         }
     }
-    let cancel = CancelToken::new();
-    install_ctrlc(cancel.clone());
 
     let mut failures = 0;
     for input in &args.inputs {
         if !input.exists() {
             bail!("{} does not exist", input.display());
         }
+        let ext = args.format.unwrap_or(OutputFormat::Docx).extension();
         let output = match (&args.output, multi) {
             (Some(o), false) => o.clone(),
-            (Some(dir), true) => dir.join(input.with_extension("docx").file_name().unwrap()),
-            (None, _) => input.with_extension("docx"),
+            (Some(dir), true) => dir.join(input.with_extension(ext).file_name().unwrap()),
+            (None, _) => input.with_extension(ext),
         };
-        let start = Instant::now();
-        let quiet = args.quiet;
-        let result = convert(input, &output, &opts, Some(&cancel), &mut |p| match p {
-            Progress::Opened { pages } if !quiet => log::info!("{}: {pages} page(s)", input.display()),
-            Progress::PageOcr { page } if !quiet => log::info!("  page {page}: running OCR"),
-            Progress::PageDone { page, done, total, ocr } if !quiet => {
-                log::info!("  page {page} done ({done}/{total}){}", if ocr { " [OCR]" } else { "" })
-            }
-            Progress::Warning(w) => log::warn!("{w}"),
-            _ => {}
-        });
-        match result {
-            Ok(r) => {
-                if !quiet {
-                    log::info!(
-                        "wrote {} ({} pages, {} paragraphs, {} tables, {} images{}{}) in {:.1}s",
-                        output.display(),
-                        r.pages,
-                        r.paragraphs,
-                        r.tables,
-                        r.images,
-                        if r.ocr_pages.is_empty() { String::new() } else { format!(", OCR on {} page(s)", r.ocr_pages.len()) },
-                        if r.embedded_fonts.is_empty() { String::new() } else { format!(", embedded fonts: {}", r.embedded_fonts.join(", ")) },
-                        start.elapsed().as_secs_f32()
-                    );
-                }
-            }
-            Err(e) => {
-                failures += 1;
-                log::error!("{}: {e:#}", input.display());
-                if !multi {
-                    return Err(e);
-                }
+        if let Err(e) = convert_file(input, &output, &opts, &cancel, &args) {
+            failures += 1;
+            if !multi && !args.json {
+                return Err(e);
             }
         }
     }
     if failures > 0 {
+        bail!("{failures} file(s) failed");
+    }
+    Ok(())
+}
+
+/// Converts one file, reporting it in the log or, with --json, as a JSON
+/// object on standard output.
+fn convert_file(input: &Path, output: &Path, opts: &ConvertOptions, cancel: &CancelToken, args: &Args) -> anyhow::Result<()> {
+    let start = Instant::now();
+    let quiet = args.quiet || args.json;
+    let mut warnings: Vec<String> = Vec::new();
+    let result = convert(input, output, opts, Some(cancel), &mut |p| match p {
+        Progress::Opened { pages } if !quiet => log::info!("{}: {pages} page(s)", input.display()),
+        Progress::PageOcr { page } if !quiet => log::info!("  page {page}: running OCR"),
+        Progress::PageDone { page, done, total, ocr } if !quiet => {
+            log::info!("  page {page} done ({done}/{total}){}", if ocr { " [OCR]" } else { "" })
+        }
+        Progress::Warning(w) => {
+            if !args.json {
+                log::warn!("{w}");
+            }
+            warnings.push(w);
+        }
+        _ => {}
+    });
+    let secs = start.elapsed().as_secs_f32();
+    let format = opts.format.unwrap_or_else(|| OutputFormat::from_path(output));
+    if args.json {
+        let record = match &result {
+            Ok(r) => serde_json::json!({
+                "input": input.display().to_string(), "output": output.display().to_string(), "format": format.extension(), "ok": true,
+                "pages": r.pages, "paragraphs": r.paragraphs, "tables": r.tables, "images": r.images,
+                "ocr_pages": r.ocr_pages.iter().map(|p| p + 1).collect::<Vec<_>>(), "ocr_language": r.ocr_language,
+                "embedded_fonts": r.embedded_fonts, "running_heads": r.running_heads, "warnings": warnings,
+                "seconds": (secs as f64 * 100.0).round() / 100.0,
+            }),
+            Err(e) => serde_json::json!({
+                "input": input.display().to_string(), "output": output.display().to_string(), "format": format.extension(), "ok": false,
+                "error": format!("{e:#}"), "seconds": (secs as f64 * 100.0).round() / 100.0,
+            }),
+        };
+        println!("{record}");
+    }
+    match result {
+        Ok(r) => {
+            if !quiet {
+                log::info!(
+                    "wrote {} ({} pages, {} paragraphs, {} tables, {} images{}{}{}) in {:.1}s",
+                    output.display(),
+                    r.pages,
+                    r.paragraphs,
+                    r.tables,
+                    r.images,
+                    if r.ocr_pages.is_empty() { String::new() } else { format!(", OCR on {} page(s)", r.ocr_pages.len()) },
+                    if r.embedded_fonts.is_empty() { String::new() } else { format!(", embedded fonts: {}", r.embedded_fonts.join(", ")) },
+                    r.running_heads.as_ref().map(|h| format!(", {h}")).unwrap_or_default(),
+                    secs
+                );
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if !args.json {
+                log::error!("{}: {e:#}", input.display());
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Converts the PDFs put into a folder as they arrive, until Ctrl-C (or,
+/// with --once, those waiting there now).
+fn watch(dir: &Path, args: &Args, opts: &ConvertOptions, cancel: &CancelToken) -> anyhow::Result<()> {
+    if !dir.is_dir() {
+        bail!("{} is not a folder", dir.display());
+    }
+    if let Some(o) = &args.output {
+        std::fs::create_dir_all(o).with_context(|| format!("cannot create {}", o.display()))?;
+    }
+    let format = args.format.unwrap_or(OutputFormat::Docx);
+    let opts = ConvertOptions { format: Some(format), pages: None, ..opts.clone() };
+    let mut watcher = pdf2word_core::batch::Watcher::new(dir, args.output.as_deref(), format);
+    let interval = std::time::Duration::from_secs_f32(args.interval.clamp(0.1, 3600.0));
+    if !args.once {
+        log::warn!("watching {} for PDFs (Ctrl-C to stop)", dir.display());
+    }
+    let (mut converted, mut failures) = (0usize, 0usize);
+    for look in 0.. {
+        for input in watcher.poll()? {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let output = watcher.output_for(&input);
+            match convert_file(&input, &output, &opts, cancel, args) {
+                Ok(()) => converted += 1,
+                Err(_) if cancel.is_cancelled() => break,
+                Err(_) => failures += 1,
+            }
+            // A file that failed is tried again only once it changes.
+            watcher.done(&input);
+        }
+        // Two looks find the files that are no longer being written.
+        if cancel.is_cancelled() || (args.once && look >= 1) {
+            break;
+        }
+        let until = Instant::now() + interval;
+        while Instant::now() < until && !cancel.is_cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(50).min(interval));
+        }
+    }
+    if !args.json && !args.quiet {
+        log::info!("{converted} converted, {failures} failed");
+    }
+    if failures > 0 && args.once {
         bail!("{failures} file(s) failed");
     }
     Ok(())

@@ -174,6 +174,10 @@ pub struct TextStyle {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    /// Colour of the underline when it is not the text's (a reviewer's mark).
+    pub underline_color: Option<Rgb>,
+    /// A wavy underline (squiggly review mark).
+    pub underline_wavy: bool,
     pub strike: bool,
     pub small_caps: bool,
     pub color: Rgb,
@@ -190,6 +194,9 @@ pub struct TextStyle {
     pub char_spacing: f32,
     /// Horizontal character scale in percent (width compensation).
     pub char_scale: u16,
+    /// The TeX font (`"CMR10"`) whose Word stand-in `font` is: the run takes
+    /// that name back when the PDF's program of it is embedded.
+    pub source_font: Option<String>,
 }
 
 impl Default for TextStyle {
@@ -200,6 +207,8 @@ impl Default for TextStyle {
             bold: false,
             italic: false,
             underline: false,
+            underline_color: None,
+            underline_wavy: false,
             strike: false,
             small_caps: false,
             color: Rgb::BLACK,
@@ -210,6 +219,7 @@ impl Default for TextStyle {
             math: false,
             char_spacing: 0.0,
             char_scale: 100,
+            source_font: None,
         }
     }
 }
@@ -218,10 +228,13 @@ impl TextStyle {
     /// Equality used when merging adjacent runs (sizes are compared with a tolerance).
     pub fn same_run_format(&self, o: &TextStyle) -> bool {
         self.font == o.font
+            && self.source_font == o.source_font
             && (self.size - o.size).abs() < 0.26
             && self.bold == o.bold
             && self.italic == o.italic
             && self.underline == o.underline
+            && self.underline_color == o.underline_color
+            && self.underline_wavy == o.underline_wavy
             && self.strike == o.strike
             && self.small_caps == o.small_caps
             && self.color == o.color
@@ -386,6 +399,8 @@ pub struct RawPage {
     pub comments: Vec<RawComment>,
     /// Form fields; each one stands in the text as the character `CONTROL_BASE + index`.
     pub fields: Vec<FormControl>,
+    /// Free-text annotations, as editable text boxes.
+    pub annotation_boxes: Vec<TextBox>,
 }
 
 impl RawPage {
@@ -438,6 +453,8 @@ pub enum Inline {
 pub enum FieldKind {
     PageNumber,
     PageCount,
+    /// The text of the nearest heading of this level (1-based), in capitals if `upper`.
+    StyleRef { level: u8, upper: bool },
 }
 
 /// Numbering format of a list level.
@@ -449,6 +466,10 @@ pub enum NumFormat {
     UpperLetter,
     LowerRoman,
     UpperRoman,
+    /// Hebrew letters by their numeric value (א, ב … י, יא).
+    Hebrew,
+    /// Arabic letters in alphabetical order (أ, ب, ت …).
+    ArabicAlpha,
 }
 
 /// A paragraph's membership in a Word list.
@@ -486,6 +507,29 @@ pub struct HeaderFooter {
     pub distance: f32,
     /// Height of the content on the source page, points.
     pub height: f32,
+    /// Left and right margins of the page it was laid out on (its indents
+    /// are moved onto the body margins).
+    pub margins: (f32, f32),
+}
+
+/// Running heads: header (or footer) text that changes through the document,
+/// such as the chapter and section titles of a book.
+#[derive(Clone, Debug, Default)]
+pub struct RunningHeads {
+    /// Complete header/footer variants, one per running title (and side).
+    pub variants: Vec<HeaderFooter>,
+    /// The variant each page uses, by PDF page index.
+    pub pages: std::collections::HashMap<usize, RunningPage>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RunningPage {
+    /// Index into [`RunningHeads::variants`].
+    pub variant: usize,
+    /// The running title as printed.
+    pub text: String,
+    /// The page uses the even-page header/footer (two-sided layouts).
+    pub even: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -523,12 +567,27 @@ pub struct DocStructure {
     pub pages_without_footer: Vec<usize>,
     /// Printed page numbers (value, roman numerals) by PDF page index.
     pub page_numbers: std::collections::HashMap<usize, (i64, bool)>,
+    /// Headers/footers whose running title changes from page to page (page-by-page
+    /// layouts). Empty when the titles became fields that follow the headings.
+    pub running_header: RunningHeads,
+    pub running_footer: RunningHeads,
     pub lists: Vec<ListDef>,
     pub footnotes: Vec<Footnote>,
     /// Paragraph styles; the first one is "Normal".
     pub styles: Vec<StyleDef>,
     /// Review comments; paragraphs refer to them by index.
     pub comments: Vec<RawComment>,
+}
+
+impl DocStructure {
+    /// Every header and footer, running-title variants included.
+    pub fn headers_footers_mut(&mut self) -> impl Iterator<Item = &mut HeaderFooter> {
+        [self.header.as_mut(), self.footer.as_mut(), self.header_even.as_mut(), self.footer_even.as_mut()]
+            .into_iter()
+            .flatten()
+            .chain(self.running_header.variants.iter_mut())
+            .chain(self.running_footer.variants.iter_mut())
+    }
 }
 
 /// A node of an equation tree (serialised as OMML).
@@ -542,6 +601,12 @@ pub enum MathNode {
     Radical { degree: Option<Vec<MathNode>>, body: Vec<MathNode> },
     /// Big operator (∑, ∫, ∏ …) with limits above/below.
     Nary { op: char, sub: Option<Vec<MathNode>>, sup: Option<Vec<MathNode>>, body: Vec<MathNode> },
+    /// Delimiters that grow with what they enclose; `None` is an invisible
+    /// side (the open right side of a case distinction).
+    Delim { open: Option<char>, close: Option<char>, body: Vec<MathNode> },
+    /// Rows of cells. `align` has one letter per column (`l`, `c`, `r`);
+    /// `gap` is a fixed space between columns in points (Word's default when None).
+    Matrix { rows: Vec<Vec<Vec<MathNode>>>, align: String, gap: Option<f32> },
 }
 
 impl MathNode {
@@ -589,6 +654,15 @@ impl MathNode {
                         s.push_str(&Self::plain(p));
                     }
                     s.push_str(&Self::plain(body));
+                }
+                MathNode::Delim { open, close, body } => {
+                    s.extend(open);
+                    s.push_str(&Self::plain(body));
+                    s.extend(close);
+                }
+                MathNode::Matrix { rows, .. } => {
+                    let rows: Vec<String> = rows.iter().map(|r| r.iter().map(|c| Self::plain(c)).collect::<Vec<_>>().join("&")).collect();
+                    s.push_str(&rows.join(";"));
                 }
             }
         }
@@ -804,9 +878,9 @@ impl Block {
     }
 }
 
-/// Text that is not horizontal: rotated lines and vertical (East Asian) columns,
-/// written as a positioned text box.
-#[derive(Clone, Debug)]
+/// Text that is not horizontal (rotated lines and vertical East Asian
+/// columns) or a free-text annotation, written as a positioned text box.
+#[derive(Clone, Debug, Default)]
 pub struct TextBox {
     pub inlines: Vec<Inline>,
     /// Centre of the text on the page.
@@ -820,6 +894,16 @@ pub struct TextBox {
     pub rotation: f32,
     /// Vertical East Asian layout (characters upright, top to bottom).
     pub vertical: bool,
+    /// Background and border (width in points) of the box.
+    pub fill: Option<Rgb>,
+    pub border: Option<(Rgb, f32)>,
+    /// Lines wrap at the box's width, starting at the top, `inset` points
+    /// from its edges (otherwise one line centred in the box).
+    pub wrap: bool,
+    pub inset: f32,
+    pub align: Align,
+    /// A free-text annotation of the PDF.
+    pub annotation: bool,
 }
 
 /// A fully analysed page ready for serialisation.

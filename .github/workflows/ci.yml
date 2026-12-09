@@ -18,9 +18,20 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libtesseract-dev libleptonica-dev tesseract-ocr-eng \
             qt6-base-dev qt6-declarative-dev fonts-noto-cjk
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      # What the app needs to run (QML modules) and what its screenshot tests
+      # see: the same fonts and dictionary as the machine the references were
+      # made on (see tools/ui_shots.py).
+      - name: Install the app's runtime, fonts and dictionary
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-dialogs \
+            qml6-module-qtquick-layouts qml6-module-qtquick-window qml6-module-qtquick-templates \
+            qml6-module-qtquick-shapes qml6-module-qtqml-workerscript qml6-module-qtcore \
+            qml6-module-qt-labs-platform qt6-qpa-plugins \
+            fonts-dejavu-core fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea \
+            fonts-freefont-ttf fonts-ipafont-gothic hunspell-en-us python3-pil
+      - name: Install Rust (the release in rust-toolchain.toml)
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Fetch PDFium
         run: tools/fetch-pdfium.sh "$PWD/pdfium"
@@ -35,15 +46,25 @@ jobs:
       - name: Build GUI
         env:
           QMAKE: /usr/bin/qmake6
-        run: cargo build -p pdf2word-gui --release
+        run: cargo build -p pdf2word-gui -p pdf2word --release
+      # Each scene opens a fixture in the app, runs one of its demos and
+      # compares the window with crates/gui/tests/screenshots.
+      - name: App screenshots
+        run: python3 tools/ui_shots.py check --bin target/release/pdf2word-gui --pdfium "$PWD/pdfium"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: app-screenshots
+          path: eval/report/ui
 
   # Conversion quality on real PDFs (see tools/eval.py): converts the corpus,
   # renders the DOCX files with LibreOffice and compares with eval/baseline.json.
-  # Informational: LibreOffice versions differ between machines, so a drop is
-  # reported (and the report uploaded) without failing the build.
+  # That comparison is informational: LibreOffice versions differ between
+  # machines, so a drop is reported (and the report uploaded) without failing
+  # the build. The edit trials only use fonts from the packages installed
+  # below, so their results are the same on every run and a regression fails it.
   quality:
     runs-on: ubuntu-24.04
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - name: Install Tesseract, LibreOffice and Poppler
@@ -52,8 +73,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libtesseract-dev libleptonica-dev tesseract-ocr-eng \
             libreoffice-writer libreoffice-math poppler-utils python3-pil fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea \
-            fonts-dejavu-core fonts-freefont-ttf
-      - uses: dtolnay/rust-toolchain@stable
+            fonts-dejavu-core fonts-freefont-ttf fonts-ipafont-gothic
+      - name: Install Rust (the release in rust-toolchain.toml)
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Fetch PDFium and the corpus
         run: |
@@ -66,6 +88,7 @@ jobs:
           PDFIUM_DYNAMIC_LIB_PATH: ${{ github.workspace }}/pdfium
         run: python3 -W ignore tools/eval.py run --bin target/release/pdf2word
       - name: Compare with the baseline
+        continue-on-error: true
         run: python3 tools/eval.py compare eval/report/results.json eval/baseline.json --tolerance 0.05
       # Edit quality: a fixed set of edits on every document, each checked
       # for changes outside the edit and read back (see eval/edit-baseline.json).
@@ -77,6 +100,29 @@ jobs:
       - name: Compare the edit trials with the baseline
         if: always()
         run: python3 tools/eval.py compare-edits eval/report/edits.json eval/edit-baseline.json
+      # Scans: pages of the fixtures printed, tilted, blurred and saved as
+      # JPEG or 1-bit pictures, then made searchable (words read against the
+      # page's real text) and edited (see eval/scan-baseline.json).
+      - name: Scan quality
+        if: always()
+        env:
+          PDFIUM_DYNAMIC_LIB_PATH: ${{ github.workspace }}/pdfium
+        run: python3 -W ignore tools/eval.py scans --bin target/release/pdf2word
+      - name: Compare the scans with the baseline
+        if: always()
+        run: python3 tools/eval.py compare-scans eval/report/scans.json eval/scan-baseline.json
+      # Speed on large files: geotopo-book and the same book joined ten
+      # times, each step's growth checked against eval/bench-baseline.json.
+      - name: Speed
+        if: always()
+        env:
+          PDFIUM_DYNAMIC_LIB_PATH: ${{ github.workspace }}/pdfium
+        run: |
+          cargo build --release -p pdf2word-core --example bench
+          python3 tools/bench.py run
+      - name: Compare the speed with the baseline
+        if: always()
+        run: python3 tools/bench.py compare eval/report/bench.json eval/bench-baseline.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

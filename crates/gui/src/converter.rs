@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QList, QString, QUrl};
 use pdf2word_core::edit::History;
+use pdf2word_core::export::OutputFormat;
 use pdf2word_core::{CancelToken, ConvertOptions, LayoutMode, OcrMode, Progress};
 use serde_json::{json, Value};
 
@@ -34,6 +35,7 @@ pub mod qobject {
         #[qproperty(QString, output_folder, cxx_name = "outputFolder")]
         #[qproperty(i32, page_count, cxx_name = "pageCount")]
         #[qproperty(QString, document_info, cxx_name = "documentInfo")]
+        #[qproperty(i32, scanned_pages, cxx_name = "scannedPages")]
         #[qproperty(i32, preview_page, cxx_name = "previewPage")]
         #[qproperty(QUrl, preview_source, cxx_name = "previewSource")]
         #[qproperty(bool, show_structure, cxx_name = "showStructure")]
@@ -47,6 +49,11 @@ pub mod qobject {
         #[qproperty(QString, log)]
         #[qproperty(QString, last_output, cxx_name = "lastOutput")]
         #[qproperty(i32, layout_mode, cxx_name = "layoutMode")]
+        #[qproperty(i32, output_format, cxx_name = "outputFormat")]
+        #[qproperty(QString, jobs_json, cxx_name = "jobsJson")]
+        #[qproperty(QString, watch_folder, cxx_name = "watchFolder")]
+        #[qproperty(bool, watching)]
+        #[qproperty(bool, jobs_busy, cxx_name = "jobsBusy")]
         #[qproperty(i32, ocr_mode, cxx_name = "ocrMode")]
         #[qproperty(QString, ocr_language, cxx_name = "ocrLanguage")]
         #[qproperty(i32, ocr_dpi, cxx_name = "ocrDpi")]
@@ -100,6 +107,7 @@ pub mod qobject {
         /// "roles"}` (pages from 1); "{}" until read.
         #[qproperty(QString, access_json, cxx_name = "accessJson")]
         #[qproperty(bool, access_busy, cxx_name = "accessBusy")]
+        #[qproperty(QString, signatures_json, cxx_name = "signaturesJson")]
         type Converter = super::ConverterRust;
     }
 
@@ -137,6 +145,38 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "setOutputText"]
         fn set_output_text(self: Pin<&mut Converter>, text: &QString);
+
+        /// Chooses what conversions write (an index into Word, OpenDocument,
+        /// web page, Markdown, e-book, workbook): the outputs take its extension.
+        #[qinvokable]
+        #[cxx_name = "setFormat"]
+        fn set_format(self: Pin<&mut Converter>, index: i32);
+
+        /// Watches a folder: each PDF put there is converted (with the current
+        /// settings) once it is completely written. An empty URL stops it.
+        #[qinvokable]
+        #[cxx_name = "setWatchFolderUrl"]
+        fn set_watch_folder_url(self: Pin<&mut Converter>, url: &QUrl);
+
+        /// Looks at the watched folder again (the window calls it every few seconds).
+        #[qinvokable]
+        #[cxx_name = "pollWatch"]
+        fn poll_watch(self: Pin<&mut Converter>);
+
+        /// Converts a job of the jobs list again.
+        #[qinvokable]
+        #[cxx_name = "retryJob"]
+        fn retry_job(self: Pin<&mut Converter>, id: i32);
+
+        /// Takes a job off the list (not one that is running).
+        #[qinvokable]
+        #[cxx_name = "removeJob"]
+        fn remove_job(self: Pin<&mut Converter>, id: i32);
+
+        /// Takes the finished and failed jobs off the list.
+        #[qinvokable]
+        #[cxx_name = "clearJobs"]
+        fn clear_jobs(self: Pin<&mut Converter>);
 
         /// Puts the documents of the waiting files into this folder (empty URL: next to each PDF).
         #[qinvokable]
@@ -306,6 +346,11 @@ pub mod qobject {
         #[cxx_name = "findText"]
         fn find_text(self: Pin<&mut Converter>, query: &QString, match_case: bool, whole_word: bool, options: &QString);
 
+        /// Stops the search under way, keeping the matches found so far.
+        #[qinvokable]
+        #[cxx_name = "stopFind"]
+        fn stop_find(self: Pin<&mut Converter>);
+
         /// Replaces the found matches with these indices (JSON array).
         #[qinvokable]
         #[cxx_name = "replaceFound"]
@@ -433,10 +478,49 @@ pub mod qobject {
         #[cxx_name = "changeAccess"]
         fn change_access(self: Pin<&mut Converter>, changes: &QString);
 
+        /// Fixes what PDF/UA-1 asks that needs no person and, if nothing is
+        /// left, marks the file as PDF/UA-1 (a new version).
+        #[qinvokable]
+        #[cxx_name = "markPdfua"]
+        fn mark_pdfua(self: Pin<&mut Converter>);
+
+        /// Checks the selected file's digital signatures into [`signaturesJson`].
+        #[qinvokable]
+        #[cxx_name = "refreshSignatures"]
+        fn refresh_signatures(self: Pin<&mut Converter>);
+
+        /// Signs the selected file (a new version) with the key and
+        /// certificate of a PKCS #12 file. `details`: JSON `{"reason",
+        /// "location", "page", "box": [x, y, w, h]}`; with a page (from 1)
+        /// it is shown there in the box (fractions from the top left).
+        #[qinvokable]
+        #[cxx_name = "signPdf"]
+        fn sign_pdf(self: Pin<&mut Converter>, certificate: &QUrl, password: &QString, details: &QString);
+
+        /// Adds a form field: JSON `{"kind": "text"|"check"|"radio"|"combo"|
+        /// "list"|"signature", "name", "page" (from 1), "x", "y", "w", "h"
+        /// (fractions of the page), "tooltip", "value", "options": [..],
+        /// "export", "multiline", "required", "readOnly", "editable"}`.
+        #[qinvokable]
+        #[cxx_name = "addFormField"]
+        fn add_form_field(self: Pin<&mut Converter>, spec: &QString);
+
+        /// Makes the file smaller (a new version): "lossless", "medium" or "strong".
+        #[qinvokable]
+        #[cxx_name = "shrinkPdf"]
+        fn shrink_pdf(self: Pin<&mut Converter>, level: &QString);
+
         /// Tags an untagged file (language: e.g. "en-US", or empty).
         #[qinvokable]
         #[cxx_name = "autoTag"]
         fn auto_tag(self: Pin<&mut Converter>, language: &QString);
+
+        /// Makes the scanned pages of the selected file searchable: an
+        /// invisible OCR text layer over the scan (language: Tesseract
+        /// languages, or empty to detect them).
+        #[qinvokable]
+        #[cxx_name = "makeSearchable"]
+        fn make_searchable(self: Pin<&mut Converter>, language: &QString);
 
         /// Compares another PDF (the older one) with the selected file as it
         /// is now: [`compareJson`] lists what changed.
@@ -538,6 +622,86 @@ pub mod qobject {
     impl cxx_qt::Threading for Converter {}
 }
 
+/// A conversion of the jobs list: from the list of files or from a
+/// watched folder.
+#[derive(Clone, Debug)]
+struct Job {
+    id: u64,
+    input: PathBuf,
+    output: PathBuf,
+    format: OutputFormat,
+    /// It came from the watched folder.
+    watched: bool,
+    status: ItemStatus,
+    /// When it was added or started (seconds since 1970).
+    time: i64,
+    seconds: f32,
+    message: String,
+}
+
+impl Job {
+    fn json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.input.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            "input": self.input.display().to_string(),
+            "output": self.output.display().to_string(),
+            "outputName": self.output.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            "format": self.format.extension(),
+            "source": if self.watched { "watch" } else { "list" },
+            "status": match self.status {
+                ItemStatus::Waiting => "waiting",
+                ItemStatus::Converting => "converting",
+                ItemStatus::Done => "done",
+                ItemStatus::Failed => "failed",
+            },
+            "time": self.time,
+            "seconds": self.seconds,
+            "message": self.message,
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<Job> {
+        let st = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let status = match st("status").as_str() {
+            "done" => ItemStatus::Done,
+            "failed" => ItemStatus::Failed,
+            // A job cut short when the app closed.
+            _ => ItemStatus::Failed,
+        };
+        let interrupted = !matches!(st("status").as_str(), "done" | "failed");
+        Some(Job {
+            id: v.get("id")?.as_u64()?,
+            input: PathBuf::from(st("input")),
+            output: PathBuf::from(st("output")),
+            format: st("format").parse().unwrap_or_default(),
+            watched: st("source") == "watch",
+            status,
+            time: v.get("time").and_then(Value::as_i64).unwrap_or(0),
+            seconds: v.get("seconds").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+            message: if interrupted { "Interrupted when the app closed".into() } else { st("message") },
+        })
+    }
+}
+
+/// Seconds since 1970 (SOURCE_DATE_EPOCH when it is set, for screenshots).
+fn now_secs() -> i64 {
+    std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0))
+}
+
+fn jobs_file() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("jobs.json"))
+}
+
+/// The jobs of earlier runs (the latest 200).
+fn load_jobs() -> Vec<Job> {
+    let Some(text) = jobs_file().and_then(|p| std::fs::read_to_string(p).ok()) else { return Vec::new() };
+    serde_json::from_str::<Value>(&text).ok().and_then(|v| v.as_array().map(|a| a.iter().filter_map(Job::from_json).collect())).unwrap_or_default()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ItemStatus {
     Waiting,
@@ -603,6 +767,7 @@ pub struct ConverterRust {
     output_folder: QString,
     page_count: i32,
     document_info: QString,
+    scanned_pages: i32,
     preview_page: i32,
     preview_source: QUrl,
     show_structure: bool,
@@ -616,6 +781,11 @@ pub struct ConverterRust {
     log: QString,
     last_output: QString,
     layout_mode: i32,
+    output_format: i32,
+    jobs_json: QString,
+    watch_folder: QString,
+    watching: bool,
+    jobs_busy: bool,
     ocr_mode: i32,
     ocr_language: QString,
     ocr_dpi: i32,
@@ -661,6 +831,8 @@ pub struct ConverterRust {
 
     queue: Vec<QueueItem>,
     cancel: Option<CancelToken>,
+    /// Stops the search under way.
+    find_cancel: Option<CancelToken>,
     /// Text of the previewed page (`page_text_json`): runs, then runs recognised in outlines.
     page_text: Option<pdf2word_core::edit::PageText>,
     outlined: Vec<pdf2word_core::edit::TextItem>,
@@ -675,6 +847,7 @@ pub struct ConverterRust {
     compare_busy: bool,
     access_json: QString,
     access_busy: bool,
+    signatures_json: QString,
     /// Notes of the edit shown as a preview (kept when it is applied).
     preview_notes: Vec<String>,
     /// Spell checker for text being typed, loaded on first use.
@@ -683,6 +856,8 @@ pub struct ConverterRust {
     page_lang: Option<String>,
     /// Pages whose outlines are recognised (file, page).
     ocr_pages: std::collections::HashSet<(PathBuf, i32)>,
+    /// Of those, the scanned pages: they stay scans once lines are edited.
+    scan_pages: std::collections::HashSet<(PathBuf, i32)>,
     /// Search results and the version they were found in.
     matches: Vec<pdf2word_core::edit::Match>,
     matches_source: PathBuf,
@@ -694,6 +869,9 @@ pub struct ConverterRust {
     goto_after_edit: Option<i32>,
     /// Incremented for every preview render, so that stale results are dropped.
     render_gen: u64,
+    jobs: Vec<Job>,
+    next_job: u64,
+    watcher: Option<pdf2word_core::batch::Watcher>,
 }
 
 impl Drop for ConverterRust {
@@ -865,6 +1043,7 @@ impl Default for ConverterRust {
             output_folder: QString::default(),
             page_count: 0,
             document_info: QString::from(EMPTY_INFO),
+            scanned_pages: 0,
             preview_page: 1,
             preview_source: QUrl::default(),
             show_structure: false,
@@ -878,6 +1057,11 @@ impl Default for ConverterRust {
             log: QString::default(),
             last_output: QString::default(),
             layout_mode: 0,
+            output_format: 0,
+            jobs_json: QString::from("[]"),
+            watch_folder: QString::default(),
+            watching: false,
+            jobs_busy: false,
             ocr_mode: 0,
             ocr_language: QString::from("auto"),
             ocr_dpi: 300,
@@ -920,9 +1104,11 @@ impl Default for ConverterRust {
             glyph_hint: QString::default(),
             queue: Vec::new(),
             cancel: None,
+            find_cancel: None,
             page_text: None,
             outlined: Vec::new(),
             ocr_pages: Default::default(),
+            scan_pages: Default::default(),
             matches: Vec::new(),
             matches_source: PathBuf::new(),
             preview_edit: None,
@@ -934,15 +1120,26 @@ impl Default for ConverterRust {
             compare_busy: false,
             access_json: QString::from("{}"),
             access_busy: false,
+            signatures_json: QString::from("[]"),
             preview_notes: Vec::new(),
             speller: None,
             page_lang: None,
             queued_preview: None,
             goto_after_edit: None,
             render_gen: 0,
+            jobs: Vec::new(),
+            next_job: 1,
+            watcher: None,
         };
         if let Some(v) = settings_file().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
             s.apply_settings(&v);
+        }
+        s.jobs = load_jobs();
+        s.next_job = s.jobs.iter().map(|j| j.id + 1).max().unwrap_or(1);
+        s.jobs_json = QString::from(&Value::Array(s.jobs.iter().map(Job::json).collect()).to_string());
+        // PDF2WORD_AUTOCONVERT=epub (or another format) converts to that format.
+        if let Some(f) = std::env::var("PDF2WORD_AUTOCONVERT").ok().and_then(|f| f.parse::<OutputFormat>().ok()) {
+            s.output_format = format_index(f);
         }
         s
     }
@@ -952,6 +1149,7 @@ impl ConverterRust {
     fn settings_json(&self) -> Value {
         json!({
             "layoutMode": self.layout_mode,
+            "outputFormat": self.output_format,
             "ocrMode": self.ocr_mode,
             "ocrLanguage": self.ocr_language.to_string(),
             "ocrDpi": self.ocr_dpi,
@@ -988,6 +1186,7 @@ impl ConverterRust {
             self.text_styles = QString::from(&styles.to_string());
         }
         self.layout_mode = i("layoutMode", self.layout_mode).clamp(0, 2);
+        self.output_format = i("outputFormat", self.output_format).clamp(0, OutputFormat::ALL.len() as i32 - 1);
         self.ocr_mode = i("ocrMode", self.ocr_mode).clamp(0, 2);
         if let Some(l) = st("ocrLanguage").filter(|l| !l.trim().is_empty()) {
             self.ocr_language = QString::from(&l);
@@ -1020,6 +1219,18 @@ static PREVIEW_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// An edit of a PDF: (source, password, output) → (changes made, notes for the user).
 type EditJob = Box<dyn FnOnce(&Path, Option<&str>, &Path) -> anyhow::Result<(usize, Vec<String>)> + Send>;
 
+/// Shows matches in the find dialog (`findJson`) and keeps them for replacing.
+fn show_matches(mut obj: Pin<&mut qobject::Converter>, matches: Vec<pdf2word_core::edit::Match>, source: PathBuf) {
+    let v: Vec<Value> = matches
+        .iter()
+        .enumerate()
+        .map(|(i, m)| json!({ "i": i, "page": m.page + 1, "before": m.before, "found": m.found, "after": m.after }))
+        .collect();
+    obj.as_mut().rust_mut().matches = matches;
+    obj.as_mut().rust_mut().matches_source = source;
+    obj.as_mut().set_find_json(QString::from(&Value::Array(v).to_string()));
+}
+
 fn opt_string(s: &QString) -> Option<String> {
     let s = s.to_string();
     let t = s.trim();
@@ -1027,7 +1238,38 @@ fn opt_string(s: &QString) -> Option<String> {
 }
 
 /// Accessibility for QML.
-fn access_json(info: &pdf2word_core::edit::AccessInfo) -> Value {
+/// The signatures for QML: one object each.
+fn signatures_json(list: &[pdf2word_core::edit::SignatureCheck]) -> Value {
+    Value::Array(
+        list.iter()
+            .map(|c| {
+                let cert = c.certificate.clone().unwrap_or_default();
+                json!({
+                    "field": c.field,
+                    "page": c.page.map(|p| p as i64 + 1).unwrap_or(0),
+                    "signer": c.signer,
+                    "time": c.time,
+                    "reason": c.reason,
+                    "location": c.location,
+                    "valid": c.valid(),
+                    "wholeFile": c.covers_whole,
+                    "laterUpdates": c.later_updates,
+                    "problem": c.problem.clone().unwrap_or_default(),
+                    "summary": c.summary(),
+                    "issuer": cert.issuer,
+                    "organization": cert.organization,
+                    "validFrom": cert.not_before,
+                    "validTo": cert.not_after,
+                    "selfSigned": cert.self_signed,
+                    "hash": c.hash,
+                    "kind": c.sub_filter,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn access_json(info: &pdf2word_core::edit::AccessInfo, ua: Option<&pdf2word_core::edit::UaReport>) -> Value {
     use pdf2word_core::edit::Severity;
     let elements: Vec<Value> = info
         .elements
@@ -1045,9 +1287,17 @@ fn access_json(info: &pdf2word_core::edit::AccessInfo) -> Value {
         .iter()
         .map(|i| serde_json::json!({ "error": i.severity == Severity::Error, "message": i.message, "page": i.page.map_or(0, |p| p + 1), "elem": i.elem }))
         .collect();
+    let ua = ua.map(|r| {
+        let issues: Vec<Value> = r
+            .issues
+            .iter()
+            .map(|i| serde_json::json!({ "error": i.severity == Severity::Error, "message": i.message, "page": i.page.map_or(0, |p| p + 1), "elem": i.elem, "fixable": i.fixable }))
+            .collect();
+        serde_json::json!({ "passes": r.passes(), "claimed": r.claimed, "errors": r.errors(), "forPeople": r.left_for_people(), "issues": issues })
+    });
     serde_json::json!({
         "tagged": info.tagged, "title": info.title, "displayTitle": info.display_title, "lang": info.lang, "pages": info.pages,
-        "errors": info.errors(), "issues": issues, "elements": elements, "roles": pdf2word_core::edit::ROLES,
+        "errors": info.errors(), "issues": issues, "elements": elements, "roles": pdf2word_core::edit::ROLES, "ua": ua,
     })
 }
 
@@ -1301,10 +1551,30 @@ fn parse_spans(v: &Value) -> Vec<pdf2word_core::edit::StyledSpan> {
         .unwrap_or_default()
 }
 
-fn output_for(input: &Path, folder: Option<&Path>) -> PathBuf {
+fn output_for(input: &Path, folder: Option<&Path>, format: OutputFormat) -> PathBuf {
     match (folder, input.file_stem()) {
-        (Some(f), Some(stem)) => f.join(stem).with_extension("docx"),
-        _ => input.with_extension("docx"),
+        (Some(f), Some(stem)) => f.join(stem).with_extension(format.extension()),
+        _ => input.with_extension(format.extension()),
+    }
+}
+
+/// The format at an index of the format menu (Word for any other).
+fn format_at(index: i32) -> OutputFormat {
+    usize::try_from(index).ok().and_then(|i| OutputFormat::ALL.get(i).copied()).unwrap_or_default()
+}
+
+fn format_index(f: OutputFormat) -> i32 {
+    OutputFormat::ALL.iter().position(|x| *x == f).unwrap_or(0) as i32
+}
+
+/// The lines recognised on `page` (from 1): a scanned page's, or the text
+/// drawn as outlines on another.
+fn recognise(source: &std::path::Path, password: Option<&str>, page: i32, language: &str, scanned: bool) -> anyhow::Result<Vec<pdf2word_core::edit::TextItem>> {
+    let page = (page - 1).max(0) as usize;
+    if scanned {
+        pdf2word_core::edit::scanned_text(source, password, page, language, None)
+    } else {
+        pdf2word_core::edit::outlined_text(source, password, page, language, None)
     }
 }
 
@@ -1394,7 +1664,7 @@ impl qobject::Converter {
         if let Some(i) = self.rust().queue.iter().position(|q| q.input == path) {
             return i;
         }
-        let output = output_for(&path, self.folder().as_deref());
+        let output = output_for(&path, self.folder().as_deref(), format_at(*self.output_format()));
         let history = load_session(&path);
         let restored = history.undo_count();
         // Where it was saved, and whether the version restored is the one saved.
@@ -1461,6 +1731,7 @@ impl qobject::Converter {
         self.as_mut().set_input_path(qs(&item.input));
         self.as_mut().clear_comparison();
         self.as_mut().set_access_json(QString::from("{}"));
+        self.as_mut().set_signatures_json(QString::from("[]"));
         self.as_mut().set_page_count(0);
         self.as_mut().set_structure_json(QString::from("[]"));
         self.as_mut().clear_page_text();
@@ -1487,6 +1758,7 @@ impl qobject::Converter {
                             text.push_str(&format!(" · scanned pages detected ({} of first {}) — OCR will be used", info.scanned_pages_sampled, info.sampled));
                         }
                         obj.as_mut().set_page_count(info.pages as i32);
+                        obj.as_mut().set_scanned_pages(info.scanned_pages_sampled as i32);
                         obj.as_mut().set_document_info(QString::from(&text));
                         obj.as_mut().show_page(1);
                     }
@@ -1555,8 +1827,9 @@ impl qobject::Converter {
     }
 
     fn set_selected_output(mut self: Pin<&mut Self>, mut p: PathBuf) {
-        if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("docx")) {
-            p.set_extension("docx");
+        let ext = format_at(*self.output_format()).extension();
+        if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case(ext)) {
+            p.set_extension(ext);
         }
         if let Ok(i) = usize::try_from(*self.selected()) {
             let mut rust = self.as_mut().rust_mut();
@@ -1584,11 +1857,193 @@ impl qobject::Converter {
     pub fn set_output_folder_url(mut self: Pin<&mut Self>, url: &QUrl) {
         let folder = url_to_path(url).filter(|p| p.is_dir());
         self.as_mut().set_output_folder(folder.as_deref().map(qs).unwrap_or_default());
+        let format = format_at(*self.output_format());
         for item in self.as_mut().rust_mut().queue.iter_mut() {
             if !item.custom_output && item.status != ItemStatus::Converting {
-                item.output = output_for(&item.input, folder.as_deref());
+                item.output = output_for(&item.input, folder.as_deref(), format);
             }
         }
+        self.as_mut().rewatch();
+        self.sync_queue();
+    }
+
+    /// Publishes the jobs list to QML (newest first there) and keeps it for the next start.
+    fn sync_jobs(mut self: Pin<&mut Self>) {
+        let jobs = &mut self.as_mut().rust_mut().jobs;
+        if jobs.len() > 200 {
+            // The oldest finished ones go first.
+            let extra = jobs.len() - 200;
+            let mut removed = 0;
+            jobs.retain(|j| {
+                let drop = removed < extra && matches!(j.status, ItemStatus::Done | ItemStatus::Failed);
+                removed += usize::from(drop);
+                !drop
+            });
+        }
+        let list = Value::Array(self.rust().jobs.iter().map(Job::json).collect());
+        if let Some(path) = jobs_file() {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&path, list.to_string());
+        }
+        self.as_mut().set_jobs_json(QString::from(&list.to_string()));
+    }
+
+    /// A new watcher for the folder watched, after the format or the output folder changed.
+    fn rewatch(mut self: Pin<&mut Self>) {
+        if self.rust().watcher.is_none() {
+            return;
+        }
+        let dir = PathBuf::from(self.watch_folder().to_string());
+        let out = self.folder();
+        let format = format_at(*self.output_format());
+        self.as_mut().rust_mut().watcher = Some(pdf2word_core::batch::Watcher::new(&dir, out.as_deref(), format));
+    }
+
+    pub fn set_watch_folder_url(mut self: Pin<&mut Self>, url: &QUrl) {
+        match url_to_path(url).filter(|p| p.is_dir()) {
+            Some(dir) => {
+                let out = self.folder();
+                let format = format_at(*self.output_format());
+                self.as_mut().rust_mut().watcher = Some(pdf2word_core::batch::Watcher::new(&dir, out.as_deref(), format));
+                self.as_mut().set_watch_folder(qs(&dir));
+                self.as_mut().set_watching(true);
+                self.as_mut().append_log(&format!("Watching {} for PDFs", dir.display()));
+                self.poll_watch();
+            }
+            None => {
+                self.as_mut().rust_mut().watcher = None;
+                self.as_mut().set_watching(false);
+                self.as_mut().set_watch_folder(QString::default());
+            }
+        }
+    }
+
+    pub fn poll_watch(mut self: Pin<&mut Self>) {
+        let ready = match self.as_mut().rust_mut().watcher.as_mut() {
+            Some(w) => w.poll().map(|files| files.into_iter().map(|f| (w.output_for(&f), f)).collect::<Vec<_>>()),
+            None => return,
+        };
+        let files = match ready {
+            Ok(f) => f,
+            Err(e) => {
+                self.as_mut().set_status(QString::from(&format!("Watching stopped: {e:#}")));
+                self.as_mut().rust_mut().watcher = None;
+                self.as_mut().set_watching(false);
+                return;
+            }
+        };
+        if files.is_empty() {
+            return;
+        }
+        let format = format_at(*self.output_format());
+        for (output, input) in files {
+            let mut rust = self.as_mut().rust_mut();
+            if rust.jobs.iter().any(|j| j.input == input && matches!(j.status, ItemStatus::Waiting | ItemStatus::Converting)) {
+                continue;
+            }
+            let id = rust.next_job;
+            rust.next_job += 1;
+            rust.jobs.push(Job { id, input, output, format, watched: true, status: ItemStatus::Waiting, time: now_secs(), seconds: 0.0, message: String::new() });
+        }
+        self.as_mut().sync_jobs();
+        self.run_next_job();
+    }
+
+    /// Starts the next waiting job, unless one is running or the list of
+    /// files is being converted.
+    fn run_next_job(mut self: Pin<&mut Self>) {
+        if *self.jobs_busy() || *self.busy() {
+            return;
+        }
+        let Some(k) = self.rust().jobs.iter().position(|j| j.status == ItemStatus::Waiting) else { return };
+        let mut opts = self.options();
+        opts.pages = None;
+        let job = {
+            let mut rust = self.as_mut().rust_mut();
+            let job = &mut rust.jobs[k];
+            job.status = ItemStatus::Converting;
+            job.time = now_secs();
+            job.message.clear();
+            job.clone()
+        };
+        opts.format = Some(job.format);
+        self.as_mut().set_jobs_busy(true);
+        self.as_mut().append_log(&format!("▶ {} → {}", job.input.display(), job.output.display()));
+        self.as_mut().sync_jobs();
+        let qt_thread = self.qt_thread();
+        std::thread::spawn(move || {
+            if let Some(dir) = job.output.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let start = std::time::Instant::now();
+            let result = pdf2word_core::convert(&job.input, &job.output, &opts, None, &mut |_| {});
+            let seconds = start.elapsed().as_secs_f32();
+            let (status, message) = match result {
+                Ok(r) => {
+                    let ocr = if r.ocr_pages.is_empty() { String::new() } else { format!(", OCR on {}", r.ocr_pages.len()) };
+                    let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+                    (ItemStatus::Done, format!("{}, {}{ocr}", plural(r.pages, "page"), plural(r.tables, "table")))
+                }
+                Err(e) => (ItemStatus::Failed, format!("{e:#}")),
+            };
+            let _ = qt_thread.queue(move |mut obj| {
+                let mark = if status == ItemStatus::Done { "✔" } else { "✖" };
+                obj.as_mut().append_log(&format!("{mark} {}: {message}", job.input.display()));
+                {
+                    let mut rust = obj.as_mut().rust_mut();
+                    if let Some(j) = rust.jobs.iter_mut().find(|j| j.id == job.id) {
+                        j.status = status;
+                        j.seconds = seconds;
+                        j.message = message;
+                    }
+                    if job.watched {
+                        if let Some(w) = rust.watcher.as_mut() {
+                            w.done(&job.input);
+                        }
+                    }
+                }
+                obj.as_mut().set_jobs_busy(false);
+                obj.as_mut().sync_jobs();
+                obj.run_next_job();
+            });
+        });
+    }
+
+    pub fn retry_job(mut self: Pin<&mut Self>, id: i32) {
+        if let Some(j) = self.as_mut().rust_mut().jobs.iter_mut().find(|j| j.id as i32 == id && matches!(j.status, ItemStatus::Done | ItemStatus::Failed)) {
+            j.status = ItemStatus::Waiting;
+            j.message.clear();
+        }
+        self.as_mut().sync_jobs();
+        self.run_next_job();
+    }
+
+    pub fn remove_job(mut self: Pin<&mut Self>, id: i32) {
+        self.as_mut().rust_mut().jobs.retain(|j| j.id as i32 != id || j.status == ItemStatus::Converting);
+        self.sync_jobs();
+    }
+
+    pub fn clear_jobs(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().jobs.retain(|j| matches!(j.status, ItemStatus::Waiting | ItemStatus::Converting));
+        self.sync_jobs();
+    }
+
+    pub fn set_format(mut self: Pin<&mut Self>, index: i32) {
+        let format = format_at(index);
+        self.as_mut().set_output_format(format_index(format));
+        self.as_mut().rewatch();
+        // Files not yet converted (or to convert again) take the new extension.
+        for item in self.as_mut().rust_mut().queue.iter_mut() {
+            if item.status != ItemStatus::Converting {
+                item.output.set_extension(format.extension());
+                if item.status == ItemStatus::Done {
+                    item.status = ItemStatus::Waiting;
+                }
+            }
+        }
+        self.save_settings();
         self.sync_queue();
     }
 
@@ -1609,6 +2064,7 @@ impl qobject::Converter {
         let structure = *self.show_structure();
         let editing = *self.edit_mode();
         let ocr = self.rust().ocr_pages.contains(&(input.clone(), page));
+        let was_scan = self.rust().scan_pages.contains(&(input.clone(), page));
         let ocr_language = opt_string(self.ocr_language()).unwrap_or_else(|| "auto".into());
         self.as_mut().drop_pending();
         let qt_thread = self.qt_thread();
@@ -1618,7 +2074,8 @@ impl qobject::Converter {
             let result = pdf2word_core::render_page_png(&source, password.as_deref(), (page - 1) as usize, 1200, &out, None);
             let boxes = if structure { structure_json(&source, password.as_deref(), page) } else { None };
             let items = if editing { pdf2word_core::edit::page_text(&source, password.as_deref(), (page - 1) as usize, None).ok() } else { None };
-            let outlined = if editing && ocr { pdf2word_core::edit::outlined_text(&source, password.as_deref(), (page - 1) as usize, &ocr_language, None).ok() } else { None };
+            let scanned = was_scan || items.as_ref().is_some_and(|pt| pt.scanned);
+            let outlined = if editing && ocr { recognise(&source, password.as_deref(), page, &ocr_language, scanned).ok() } else { None };
             let annots = if editing { pdf2word_core::edit::annotation_texts(&source, password.as_deref(), Some((page - 1) as usize)).unwrap_or_default() } else { Vec::new() };
             let links = if editing { pdf2word_core::edit::page_links(&source, password.as_deref(), (page - 1) as usize).unwrap_or_default() } else { Vec::new() };
             let comments = if editing { pdf2word_core::edit::page_comments(&source, password.as_deref(), Some((page - 1) as usize)).unwrap_or_default() } else { Vec::new() };
@@ -1708,6 +2165,7 @@ impl qobject::Converter {
             annotations: *self.comments(),
             straighten_scans: *self.straighten(),
             picture_text: *self.picture_text(),
+            format: Some(format_at(*self.output_format())),
             ..Default::default()
         };
         o.ocr.language = opt_string(self.ocr_language()).unwrap_or_else(|| "auto".into());
@@ -1736,6 +2194,18 @@ impl qobject::Converter {
         }
         self.save_settings();
         let opts = self.options();
+        let opts_format = opts.format.unwrap_or_default();
+        // Each file is a job of the jobs list too.
+        let first_job = {
+            let mut rust = self.as_mut().rust_mut();
+            let first = rust.next_job;
+            rust.next_job += jobs.len() as u64;
+            for (k, (_, input, output)) in jobs.iter().enumerate() {
+                rust.jobs.push(Job { id: first + k as u64, input: input.clone(), output: output.clone(), format: opts_format, watched: false, status: ItemStatus::Waiting, time: now_secs(), seconds: 0.0, message: String::new() });
+            }
+            first
+        };
+        self.as_mut().sync_jobs();
         // A page range only makes sense for a single file.
         let single = jobs.len() == 1;
         let token = CancelToken::new();
@@ -1748,6 +2218,9 @@ impl qobject::Converter {
         std::thread::spawn(move || {
             let total = jobs.len();
             let (mut ok, mut failed) = (0usize, 0usize);
+            // The fonts copied into the Word files, for the summary.
+            let mut fonts: Vec<String> = Vec::new();
+            let mut heads: Vec<String> = Vec::new();
             let started = std::time::Instant::now();
             for (k, (index, input, output)) in jobs.into_iter().enumerate() {
                 if token.is_cancelled() {
@@ -1758,6 +2231,7 @@ impl qobject::Converter {
                     opts.pages = None;
                 }
                 let line = format!("▶ {} → {}", input.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), output.display());
+                let job_id = first_job + k as u64;
                 let _ = qt_thread.queue(move |mut obj| {
                     obj.as_mut().append_log(&line);
                     if let Some(item) = obj.as_mut().rust_mut().queue.get_mut(index) {
@@ -1765,6 +2239,11 @@ impl qobject::Converter {
                         item.progress = 0.0;
                         item.message.clear();
                     }
+                    if let Some(j) = obj.as_mut().rust_mut().jobs.iter_mut().find(|j| j.id == job_id) {
+                        j.status = ItemStatus::Converting;
+                        j.time = now_secs();
+                    }
+                    obj.as_mut().sync_jobs();
                     obj.as_mut().sync_queue();
                 });
                 if let Some(dir) = output.parent() {
@@ -1792,7 +2271,7 @@ impl qobject::Converter {
                                 set_item(&mut obj, done as f64 / pages.max(1) as f64 * 0.95);
                                 obj.as_mut().sync_queue();
                             }
-                            Progress::Writing => obj.as_mut().set_status(QString::from("Writing DOCX…")),
+                            Progress::Writing => obj.as_mut().set_status(QString::from("Writing…")),
                             Progress::Warning(w) => obj.as_mut().append_log(&format!("  ⚠ {w}")),
                             Progress::Finished { .. } => {}
                         }
@@ -1803,7 +2282,17 @@ impl qobject::Converter {
                     Ok(r) => {
                         ok += 1;
                         let ocr = if r.ocr_pages.is_empty() { String::new() } else { format!(", OCR on {} page(s)", r.ocr_pages.len()) };
-                        (ItemStatus::Done, format!("{} page(s), {} paragraphs, {} tables, {} images{ocr} in {secs:.1}s", r.pages, r.paragraphs, r.tables, r.images))
+                        for f in &r.embedded_fonts {
+                            if !fonts.contains(f) {
+                                fonts.push(f.clone());
+                            }
+                        }
+                        let embedded = if r.embedded_fonts.is_empty() { String::new() } else { format!(", embedded fonts: {}", r.embedded_fonts.join(", ")) };
+                        let running = r.running_heads.as_ref().map(|h| format!(", {h}")).unwrap_or_default();
+                        if let Some(h) = &r.running_heads {
+                            heads.push(h.clone());
+                        }
+                        (ItemStatus::Done, format!("{} page(s), {} paragraphs, {} tables, {} images{ocr}{embedded}{running} in {secs:.1}s", r.pages, r.paragraphs, r.tables, r.images))
                     }
                     Err(e) => {
                         failed += 1;
@@ -1813,11 +2302,17 @@ impl qobject::Converter {
                 let _ = qt_thread.queue(move |mut obj| {
                     let mark = if status == ItemStatus::Done { "✔" } else { "✖" };
                     obj.as_mut().append_log(&format!("{mark} {message}"));
+                    if let Some(j) = obj.as_mut().rust_mut().jobs.iter_mut().find(|j| j.id == job_id) {
+                        j.status = status;
+                        j.seconds = secs;
+                        j.message = message.clone();
+                    }
                     if let Some(item) = obj.as_mut().rust_mut().queue.get_mut(index) {
                         item.status = status;
                         item.progress = if status == ItemStatus::Done { 1.0 } else { 0.0 };
                         item.message = message;
                     }
+                    obj.as_mut().sync_jobs();
                     obj.as_mut().sync_queue();
                 });
             }
@@ -1832,12 +2327,37 @@ impl qobject::Converter {
                         item.progress = 0.0;
                     }
                 }
+                for j in obj.as_mut().rust_mut().jobs.iter_mut() {
+                    if j.id >= first_job && j.id < first_job + total as u64 && matches!(j.status, ItemStatus::Waiting | ItemStatus::Converting) {
+                        j.status = ItemStatus::Failed;
+                        j.message = "Cancelled".into();
+                    }
+                }
+                obj.as_mut().sync_jobs();
                 obj.as_mut().set_busy(false);
                 obj.as_mut().sync_queue();
                 let msg = if cancelled {
                     "Cancelled".to_string()
                 } else if failed == 0 {
-                    format!("{ok} Word document{} created in {secs:.1}s", if ok == 1 { "" } else { "s" })
+                    let embedded = match fonts.len() {
+                        0 => String::new(),
+                        1..=6 => format!("; fonts embedded: {}", fonts.join(", ")),
+                        n => format!("; fonts embedded: {} and {} more", fonts[..5].join(", "), n - 5),
+                    };
+                    let running = match heads.len() {
+                        0 => String::new(),
+                        1 if ok == 1 => format!("; {}", heads[0]),
+                        n => format!("; running heads kept in {n} of them"),
+                    };
+                    let (one, many) = match opts_format {
+                        OutputFormat::Docx => ("Word document", "Word documents"),
+                        OutputFormat::Odt => ("OpenDocument file", "OpenDocument files"),
+                        OutputFormat::Html => ("web page", "web pages"),
+                        OutputFormat::Markdown => ("Markdown file", "Markdown files"),
+                        OutputFormat::Epub => ("e-book", "e-books"),
+                        OutputFormat::Xlsx => ("workbook", "workbooks"),
+                    };
+                    format!("{ok} {} created in {secs:.1}s{embedded}{running}", if ok == 1 { one } else { many })
                 } else {
                     format!("{ok} converted, {failed} failed")
                 };
@@ -1845,6 +2365,8 @@ impl qobject::Converter {
                 obj.as_mut().set_progress(if success { 1.0 } else { 0.0 });
                 obj.as_mut().set_status(QString::from(&msg));
                 obj.as_mut().finished(success, QString::from(&msg));
+                // Files from the watched folder waited for this.
+                obj.run_next_job();
             });
         });
     }
@@ -1883,9 +2405,20 @@ impl qobject::Converter {
         self.as_mut().rust_mut().page_comments.clear();
     }
 
-    /// All runs of the page: its text, then the runs recognised in outlines.
+    /// All runs of the page: its text, then the runs recognised in outlines
+    /// or in a scan. Once a scan is recognised its invisible OCR layer and
+    /// the text written over its lines are left out: the recognised lines
+    /// stand for them.
     fn runs(&self) -> Vec<pdf2word_core::edit::TextItem> {
-        let mut v = self.rust().page_text.as_ref().map(|p| p.items.clone()).unwrap_or_default();
+        let lines: Vec<[f32; 4]> = self.rust().outlined.iter().filter(|t| t.scan.is_some()).map(|t| [t.x, t.y, t.x + t.w, t.y + t.h]).collect();
+        // Text inside a recognised line of a scan: what an earlier edit wrote
+        // there, which the line stands for now.
+        let covered = |t: &pdf2word_core::edit::TextItem| {
+            let (cx, cy) = (t.x + t.w / 2.0, t.y + t.h / 2.0);
+            lines.iter().any(|b| cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3])
+        };
+        let scan = !lines.is_empty();
+        let mut v: Vec<_> = self.rust().page_text.as_ref().map(|p| p.items.iter().filter(|t| !(scan && (t.invisible || covered(t)))).cloned().collect()).unwrap_or_default();
         v.extend(self.rust().outlined.iter().cloned());
         v
     }
@@ -1906,7 +2439,7 @@ impl qobject::Converter {
                 json!({
                     "i": i, "text": t.text, "x": t.x, "y": t.y, "w": t.w, "h": t.h,
                     "font": t.font, "size": (t.size as f64 * 10.0).round() / 10.0, "bold": t.bold, "italic": t.italic,
-                    "color": hex(t.color), "invisible": t.invisible, "rtl": t.rtl, "outlined": t.outlined,
+                    "color": hex(t.color), "invisible": t.invisible, "rtl": t.rtl, "vertical": t.vertical, "outlined": t.outlined, "scan": t.scan.is_some(),
                     "paragraph": if t.outlined { -1 } else { t.paragraph as i64 },
                     "serif": t.font.to_ascii_lowercase().contains("serif") && !t.font.to_ascii_lowercase().contains("sans")
                         || ["times", "roman", "cmr", "georgia", "garamond", "cambria"].iter().any(|k| t.font.to_ascii_lowercase().contains(k)),
@@ -1975,7 +2508,7 @@ impl qobject::Converter {
                     "x": c.x, "y": c.y, "w": c.w, "h": c.h, "color": color, "replyTo": c.reply_to, "state": state })
             })
             .collect();
-        let v = json!({ "w": pt.width, "h": pt.height, "outlined": pt.outlined_shapes, "links": links, "comments": comments, "recognised": !self.rust().outlined.is_empty(), "items": items,
+        let v = json!({ "w": pt.width, "h": pt.height, "outlined": pt.outlined_shapes, "scanned": pt.scanned, "links": links, "comments": comments, "recognised": !self.rust().outlined.is_empty(), "items": items,
             "paragraphs": paras, "images": images, "shapes": shapes, "tables": tables, "cells": cells, "annots": annots });
         // The page's language, for checking short pieces being typed.
         let sample: String = self.runs().iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
@@ -2219,6 +2752,19 @@ impl qobject::Converter {
             } else {
                 ""
             };
+            // A scan's lines name the installed font that looks like them.
+            let family = if item.scan.is_some() { item.font.as_str() } else { family };
+            let style = NewTextStyle { family: family.into(), bold: change.bold.unwrap_or(item.bold), italic: change.italic.unwrap_or(item.italic), ..Default::default() };
+            if let Some(at) = item.scan.clone() {
+                // A line of a scan: only the words that change are rewritten
+                // in the picture. A new style rewrites the whole line.
+                let restyled = change != pdf2word_core::edit::StyleChange::default();
+                let at = if restyled { pdf2word_core::edit::ScanBox { words: Vec::new(), ..at } } else { at };
+                if text == item.text && !restyled {
+                    return Vec::new();
+                }
+                return vec![TextEdit::ScanText { page, at, text, size: change.size.unwrap_or(item.size), color: change.color.unwrap_or(item.color), style, fit }];
+            }
             return vec![TextEdit::Outlined {
                 page,
                 x: item.x,
@@ -2229,7 +2775,7 @@ impl qobject::Converter {
                 text,
                 size: change.size.unwrap_or(item.size),
                 color: change.color.unwrap_or(item.color),
-                style: NewTextStyle { family: family.into(), bold: change.bold.unwrap_or(item.bold), italic: change.italic.unwrap_or(item.italic), ..Default::default() },
+                style,
                 fit,
             }];
         }
@@ -2260,8 +2806,14 @@ impl qobject::Converter {
         let Some(p) = usize::try_from(index).ok().and_then(|i| pt.paragraphs.get(i)) else { return Vec::new() };
         let text = text.to_string();
         let extra: Value = serde_json::from_str(&extra.to_string()).unwrap_or(Value::Null);
-        let format = extra.get("format").map(parse_format).unwrap_or_default();
-        let spans = extra.get("spans").map(parse_spans).unwrap_or_default();
+        let mut format = extra.get("format").map(parse_format).unwrap_or_default();
+        let mut spans = extra.get("spans").map(parse_spans).unwrap_or_default();
+        // A paragraph of vertical writing has one look and its own layout:
+        // only its text changes here (its size and colour change by column).
+        if p.items.iter().filter_map(|i| pt.items.get(*i)).any(|i| i.vertical) {
+            format = Default::default();
+            spans.clear();
+        }
         if text == p.text && spans.is_empty() && format == Default::default() {
             return Vec::new();
         }
@@ -2345,7 +2897,9 @@ impl qobject::Converter {
             .iter()
             .filter_map(|i| runs.get(*i))
             .map(|it| {
-                if it.outlined {
+                if let Some(at) = it.scan.clone() {
+                    TextEdit::ScanText { page, at, text: String::new(), size: it.size, color: it.color, style: NewTextStyle::default(), fit: false }
+                } else if it.outlined {
                     TextEdit::Outlined {
                         page,
                         x: it.x,
@@ -2600,28 +3154,61 @@ impl qobject::Converter {
         }
         let password = opt_string(self.password());
         self.as_mut().set_find_busy(true);
+        self.as_mut().set_status(QString::from("Searching…"));
+        let cancel = CancelToken::new();
+        self.as_mut().rust_mut().find_cancel = Some(cancel.clone());
+        // Screenshot demo: Stop pressed once this many pages are searched.
+        let stop_after: Option<usize> = self.edit_demo().to_string().strip_prefix("findstop:").and_then(|r| r.split(':').next()?.parse().ok());
         let qt_thread = self.qt_thread();
         std::thread::spawn(move || {
             let opts = pdf2word_core::edit::FindOptions { match_case, whole_word, regex };
-            let result = pdf2word_core::edit::find_text_with(&source, password.as_deref(), &query, opts, &filter, None);
+            // On a long document the matches so far are shown while the search
+            // goes on, a few times a second.
+            let mut last = std::time::Instant::now();
+            let mut shown = usize::MAX;
+            let mut progress = |done: usize, total: usize, so_far: &[pdf2word_core::edit::Match]| {
+                if stop_after.is_some_and(|n| done >= n) {
+                    cancel.cancel();
+                }
+                if done == total || last.elapsed() < std::time::Duration::from_millis(300) {
+                    return;
+                }
+                last = std::time::Instant::now();
+                let new = (shown != so_far.len()).then(|| so_far.to_vec());
+                shown = so_far.len();
+                let (source, count) = (source.clone(), so_far.len());
+                let _ = qt_thread.queue(move |mut obj| {
+                    if !*obj.find_busy() {
+                        return;
+                    }
+                    obj.as_mut().set_status(QString::from(&format!("Searching… page {} of {total} ({count} found)", done + 1)));
+                    if let Some(matches) = new {
+                        show_matches(obj.as_mut(), matches, source);
+                    }
+                });
+            };
+            let result = pdf2word_core::edit::find_text_progress(&source, password.as_deref(), &query, opts, &filter, None, Some(&cancel), &mut progress);
+            let stopped = cancel.is_cancelled();
             let _ = qt_thread.queue(move |mut obj| {
                 obj.as_mut().set_find_busy(false);
+                obj.as_mut().rust_mut().find_cancel = None;
                 match result {
                     Ok(matches) => {
-                        let v: Vec<Value> = matches
-                            .iter()
-                            .enumerate()
-                            .map(|(i, m)| json!({ "i": i, "page": m.page + 1, "before": m.before, "found": m.found, "after": m.after }))
-                            .collect();
-                        obj.as_mut().set_status(QString::from(&format!("{} match{} found", matches.len(), if matches.len() == 1 { "" } else { "es" })));
-                        obj.as_mut().rust_mut().matches = matches;
-                        obj.as_mut().rust_mut().matches_source = source;
-                        obj.as_mut().set_find_json(QString::from(&Value::Array(v).to_string()));
+                        let n = matches.len();
+                        let what = format!("{n} match{}", if n == 1 { "" } else { "es" });
+                        obj.as_mut().set_status(QString::from(&if stopped { format!("Search stopped: {what} so far") } else { format!("{what} found") }));
+                        show_matches(obj.as_mut(), matches, source);
                     }
                     Err(e) => obj.as_mut().set_status(QString::from(&format!("Search failed: {e:#}"))),
                 }
             });
         });
+    }
+
+    pub fn stop_find(self: Pin<&mut Self>) {
+        if let Some(c) = &self.rust().find_cancel {
+            c.cancel();
+        }
     }
 
     pub fn replace_found(mut self: Pin<&mut Self>, indices: &QString, replacement: &QString, style: &QString) {
@@ -2659,15 +3246,20 @@ impl qobject::Converter {
         let page = *self.preview_page();
         let password = opt_string(self.password());
         let language = opt_string(self.ocr_language()).unwrap_or_else(|| "auto".into());
+        let scanned = self.rust().page_text.as_ref().is_some_and(|pt| pt.scanned);
+        let what = if scanned { "scanned" } else { "outlined" };
         self.as_mut().rust_mut().ocr_pages.insert((input.clone(), page));
+        if scanned {
+            self.as_mut().rust_mut().scan_pages.insert((input.clone(), page));
+        }
         self.as_mut().set_ocr_busy(true);
-        self.as_mut().set_status(QString::from("Recognising outlined text…"));
+        self.as_mut().set_status(QString::from(&format!("Recognising {what} text…")));
         let qt_thread = self.qt_thread();
         std::thread::spawn(move || {
-            let result = pdf2word_core::edit::outlined_text(&source, password.as_deref(), (page - 1).max(0) as usize, &language, None);
+            let result = recognise(&source, password.as_deref(), page, &language, scanned);
             let _ = qt_thread.queue(move |mut obj| {
-                obj.as_mut().set_ocr_busy(false);
                 if *obj.preview_page() != page || obj.input_path().to_string() != input.to_string_lossy() {
+                    obj.as_mut().set_ocr_busy(false);
                     return;
                 }
                 match result {
@@ -2675,10 +3267,12 @@ impl qobject::Converter {
                         let n = items.len();
                         obj.as_mut().rust_mut().outlined = items;
                         obj.as_mut().publish_page_text();
-                        obj.as_mut().set_status(QString::from(&format!("{n} line{} of outlined text recognised", if n == 1 { "" } else { "s" })));
+                        obj.as_mut().set_status(QString::from(&format!("{n} line{} of {what} text recognised", if n == 1 { "" } else { "s" })));
                     }
-                    Err(e) => obj.as_mut().set_status(QString::from(&format!("Could not recognise the outlined text: {e:#}"))),
+                    Err(e) => obj.as_mut().set_status(QString::from(&format!("Could not recognise the {what} text: {e:#}"))),
                 }
+                // Not busy once the lines are shown.
+                obj.as_mut().set_ocr_busy(false);
             });
         });
     }
@@ -3131,14 +3725,17 @@ impl qobject::Converter {
         self.as_mut().set_access_busy(true);
         let qt_thread = self.qt_thread();
         std::thread::spawn(move || {
-            let result = pdf2word_core::edit::accessibility(&source, password.as_deref(), None);
+            let result = pdf2word_core::edit::accessibility(&source, password.as_deref(), None).map(|info| {
+                let ua = pdf2word_core::edit::pdfua_report(&source, password.as_deref(), &info, None).ok();
+                (info, ua)
+            });
             let _ = qt_thread.queue(move |mut obj| {
                 obj.as_mut().set_access_busy(false);
                 if obj.input_path().to_string() != input {
                     return;
                 }
                 match result {
-                    Ok(info) => obj.as_mut().set_access_json(QString::from(&access_json(&info).to_string())),
+                    Ok((info, ua)) => obj.as_mut().set_access_json(QString::from(&access_json(&info, ua.as_ref()).to_string())),
                     Err(e) => obj.as_mut().set_status(QString::from(&format!("Cannot read the accessibility: {e:#}"))),
                 }
                 // Changed meanwhile: again.
@@ -3197,6 +3794,118 @@ impl qobject::Converter {
         );
     }
 
+    pub fn mark_pdfua(self: Pin<&mut Self>) {
+        self.run_edit(
+            "Marking as PDF/UA-1".to_string(),
+            Box::new(move |src, pw, out| {
+                let r = pdf2word_core::edit::mark_pdfua(src, pw, out, None)?;
+                if !r.passes() {
+                    let first = r.issues.iter().find(|i| i.severity == pdf2word_core::edit::Severity::Error).map(|i| i.message.clone()).unwrap_or_default();
+                    anyhow::bail!("not marked: {} problem(s) need a person, e.g. {first}", r.left_for_people());
+                }
+                Ok((1, r.fixed))
+            }),
+            None,
+        );
+    }
+
+    pub fn refresh_signatures(self: Pin<&mut Self>) {
+        let Some(source) = self.selected_source() else { return };
+        let password = opt_string(self.password());
+        let qt_thread = self.qt_thread();
+        std::thread::spawn(move || {
+            let result = pdf2word_core::edit::verify_signatures(&source, password.as_deref());
+            let _ = qt_thread.queue(move |mut obj| {
+                // Still the version that was checked?
+                if obj.selected_source().as_deref() != Some(source.as_path()) {
+                    return;
+                }
+                match result {
+                    Ok(list) => obj.as_mut().set_signatures_json(QString::from(&signatures_json(&list).to_string())),
+                    Err(e) => obj.as_mut().set_status(QString::from(&format!("Cannot check the signatures: {e:#}"))),
+                }
+            });
+        });
+    }
+
+    pub fn sign_pdf(self: Pin<&mut Self>, certificate: &QUrl, password: &QString, details: &QString) {
+        let Some(cert) = url_to_path(certificate) else {
+            self.set_status(QString::from("Choose the certificate (.p12 or .pfx) to sign with"));
+            return;
+        };
+        let d: Value = serde_json::from_str(&details.to_string()).unwrap_or(Value::Null);
+        let text = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+        let page = d.get("page").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let rect: Vec<f32> = d.get("box").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).map(|v| v as f32).collect()).unwrap_or_default();
+        let opts = pdf2word_core::edit::SignOptions {
+            certificate: cert,
+            certificate_password: password.to_string(),
+            field: None,
+            reason: text("reason"),
+            location: text("location"),
+            contact: String::new(),
+            visible: (page >= 1 && rect.len() == 4).then(|| (page - 1, [rect[0], rect[1], rect[2], rect[3]])),
+        };
+        self.run_edit(
+            "Signing".to_string(),
+            Box::new(move |src, pw, out| {
+                let c = pdf2word_core::edit::sign_pdf(src, pw, out, &opts)?;
+                Ok((1, vec![c.summary()]))
+            }),
+            None,
+        );
+    }
+
+    pub fn add_form_field(self: Pin<&mut Self>, spec: &QString) {
+        use pdf2word_core::edit::{FieldKind, NewField};
+        let d: Value = serde_json::from_str(&spec.to_string()).unwrap_or(Value::Null);
+        let text = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+        let num = |k: &str| d.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let flag = |k: &str| d.get(k).and_then(Value::as_bool).unwrap_or(false);
+        let Some(kind) = FieldKind::parse(&text("kind")) else { return };
+        let field = NewField {
+            kind,
+            name: text("name"),
+            page: (d.get("page").and_then(Value::as_u64).unwrap_or(1).max(1) - 1) as usize,
+            rect: [num("x"), num("y"), num("w"), num("h")],
+            tooltip: text("tooltip"),
+            value: text("value"),
+            options: d.get("options").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|o| !o.is_empty()).map(str::to_string).collect()).unwrap_or_default(),
+            export: text("export"),
+            multiline: flag("multiline"),
+            max_len: None,
+            required: flag("required"),
+            read_only: flag("readOnly"),
+            editable: flag("editable"),
+            font_size: 0.0,
+        };
+        self.run_edit(
+            format!("Adding a {} field", kind.name()),
+            Box::new(move |src, pw, out| {
+                let names = pdf2word_core::edit::add_form_fields(src, pw, &[field], out, None)?;
+                Ok((1, names.iter().map(|n| format!("Added the field {n}")).collect()))
+            }),
+            None,
+        );
+    }
+
+    pub fn shrink_pdf(self: Pin<&mut Self>, level: &QString) {
+        let Some(opts) = pdf2word_core::edit::ShrinkOptions::preset(&level.to_string()) else { return };
+        self.run_edit(
+            "Making the file smaller".to_string(),
+            Box::new(move |src, pw, out| {
+                let r = pdf2word_core::edit::shrink_pdf(src, pw, out, &opts, None)?;
+                if r.after >= r.before {
+                    return Ok((0, r.notes));
+                }
+                let mut notes = vec![r.summary()];
+                notes.extend(r.notes);
+                Ok((1, notes))
+            }),
+            None,
+        );
+    }
+
     pub fn auto_tag(self: Pin<&mut Self>, language: &QString) {
         let lang = opt_string(language);
         self.run_edit(
@@ -3204,6 +3913,38 @@ impl qobject::Converter {
             Box::new(move |src, pw, out| {
                 pdf2word_core::edit::auto_tag(src, pw, lang.as_deref(), out, None)?;
                 Ok((1, Vec::new()))
+            }),
+            None,
+        );
+    }
+
+    pub fn make_searchable(mut self: Pin<&mut Self>, language: &QString) {
+        use pdf2word_core::edit::{make_searchable, SearchableOptions};
+        if *self.busy() || *self.edit_busy() {
+            return;
+        }
+        let language = opt_string(language).unwrap_or_else(|| "auto".into());
+        // Done once: the pages have text afterwards.
+        self.as_mut().set_scanned_pages(0);
+        let info = self.document_info().to_string();
+        if let Some((head, _)) = info.split_once(" · scanned pages") {
+            self.as_mut().set_document_info(QString::from(head));
+        }
+        self.run_edit(
+            "Making scanned pages searchable".to_string(),
+            Box::new(move |src, pw, out| {
+                let opts = SearchableOptions { language, ..Default::default() };
+                let r = make_searchable(src, pw, out, &opts, None, &mut |_, _| {})?;
+                let list = |p: &[usize]| p.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+                let mut notes = Vec::new();
+                if !r.pages.is_empty() {
+                    notes.push(format!("{} words can be searched and copied on page{} {}", r.words, if r.pages.len() == 1 { "" } else { "s" }, list(&r.pages)));
+                }
+                if !r.empty.is_empty() {
+                    notes.push(format!("no text found on page{} {}", if r.empty.len() == 1 { "" } else { "s" }, list(&r.empty)));
+                }
+                notes.extend(r.notes);
+                Ok((r.pages.len(), notes))
             }),
             None,
         );

@@ -36,9 +36,17 @@ impl Docx {
 }
 
 fn run(name: &str, mode: LayoutMode) -> Docx {
-    let out = std::env::temp_dir().join(format!("pdf2word-test-{}-{name}-{mode:?}.docx", std::process::id()));
-    let opts = ConvertOptions { layout_mode: mode, ocr_mode: OcrMode::Never, ..Default::default() };
-    convert(&fixture(name), &out, &opts, None, &mut |_| {}).expect("conversion failed");
+    run_with(name, &ConvertOptions { layout_mode: mode, ocr_mode: OcrMode::Never, ..Default::default() })
+}
+
+fn run_with(name: &str, opts: &ConvertOptions) -> Docx {
+    let mode = opts.layout_mode;
+    // Tests run in parallel and may convert the same file the same way: each
+    // run writes its own file.
+    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out = std::env::temp_dir().join(format!("pdf2word-test-{}-{n}-{name}-{mode:?}-{}.docx", std::process::id(), opts.detect_headings));
+    convert(&fixture(name), &out, opts, None, &mut |_| {}).expect("conversion failed");
     let file = std::fs::File::open(&out).unwrap();
     let mut zip = zip::ZipArchive::new(file).unwrap();
     let mut document = String::new();
@@ -66,6 +74,19 @@ fn text(doc: &str) -> String {
         rest = &rest[i + 26..];
         let end = rest.find("</w:t>").unwrap();
         out.push_str(&rest[..end]);
+        rest = &rest[end..];
+    }
+    out
+}
+
+/// The text of the maths runs (m:t) in a piece of OMML.
+fn math_text(xml: &str) -> String {
+    let mut out = String::new();
+    let mut rest = xml;
+    while let Some(i) = rest.find("<m:t xml:space=\"preserve\">") {
+        rest = &rest[i + 26..];
+        let end = rest.find("</m:t>").unwrap();
+        out.push_str(&rest[..end].replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"));
         rest = &rest[end..];
     }
     out
@@ -263,6 +284,110 @@ fn embeds_pdf_fonts() {
     assert!(settings.contains("<w:embedTrueTypeFonts/>"));
 }
 
+/// The fonts embedded in a converted file: (family, style slot, font data).
+fn embedded_fonts(z: &mut zip::ZipArchive<std::io::Cursor<Vec<u8>>>) -> Vec<(String, String, Vec<u8>)> {
+    let mut table = String::new();
+    z.by_name("word/fontTable.xml").unwrap().read_to_string(&mut table).unwrap();
+    let mut rels = String::new();
+    z.by_name("word/_rels/fontTable.xml.rels").unwrap().read_to_string(&mut rels).unwrap();
+    let attr = |s: &str, a: &str| s.split(&format!("{a}=\"")).nth(1).and_then(|r| r.split('"').next()).map(str::to_string);
+    let mut out = Vec::new();
+    for f in table.split("<w:font ").skip(1) {
+        let family = attr(f, "w:name").unwrap();
+        for e in f.split("<w:embed").skip(1) {
+            let slot: String = e.chars().take_while(|c| c.is_alphabetic()).collect();
+            let (id, key) = (attr(e, "r:id").unwrap(), attr(e, "w:fontKey").unwrap());
+            let rel = rels.split("<Relationship ").find(|r| attr(r, "Id").as_deref() == Some(id.as_str())).unwrap();
+            let mut obf = Vec::new();
+            z.by_name(&format!("word/{}", attr(rel, "Target").unwrap())).unwrap().read_to_end(&mut obf).unwrap();
+            out.push((family.clone(), slot, pdf2word_core::embed::obfuscate(&obf, &key)));
+        }
+    }
+    out
+}
+
+/// Checks that the glyphs of `text` in the embedded `font` have the shapes of
+/// the PDF's: each glyph's height and width (ink, scaled to the size it is
+/// drawn at) against the tight box PDFium measures for that character in the
+/// PDF font whose name contains `pdf_font`.
+fn same_shapes(pdf: &Path, pdf_font: &str, font: &[u8], text: &str) {
+    let face = ttf_parser::Face::parse(font, 0).expect("embedded font must parse");
+    let upem = face.units_per_em() as f32;
+    let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+    let doc = pdfium.load_pdf_from_file(pdf, None).unwrap();
+    let mut checked = 0;
+    for page in doc.pages().iter() {
+        let t = page.text().unwrap();
+        for ch in t.chars().iter() {
+            let Some(c) = ch.unicode_char() else { continue };
+            if c.is_whitespace() || !text.contains(c) || !ch.font_name().contains(pdf_font) {
+                continue;
+            }
+            let Ok(r) = ch.tight_bounds() else { continue };
+            let size = ch.scaled_font_size().value;
+            let g = face.glyph_index(c).unwrap_or_else(|| panic!("{c:?} is missing from the embedded {pdf_font}"));
+            let b = face.glyph_bounding_box(g).unwrap();
+            let (w, h) = ((b.x_max - b.x_min) as f32 * size / upem, (b.y_max - b.y_min) as f32 * size / upem);
+            let (pw, ph) = (r.width().value, r.height().value);
+            assert!((w - pw).abs() < 0.04 * size && (h - ph).abs() < 0.04 * size, "{pdf_font} {c:?}: {w:.2} x {h:.2} pt rebuilt, {pw:.2} x {ph:.2} pt in the PDF");
+            checked += 1;
+        }
+    }
+    assert!(checked >= text.chars().filter(|c| !c.is_whitespace()).count(), "only {checked} characters of {text:?} checked in {pdf_font}");
+}
+
+#[test]
+fn embeds_type1_fonts_rebuilt_as_truetype() {
+    if !pdfium_available() {
+        return;
+    }
+    // LaTeX: Computer Modern (Type 1) takes its own name instead of Cambria.
+    let mut z = run_zip("math.pdf");
+    let fonts = embedded_fonts(&mut z);
+    let names: Vec<&str> = fonts.iter().map(|f| f.0.as_str()).collect();
+    assert!(names.contains(&"CMR10") && names.contains(&"CMBX12"), "{names:?}");
+    let mut document = String::new();
+    z.by_name("word/document.xml").unwrap().read_to_string(&mut document).unwrap();
+    assert!(document.contains(r#"w:ascii="CMR10""#));
+    let cmr = &fonts.iter().find(|f| f.0 == "CMR10").unwrap();
+    assert_eq!(cmr.1, "Regular");
+    let face = ttf_parser::Face::parse(&cmr.2, 0).unwrap();
+    assert_eq!(pdf2word_core::metrics::face_families(&face), vec!["CMR10".to_string()]);
+    // Advances are the PDF's widths (CMR10's x is 0.528 em).
+    let x = face.glyph_index('x').unwrap();
+    assert_eq!(face.glyph_hor_advance(x), Some(528));
+    // TeX fonts have no space: the rebuilt one has an empty one, a third of an em wide.
+    let space = face.glyph_index(' ').expect("a space");
+    assert!(face.glyph_bounding_box(space).is_none() && face.glyph_hor_advance(space) == Some(333));
+    same_shapes(&fixture("math.pdf"), "CMR10", &cmr.2, "Normal text continues");
+    let bx = &fonts.iter().find(|f| f.0 == "CMBX12").unwrap();
+    assert_eq!(bx.1, "Bold");
+    same_shapes(&fixture("math.pdf"), "CMBX12", &bx.2, "Equations");
+    // Without embedding the stand-in stays.
+    let out = std::env::temp_dir().join(format!("pdf2word-test-{}-math-noembed.docx", std::process::id()));
+    let opts = ConvertOptions { ocr_mode: OcrMode::Never, embed_fonts: false, ..Default::default() };
+    convert(&fixture("math.pdf"), &out, &opts, None, &mut |_| {}).unwrap();
+    let mut z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+    let mut document = String::new();
+    z.by_name("word/document.xml").unwrap().read_to_string(&mut document).unwrap();
+    let _ = std::fs::remove_file(&out);
+    assert!(!document.contains("CMR10") && document.contains("Cambria"));
+}
+
+#[test]
+fn embeds_cff_fonts_rebuilt_as_truetype() {
+    if !pdfium_available() {
+        return;
+    }
+    // CID-keyed CFF, inside an OpenType font and bare (cff.pdf: Inter).
+    let mut z = run_zip("cff.pdf");
+    let fonts = embedded_fonts(&mut z);
+    let regular = fonts.iter().find(|f| f.0 == "Inter" && f.1 == "Regular").unwrap_or_else(|| panic!("{:?}", fonts.iter().map(|f| (&f.0, &f.1)).collect::<Vec<_>>()));
+    let bold = fonts.iter().find(|f| f.0 == "Inter" && f.1 == "Bold").expect("bold Inter");
+    same_shapes(&fixture("cff.pdf"), "Inter-Regular", &regular.2, "Rebuilt outlines: quick brown fox, 0123456789.");
+    same_shapes(&fixture("cff.pdf"), "Inter-Bold", &bold.2, "Bold CFF text keeps its own shapes.");
+}
+
 #[test]
 fn right_to_left_text() {
     if !pdfium_available() {
@@ -338,10 +463,53 @@ fn equations_become_office_math() {
     }
     // Fraction of the quadratic formula: numerator with a radical, denominator 2a.
     assert!(doc.contains(r#"<m:den><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/>"#));
-    // Matrix and case distinction are kept as pictures.
-    assert_eq!(d.media, 2);
+    // The matrix and the case distinction are Word structures, not pictures,
+    // on one line as in the PDF: (1 2; 3 4) and an open brace with its
+    // columns flush left.
+    assert_eq!(d.media, 0);
+    let line = doc.split("<m:oMath>").find(|m| m.contains("<m:m>")).expect("matrix");
+    assert_eq!(line.matches("<m:m>").count(), 2, "{line}");
+    assert!(line.contains(r#"<m:begChr m:val="("/><m:endChr m:val=")"/>"#));
+    assert!(line.contains(r#"<m:begChr m:val="{"/><m:endChr m:val=""/>"#));
+    assert_eq!(line.matches("<m:mr>").count(), 4);
+    assert!(line.contains(r#"<m:mcJc m:val="left"/>"#));
+    let cells: Vec<String> = line.split("<m:e>").skip(1).map(math_text).collect();
+    for c in ["1", "2", "3", "4", "x≥0", "−x", "x<0"] {
+        assert!(cells.iter().any(|t| t.starts_with(c)), "cell {c} in {cells:?}");
+    }
     // Surrounding text is untouched.
     assert!(text(doc).contains("Normal text continues after the equations."));
+}
+
+#[test]
+fn aligned_lines_become_one_equation() {
+    if !pdfium_available() {
+        return;
+    }
+    // math.pdf with an align block added below.
+    let d = run("aligned.pdf", LayoutMode::Flow);
+    let doc = &d.document;
+    // Three lines with their relations one under the other: one equation,
+    // a two-column array with the left sides flush right.
+    let block: Vec<&str> = doc.split("<m:oMath>").filter(|m| m.contains(r#"<m:mcJc m:val="right"/>"#)).collect();
+    assert_eq!(block.len(), 1);
+    let block = block[0].split("</m:oMath>").next().unwrap();
+    assert_eq!(block.matches("<m:mr>").count(), 3);
+    assert!(block.contains(r#"<m:mcJc m:val="right"/></m:mcPr></m:mc><m:mc><m:mcPr><m:count m:val="1"/><m:mcJc m:val="left"/>"#));
+    let rows: Vec<String> = block.split("<m:mr>").skip(1).map(math_text).collect();
+    assert!(rows[0].starts_with("f(x)=(x+1"), "{rows:?}");
+    assert!(rows[1].starts_with("=x2+2x+1"), "{rows:?}");
+    assert!(rows[2].starts_with("≥2x+1"), "{rows:?}");
+    let t = text(doc);
+    assert!(t.contains("Aligned lines:") && t.contains("That is all."));
+    // The structure view names what the equations become.
+    let boxes = pdf2word_core::page_structure(&fixture("aligned.pdf"), None, 0, None).unwrap();
+    let labels: Vec<&str> = boxes.iter().filter(|b| b.kind == "equation").map(|b| b.label.as_str()).collect();
+    assert_eq!(labels.len(), 5, "{labels:?}");
+    assert!(labels.contains(&"Equation with a matrix and a case distinction"), "{labels:?}");
+    assert!(labels.contains(&"Equation, 3 aligned lines"), "{labels:?}");
+    // The rest of the page is as in math.pdf: the matrix line is not joined in.
+    assert_eq!(doc.matches("<m:oMath>").count(), run("math.pdf", LayoutMode::Flow).document.matches("<m:oMath>").count() + 1);
 }
 
 #[cfg(feature = "ocr")]
@@ -501,6 +669,128 @@ fn outline_links_toc_comments_forms_and_shapes() {
     assert!(doc.contains(r#"relativeHeight="2517"#));
 }
 
+/// The text of the runs whose properties contain `mark`.
+fn marked_text(doc: &str, mark: &str) -> String {
+    doc.split("<w:r>")
+        .filter(|r| r.split("</w:rPr>").next().is_some_and(|p| p.contains(mark)))
+        .map(text)
+        .collect()
+}
+
+#[test]
+fn review_marks_keep_colours_and_free_text_becomes_a_text_box() {
+    if !pdfium_available() {
+        return;
+    }
+    for mode in [LayoutMode::Flow, LayoutMode::Exact] {
+        let d = run("markup.pdf", mode);
+        let doc = &d.document;
+        // Each mark in its own colour, on its words only (not the space after them).
+        assert_eq!(marked_text(doc, r#"w:fill="8CE673""#), "twelve percent", "{mode:?}");
+        assert_eq!(marked_text(doc, r#"<w:u w:val="single" w:color="D91A1A"/>"#), "flat", "{mode:?}");
+        assert_eq!(marked_text(doc, r#"<w:u w:val="wave" w:color="1A4DD9"/>"#), "stable exchange rates", "{mode:?}");
+        assert_eq!(marked_text(doc, "<w:strike/>"), "pause", "{mode:?}");
+        // The highlight's note is a comment.
+        let comments = d.part("word/comments.xml");
+        assert!(comments.contains(r#"w:author="Reviewer""#) && comments.contains("Which markets?"), "{mode:?}");
+        assert_eq!(doc.matches("<w:commentReference").count(), 1, "{mode:?}");
+        // The free-text note is an editable text box with its fill, border and wrapping, not a picture.
+        assert_eq!(d.media, 0, "{mode:?}");
+        assert!(text(doc).contains("Check these figures with the finance team."), "{mode:?}");
+        assert!(doc.contains(r#"<a:solidFill><a:srgbClr val="FFF7CC"/></a:solidFill>"#), "{mode:?}");
+        assert!(doc.contains(r#"<a:ln w="12700"><a:solidFill><a:srgbClr val="1F3A93"/></a:solidFill></a:ln>"#), "{mode:?}");
+        assert!(doc.contains(r#"wrap="square""#), "{mode:?}");
+    }
+    let boxes = pdf2word_core::page_structure(&fixture("markup.pdf"), None, 0, None).unwrap();
+    assert!(boxes.iter().any(|b| b.kind == "textbox" && b.label == "Text box (a free-text annotation)"));
+    assert!(boxes.iter().any(|b| b.kind == "comment"));
+}
+
+/// Header parts referenced by the section of the given page (0-based), with
+/// their type (default, even, first).
+fn page_headers(d: &Docx, page: usize) -> Vec<(String, String)> {
+    let sect = d.document.split("<w:sectPr>").nth(page + 1).unwrap_or("");
+    let rels = d.part("word/_rels/document.xml.rels");
+    sect.split("<w:headerReference ")
+        .skip(1)
+        .filter_map(|r| {
+            let ty = r.split("w:type=\"").nth(1)?.split('"').next()?;
+            let id = r.split("r:id=\"").nth(1)?.split('"').next()?;
+            let target = rels.split(&format!("Id=\"{id}\"")).nth(1)?.split("Target=\"").nth(1)?.split('"').next()?;
+            Some((ty.to_string(), d.part(&format!("word/{target}")).to_string()))
+        })
+        .collect()
+}
+
+#[test]
+fn running_heads_follow_the_chapters() {
+    if !pdfium_available() {
+        return;
+    }
+    // Chapter titles in capitals on even pages, the section on odd pages: one
+    // odd and one even header, each with a field that follows the headings.
+    for mode in [LayoutMode::Flow, LayoutMode::Continuous] {
+        let d = run("book.pdf", mode);
+        let headers: Vec<&String> = d.parts.iter().filter(|(k, _)| k.starts_with("word/header")).map(|(_, v)| v).collect();
+        let field = |instr: &str| headers.iter().filter(|h| h.contains(instr)).count();
+        assert_eq!(field(r#"w:instr=" STYLEREF &quot;heading 1&quot; \* Upper ""#), 1, "{mode:?}");
+        assert_eq!(field(r#"w:instr=" STYLEREF &quot;heading 2&quot; ""#), 1, "{mode:?}");
+        assert_eq!(field("<w:caps/>"), 1, "{mode:?}");
+        assert_eq!(field(r#"w:instr=" PAGE ""#), 2, "{mode:?}");
+        assert!(d.part("word/settings.xml").contains("<w:evenAndOddHeaders/>"), "{mode:?}");
+        // The running titles left the body; the headings are there once each.
+        let body = text(&d.document);
+        assert!(!body.contains("EARLY MEASUREMENTS") && !body.contains("LATER SURVEYS"), "{mode:?}");
+        assert_eq!(body.matches("Calibration").count(), 1, "{mode:?}");
+        assert_eq!(body.matches("Inland Sites").count(), 1, "{mode:?}");
+        assert!(d.document.contains(r#"<w:pStyle w:val="Heading1"/>"#) && d.document.contains(r#"<w:pStyle w:val="Heading2"/>"#));
+    }
+    // Chapter openings (pages 1 and 5) have no header in the page-by-page layout
+    // (the first page through its own first-page header).
+    let d = run("book.pdf", LayoutMode::Flow);
+    let blank = |(ty, h): &(String, String), first: bool| (ty == "first") != first || !h.contains("<w:t");
+    assert!(page_headers(&d, 0).iter().any(|h| h.0 == "first") && page_headers(&d, 0).iter().all(|h| blank(h, true)));
+    assert!(page_headers(&d, 4).iter().all(|h| blank(h, false)));
+    assert!(page_headers(&d, 1).iter().any(|h| h.1.contains("STYLEREF &quot;heading 1&quot;")));
+
+    // Without headings to follow, each page keeps its own title.
+    let opts = ConvertOptions { layout_mode: LayoutMode::Flow, ocr_mode: OcrMode::Never, detect_headings: false, navigation: false, ..Default::default() };
+    let d = run_with("book.pdf", &opts);
+    assert!(!d.parts.values().any(|p| p.contains("STYLEREF")));
+    for (page, title) in [(1, "EARLY MEASUREMENTS"), (2, "Calibration"), (3, "EARLY MEASUREMENTS"), (5, "LATER SURVEYS"), (6, "Inland Sites")] {
+        let headers = page_headers(&d, page);
+        assert!(!headers.is_empty() && headers.iter().all(|(_, h)| text(h).contains(title) && h.contains(" PAGE ")), "page {}: {headers:?}", page + 1);
+    }
+    let body = text(&d.document);
+    assert!(!body.contains("EARLY MEASUREMENTS") && !body.contains("LATER SURVEYS"));
+}
+
+#[test]
+fn right_to_left_lists_become_word_lists() {
+    if !pdfium_available() {
+        return;
+    }
+    let d = run("rtl-lists.pdf", LayoutMode::Flow);
+    let doc = &d.document;
+    // Hebrew numbers with a nested Hebrew-letter level, Arabic bullets and Arabic letters.
+    let numbering = d.part("word/numbering.xml");
+    for fmt in ["decimal", "hebrew1", "bullet", "arabicAlpha"] {
+        assert!(numbering.contains(&format!(r#"<w:numFmt w:val="{fmt}"/>"#)), "{fmt}");
+    }
+    assert_eq!(doc.matches("<w:numPr>").count(), 11);
+    assert_eq!(doc.matches(r#"<w:ilvl w:val="1"/>"#).count(), 2);
+    // The typed markers are gone (Word draws them), the items are right-to-left
+    // paragraphs with a hanging indent from the start (right) edge.
+    let paras: Vec<&str> = doc.split("<w:p>").filter(|p| p.contains("<w:numPr>")).collect();
+    assert!(paras.iter().all(|p| p.contains("<w:bidi/>") && p.contains("w:hanging=") && !p.contains("<w:tab/>")));
+    let body = text(doc);
+    for marker in ["1.", "2.", "א.", "ב.", "أ.", "ت.", "•"] {
+        assert!(!body.contains(marker), "{marker} left in the text");
+    }
+    // Lam-alef ligatures keep their reading order.
+    assert!(body.contains("ملاحظات") && body.contains("الارتفاع"), "{body}");
+}
+
 #[test]
 fn ocr_straightens_turned_and_skewed_scans() {
     use pdf2word_core::model::RawPage;
@@ -526,6 +816,40 @@ fn ocr_straightens_turned_and_skewed_scans() {
     assert_eq!((raw.width, raw.height), (w, h), "page not turned upright");
     let text: String = raw.glyphs.iter().map(|g| g.ch).collect();
     assert!(text.contains("ExecutiveSummary") || text.contains("Executive"), "{text}");
+}
+
+#[test]
+fn signatures_stamps_and_handwriting_stay_pictures() {
+    use pdf2word_core::model::RawPage;
+    use pdf2word_core::ocr::{process_scan, OcrEngine, OcrSettings};
+
+    if !pdfium_available() {
+        return;
+    }
+    let Ok(mut engine) = OcrEngine::new(OcrSettings::default()) else { return };
+    let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+    let doc = pdfium.load_pdf_from_file(&fixture("signed.pdf"), None).unwrap();
+    let page = doc.pages().get(0).unwrap();
+    let img = pdf2word_core::extract::render_page(&page, 300.0).unwrap();
+    let mut raw = RawPage { width: page.width().value, height: page.height().value, ..Default::default() };
+    let opts = pdf2word_core::extract::ExtractOptions { extract_images: true, ..Default::default() };
+    let rep = process_scan(&mut engine, &mut raw, img, 300.0, &opts, true).unwrap();
+    // The letter's text, all of it (a line read with a scrawl at its end
+    // too), and none of the pen strokes read as letters.
+    let text: String = raw.glyphs.iter().map(|g| g.ch).collect();
+    for want in ["BristolBS14QA", "Yourssincerely,", "JamesWhitfield,SalesDirector", "cc:Accountsdepartment"] {
+        assert!(text.contains(want), "{want} not in {text}");
+    }
+    assert!(!text.contains("avav") && !text.contains("vay"), "{text}");
+    assert!(rep.marks.len() >= 2, "{rep:?}");
+    // The signature, the margin note and the stamp are pictures, whole.
+    let pictured = |x: f32, y: f32| raw.images.iter().find(|im| im.bbox.contains_point(x, y)).map(|im| im.bbox);
+    let signature = pictured(130.0, 340.0).unwrap_or_else(|| panic!("no signature picture: {:?}", raw.images.iter().map(|i| i.bbox).collect::<Vec<_>>()));
+    assert!(signature.x0 < 80.0 && signature.x1 > 240.0, "{signature:?}");
+    assert!(pictured(450.0, 130.0).is_some(), "no picture of the note");
+    assert!(pictured(400.0, 355.0).is_some(), "no picture of the stamp");
+    // No ruling made of the signature's stroke.
+    assert!(!raw.rules.iter().any(|r| signature.contains(&r.bbox)), "{:?}", raw.rules);
 }
 
 #[test]

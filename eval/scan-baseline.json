@@ -1,0 +1,82 @@
+[
+ {
+  "name": "report",
+  "recall": 0.9923,
+  "precision": 0.9885,
+  "invented": [
+   "0",
+   "h",
+   "mc"
+  ],
+  "edit": "Business → Businessed",
+  "edit_score": 100.0,
+  "edit_reads": true
+ },
+ {
+  "name": "report-bw",
+  "recall": 0.9923,
+  "precision": 0.9885,
+  "invented": [
+   "0",
+   "h",
+   "mc"
+  ],
+  "edit": "Business → Businessed",
+  "edit_score": 100.0,
+  "edit_reads": true
+ },
+ {
+  "name": "twocol",
+  "recall": 1.0,
+  "precision": 1.0,
+  "invented": [],
+  "edit": "Layouts → Layoutsed",
+  "edit_score": 100.0,
+  "edit_reads": true
+ },
+ {
+  "name": "invoice",
+  "recall": 1.0,
+  "precision": 1.0,
+  "invented": [],
+  "edit": "business → businessed",
+  "edit_score": 100.0,
+  "edit_reads": true
+ },
+ {
+  "name": "typography",
+  "recall": 1.0,
+  "precision": 1.0,
+  "invented": [],
+  "edit": "oblique → obliqueed",
+  "edit_score": 100.0,
+  "edit_reads": true
+ },
+ {
+  "name": "tables",
+  "recall": 0.9517,
+  "precision": 0.9697,
+  "invented": [
+   "ak",
+   "at",
+   "fl",
+   "number4",
+   "number6",
+   "number7",
+   "number8",
+   "number9"
+  ],
+  "edit": "Accuracy → Accuracyed",
+  "edit_score": 100.0,
+  "edit_reads": true
+ },
+ {
+  "name": "signed",
+  "recall": 1.0,
+  "precision": 1.0,
+  "invented": [],
+  "edit": "Accounts → Accountsed",
+  "edit_score": 100.0,
+  "edit_reads": true
+ }
+]

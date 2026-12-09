@@ -154,6 +154,24 @@ pub fn analyse_font_name(raw: &str) -> FontInfo {
     FontInfo { family, bold, italic }
 }
 
+/// The PDF's own name of a TeX font (Computer Modern, Latin Modern, the
+/// European Computer Modern `SF…` fonts) that [`analyse_font_name`] gives a
+/// Word stand-in for: `"ABCDEF+CMBX12"` → `"CMBX12"`. Used to embed the font
+/// itself under that name when the PDF carries it.
+pub fn tex_family(raw: &str) -> Option<String> {
+    let name = match raw.split_once('+') {
+        Some((prefix, rest)) if prefix.len() == 6 && prefix.chars().all(|c| c.is_ascii_uppercase()) => rest,
+        _ => raw,
+    };
+    let base = name.split(['-', ',', '_']).next().unwrap_or("").trim();
+    let lower = base.to_ascii_lowercase();
+    if base.is_empty() || !["cm", "lm", "sf"].iter().any(|p| lower.starts_with(p)) {
+        return None;
+    }
+    let family = analyse_font_name(raw).family;
+    ["Cambria", "Calibri", "Courier New"].contains(&family.as_str()).then(|| base.to_string())
+}
+
 /// Splits "TimesNewRomanPS" into ["Times", "New", "Roman", "PS"].
 fn split_camel(s: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -243,6 +261,11 @@ mod tests {
         assert_eq!(f.family, "Calibri");
         assert!(!f.bold);
 
+        assert_eq!(tex_family("ABCDEF+CMBX12").as_deref(), Some("CMBX12"));
+        assert_eq!(tex_family("LMRoman10-Regular").as_deref(), Some("LMRoman10"));
+        assert_eq!(tex_family("SFRM1095").as_deref(), Some("SFRM1095"));
+        assert_eq!(tex_family("TimesNewRomanPSMT"), None);
+        assert_eq!(tex_family("CMMI10"), None);
         let f = analyse_font_name("CMBX12");
         assert!(f.bold);
 

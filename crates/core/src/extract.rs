@@ -170,6 +170,10 @@ pub struct ExtractOptions {
     pub max_image_px: u32,
     /// Rebuild simple vector figures as editable shapes (the rendering stays as fallback).
     pub vector_shapes: bool,
+    /// Annotation colours and free-text styles read from the file, per page
+    /// (see [`crate::annots::read_details`]); without them highlights are
+    /// yellow and free text stays a picture.
+    pub annotations: Option<std::sync::Arc<Vec<Vec<crate::annots::AnnotDetail>>>>,
 }
 
 impl Default for ExtractOptions {
@@ -180,6 +184,7 @@ impl Default for ExtractOptions {
             graphics_dpi: 150.0,
             max_image_px: 2400,
             vector_shapes: true,
+            annotations: None,
         }
     }
 }
@@ -256,6 +261,15 @@ fn is_garbage(ch: char) -> bool {
 }
 
 /// Extracts the content of a page.
+/// A page that is only read. Decoding a picture with its mask moves the
+/// picture for a moment, and pdfium-render then has the page's content
+/// rewritten (twice) unless told not to: that took a second a picture in a
+/// book of a thousand pages, the time growing with the document.
+pub fn read_only(mut page: PdfPage<'_>) -> PdfPage<'_> {
+    page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
+    page
+}
+
 pub fn extract_page(
     document: &PdfDocument,
     page: &PdfPage,
@@ -329,6 +343,12 @@ pub fn extract_page(
                 // Some fonts carry absurd ascent/descent values; fall back to the ink box.
                 if bbox.height() > 3.0 * size.max(tb.height()) || bbox.is_empty() {
                     bbox = Rect::new(tb.x0, tb.y1 - size * 0.8, tb.x1, tb.y1 + size * 0.2);
+                }
+                // Large delimiters of maths fonts get the font's whole height
+                // as their box; how far they reach is what tells which rows
+                // they enclose.
+                if crate::math::is_delimiter(c) && crate::math::is_math_font(&font_name) && tb.height() > 0.5 {
+                    bbox = Rect::new(bbox.x0, tb.y0, bbox.x1, tb.y1);
                 }
             }
             if !(size.is_finite()) || size <= 0.5 || size > 500.0 {
@@ -416,6 +436,7 @@ pub fn extract_page(
                     let st = TextStyle {
                         generic,
                         math,
+                        source_font: if math { None } else { crate::fonts::tex_family(&font_name) },
                         font: family,
                         size: (size * 2.0).round() / 2.0,
                         bold: info.bold || flags & 1 != 0 || flags & 32 != 0,
@@ -445,6 +466,13 @@ pub fn extract_page(
             };
             pending_space = false;
             if rotated {
+                // Turned text is text too (a page scanned sideways may
+                // carry its OCR text layer turned with it).
+                if is_invisible {
+                    stats.invisible_chars += 1;
+                } else {
+                    stats.visible_chars += 1;
+                }
                 raw.rotated.push((glyph, display_angle));
             } else if is_invisible {
                 stats.invisible_chars += 1;
@@ -462,7 +490,8 @@ pub fn extract_page(
     dedupe_fake_bold(&mut raw);
 
     // ---------------------------------------------------------------- annotations
-    let annotations = crate::annots::extract_annotations(page, &tf, &mut raw);
+    let details = opts.annotations.as_ref().and_then(|a| a.get(index)).map(|v| v.as_slice());
+    let annotations = crate::annots::extract_annotations(page, &tf, &mut raw, details);
 
     // ---------------------------------------------------------------- objects
     let mut paths: Vec<PathInfo> = Vec::new();

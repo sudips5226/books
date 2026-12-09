@@ -1,0 +1,8 @@
+# The Rust release CI builds and lints with. rustup picks it up for every
+# cargo command in this repository, so local clippy runs give the same
+# warnings as CI. The minimum supported version stays at rust-version in
+# Cargo.toml (1.88).
+[toolchain]
+channel = "1.100"
+components = ["clippy"]
+profile = "minimal"

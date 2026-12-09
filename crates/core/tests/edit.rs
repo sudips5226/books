@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use lopdf::{dictionary, Document, Object, Stream};
 use pdf2word_core::edit::{
-    annotation_texts, apply_edits, check_edits, compact, find_replace, find_text, find_text_with, replace_matches_styled, spell_check, StyleFilter, outlined_text, page_text, replace_matches, text_items, Align, FindOptions, ImageChange, NewTextStyle, ParagraphFormat,
+    annotation_texts, apply_edits, check_edits, compact, find_replace, find_text, find_text_progress, find_text_with, replace_matches_styled, spell_check, StyleFilter, outlined_text, page_text, replace_matches, text_items, Align, FindOptions, ImageChange, NewTextStyle, ParagraphFormat,
     AnnotKind, Script, StyleChange, StyledSpan, TextEdit, TextItem,
 };
 
@@ -755,6 +755,152 @@ fn text_flows_into_the_next_column_and_a_new_page() {
     assert!(!words(0).iter().any(|w| w == "c1l39"));
 }
 
+/// Lines of `n` numbered words-lines starting at baseline `y`, 14 pt apart.
+fn numbered_lines(tag: &str, n: usize, y: usize) -> String {
+    (0..n).map(|i| format!("BT /F1 10 Tf 72 {} Td ({tag}{i:02} alpha beta gamma delta eps) Tj ET\n", y - i * 14)).collect()
+}
+
+/// The words of a page in reading order (one column, top to bottom).
+fn column_words(path: &Path, page: usize) -> Vec<String> {
+    let pt = page_text(path, None, page, None).unwrap();
+    let mut items = pt.items.clone();
+    items.sort_by_key(|i| ((i.baseline * 1000.0).round() as i64, (i.x * 1000.0).round() as i64));
+    items.iter().flat_map(|i| i.text.split_whitespace().map(str::to_string).collect::<Vec<_>>()).collect()
+}
+
+#[test]
+fn flowing_text_goes_around_pictures() {
+    if !pdfium_available() {
+        return;
+    }
+    // A paragraph, a picture below it, and text below the picture that
+    // reaches the bottom of the page.
+    let content = format!("{}q 300 0 0 100 72 470 cm /Im1 Do Q\n{}", numbered_lines("p", 10, 720), numbered_lines("t", 26, 450));
+    let input = make_pdf_with_image("flow-pic.pdf", &content, 6, 2);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let p = pt.paragraphs.iter().find(|p| p.text.starts_with("p00")).expect("paragraph");
+    let objects: Vec<_> = p.items.iter().flat_map(|i| pt.items[*i].objects.clone()).collect();
+    let extra = "added words ".repeat(24);
+    let text = format!("{} {}", p.text, extra.trim());
+    let out = tmp("flow-pic-out.pdf");
+    let format = ParagraphFormat { align: Some(Align::Left), ..Default::default() };
+    apply_edits(&input, None, &[TextEdit::Paragraph { page: 0, objects, text, fit: false, push_down: true, flow: true, spans: Vec::new(), format }], &out, None).unwrap();
+    assert_eq!(pdf2word_core::inspect(&out, None, None).unwrap().pages, 2, "the text at the bottom moves to a new page");
+    // No text covers the picture (72..372 x 470..570 in PDF points).
+    let after = page_text(&out, None, 0, None).unwrap();
+    let (pl, pr, pt_, pb) = (72.0 / 612.0, 372.0 / 612.0, (792.0 - 570.0) / 792.0, (792.0 - 470.0) / 792.0);
+    for i in &after.items {
+        let hit = i.x < pr - 0.002 && i.x + i.w > pl + 0.002 && i.y < pb - 0.002 && i.y + i.h > pt_ + 0.002;
+        assert!(!hit, "{:?} is drawn over the picture", i.text);
+    }
+    // The picture is still there, where it was.
+    let im = &after.images[0];
+    assert!((im.x - pl).abs() < 0.002 && (im.y - pt_).abs() < 0.002, "{im:?}");
+    // Every word is still there, in order.
+    let mut expect: Vec<String> = Vec::new();
+    for i in 0..10 {
+        expect.extend(format!("p{i:02} alpha beta gamma delta eps").split_whitespace().map(str::to_string));
+    }
+    expect.extend(extra.split_whitespace().map(str::to_string));
+    for i in 0..26 {
+        expect.extend(format!("t{i:02} alpha beta gamma delta eps").split_whitespace().map(str::to_string));
+    }
+    let all: Vec<String> = column_words(&out, 0).into_iter().chain(column_words(&out, 1)).collect();
+    assert_eq!(all, expect);
+    assert!(column_words(&out, 1).iter().any(|w| w == "t25"));
+    // The text below the picture keeps its distance to the text above it
+    // (it does not keep the picture's height as well).
+    let bottom_of_added = after.items.iter().filter(|i| i.text.contains("added") || i.text.contains("words")).map(|i| (i.y + i.h) * after.height).fold(0.0f32, f32::max);
+    let t00 = after.items.iter().find(|i| i.text.starts_with("t00")).map(|i| i.y * after.height).unwrap();
+    assert!(t00 > bottom_of_added && t00 - bottom_of_added < 40.0, "added text ends at {bottom_of_added}, t00 starts at {t00}");
+}
+
+#[test]
+fn tables_stay_in_place_while_text_flows_around_them() {
+    if !pdfium_available() {
+        return;
+    }
+    // A paragraph, a ruled 3 x 2 table, and text below it down to the footer band.
+    let mut grid = String::from("0.5 w\n");
+    for y in [570, 550, 530, 510] {
+        grid.push_str(&format!("72 {y} m 372 {y} l S\n"));
+    }
+    for x in [72, 222, 372] {
+        grid.push_str(&format!("{x} 510 m {x} 570 l S\n"));
+    }
+    for (r, y) in [556, 536, 516].iter().enumerate() {
+        for (c, x) in [78, 228].iter().enumerate() {
+            grid.push_str(&format!("BT /F1 10 Tf {x} {y} Td (cell{r}{c}) Tj ET\n"));
+        }
+    }
+    let content = format!("{}{grid}{}", numbered_lines("p", 10, 720), numbered_lines("t", 30, 480));
+    let input = make_pdf("flow-table.pdf", &content, 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let cells_before: Vec<(String, f32, f32)> = pt.items.iter().filter(|i| i.text.starts_with("cell")).map(|i| (i.text.clone(), i.x, i.y)).collect();
+    assert_eq!(cells_before.len(), 6);
+    let p = pt.paragraphs.iter().find(|p| p.text.starts_with("p00")).expect("paragraph");
+    let objects: Vec<_> = p.items.iter().flat_map(|i| pt.items[*i].objects.clone()).collect();
+    let extra = "added words ".repeat(12);
+    let text = format!("{} {}", p.text, extra.trim());
+    let out = tmp("flow-table-out.pdf");
+    let format = ParagraphFormat { align: Some(Align::Left), ..Default::default() };
+    apply_edits(&input, None, &[TextEdit::Paragraph { page: 0, objects, text, fit: false, push_down: true, flow: true, spans: Vec::new(), format }], &out, None).unwrap();
+    let after = page_text(&out, None, 0, None).unwrap();
+    // The cells keep their text and place.
+    let cells_after: Vec<(String, f32, f32)> = after.items.iter().filter(|i| i.text.starts_with("cell")).map(|i| (i.text.clone(), i.x, i.y)).collect();
+    assert_eq!(cells_after.len(), 6, "{cells_after:?}");
+    for (b, a) in cells_before.iter().zip(&cells_after) {
+        assert!(b.0 == a.0 && (b.1 - a.1).abs() < 0.002 && (b.2 - a.2).abs() < 0.002, "{b:?} moved to {a:?}");
+    }
+    // Nothing else is drawn over the table (72..372 x 510..570).
+    let (tl, tr, tt, tb) = (72.0 / 612.0, 372.0 / 612.0, (792.0 - 570.0) / 792.0, (792.0 - 510.0) / 792.0);
+    for i in after.items.iter().filter(|i| !i.text.starts_with("cell")) {
+        let hit = i.x < tr - 0.002 && i.x + i.w > tl + 0.002 && i.y < tb - 0.002 && i.y + i.h > tt + 0.002;
+        assert!(!hit, "{:?} is drawn over the table", i.text);
+    }
+    // The other words are all there, in order, on the two pages.
+    let mut expect: Vec<String> = Vec::new();
+    for i in 0..10 {
+        expect.extend(format!("p{i:02} alpha beta gamma delta eps").split_whitespace().map(str::to_string));
+    }
+    expect.extend(extra.split_whitespace().map(str::to_string));
+    for i in 0..30 {
+        expect.extend(format!("t{i:02} alpha beta gamma delta eps").split_whitespace().map(str::to_string));
+    }
+    let all: Vec<String> = column_words(&out, 0).into_iter().chain(column_words(&out, 1)).filter(|w| !w.starts_with("cell")).collect();
+    assert_eq!(all, expect);
+}
+
+#[test]
+fn text_below_moves_up_when_a_paragraph_gets_shorter() {
+    if !pdfium_available() {
+        return;
+    }
+    let content = format!("{}{}", numbered_lines("p", 10, 720), numbered_lines("t", 5, 570));
+    let input = make_pdf("shorter.pdf", &content, 0);
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let p = pt.paragraphs.iter().find(|p| p.text.starts_with("p00")).expect("paragraph");
+    let objects: Vec<_> = p.items.iter().flat_map(|i| pt.items[*i].objects.clone()).collect();
+    let top_of = |pt: &pdf2word_core::edit::PageText, w: &str| pt.items.iter().find(|i| i.text.starts_with(w)).map(|i| i.baseline * pt.height).unwrap();
+    let before = top_of(&pt, "t00");
+    let p_before = top_of(&pt, "p00");
+    for (push, moved) in [(true, true), (false, false)] {
+        let out = tmp(&format!("shorter-{push}.pdf"));
+        let edit = TextEdit::Paragraph { page: 0, objects: objects.clone(), text: "p00 short now".into(), fit: false, push_down: push, flow: false, spans: Vec::new(), format: Default::default() };
+        apply_edits(&input, None, &[edit], &out, None).unwrap();
+        let after = page_text(&out, None, 0, None).unwrap();
+        let t = top_of(&after, "t00");
+        if moved {
+            // Nine lines fewer: the text below moves up by nine lines, keeping its distance.
+            assert!((before - t - 9.0 * 14.0).abs() < 1.5, "t00 moved from {before} to {t}");
+            assert!((top_of(&after, "t04") - t - 4.0 * 14.0).abs() < 0.5);
+            assert!((t - top_of(&after, "p00") - (before - p_before - 9.0 * 14.0)).abs() < 1.5);
+        } else {
+            assert!((before - t).abs() < 0.5, "without push-down the text stays: {before} -> {t}");
+        }
+    }
+}
+
 fn para_objects(pt: &pdf2word_core::edit::PageText, start: &str) -> Vec<Vec<usize>> {
     let para = pt.paragraphs.iter().find(|p| p.text.starts_with(start)).unwrap_or_else(|| panic!("no paragraph {start:?}"));
     para.items.iter().flat_map(|i| pt.items[*i].objects.clone()).collect()
@@ -1308,6 +1454,15 @@ fn edits_text(e: &TextEdit) -> &str {
 /// A page with a column of vertical Japanese text (IPA Gothic, Identity-V)
 /// starting at (300, 700), and a horizontal line of the same font.
 fn vertical_pdf(name: &str, text: &str) -> Option<PathBuf> {
+    vertical_columns_pdf(name, &[text], 28.0)
+}
+
+/// A page with columns of vertical text (IPA Gothic, Identity-V, 20 pt)
+/// from x = 300 leftwards, `pitch` apart, all starting at y = 700, and a
+/// horizontal line of text.
+fn vertical_columns_pdf(name: &str, columns: &[&str], pitch: f64) -> Option<PathBuf> {
+    let text: String = columns.concat();
+    let text = text.as_str();
     let data = std::fs::read("/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf").ok()?;
     let face = ttf_parser::Face::parse(&data, 0).ok()?;
     let mut doc = Document::with_version("1.5");
@@ -1337,7 +1492,11 @@ fn vertical_pdf(name: &str, text: &str) -> Option<PathBuf> {
     let v = font(&mut doc, "Identity-V");
     let h = font(&mut doc, "Identity-H");
     let hex = |s: &str| s.chars().map(|c| format!("{:04X}", face.glyph_index(c).map(|g| g.0).unwrap_or(0))).collect::<String>();
-    let content = format!("BT /FV 20 Tf 300 700 Td <{}> Tj ET BT /FH 20 Tf 72 400 Td <{}> Tj ET", hex(text), hex("横書き"));
+    let mut content = String::new();
+    for (i, col) in columns.iter().enumerate() {
+        content.push_str(&format!("BT /FV 20 Tf {} 700 Td <{}> Tj ET ", 300.0 - pitch * i as f64, hex(col)));
+    }
+    content.push_str(&format!("BT /FH 20 Tf 72 400 Td <{}> Tj ET", hex("横書き")));
     let content_id = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
     let page_id = doc.add_object(dictionary! {
         "Type" => "Page", "Parent" => pages_id, "Contents" => content_id,
@@ -1396,6 +1555,111 @@ fn vertical_text_is_edited_down_its_column() {
     assert!(apply_edits(&input, None, &[edit], &tmp("vertical-bad.pdf"), None).is_err());
 }
 
+#[test]
+fn vertical_paragraphs_are_rewritten_down_their_columns() {
+    if !pdfium_available() {
+        return;
+    }
+    let cols = ["春の川沿いに桜が", "咲き、花びらが水", "面に浮かぶ。"];
+    let Some(input) = vertical_columns_pdf("vertical-para.pdf", &cols, 28.0) else { return };
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let col0 = item(&pt.items, cols[0]).clone();
+    assert!(col0.vertical && !item(&pt.items, "横書き").vertical, "{col0:?}");
+    // The three columns are one paragraph, read right to left, without spaces.
+    let p = &pt.paragraphs[col0.paragraph];
+    assert_eq!(p.text, cols.concat());
+    assert_eq!(p.items.len(), 3);
+    let objects: Vec<_> = p.items.iter().flat_map(|i| pt.items[*i].objects.clone()).collect();
+    let para = |text: &str, fit: bool| TextEdit::Paragraph { page: 0, objects: objects.clone(), text: text.into(), fit, push_down: true, flow: false, spans: vec![], format: Default::default() };
+    let columns_of = |path: &Path| {
+        let pt = page_text(path, None, 0, None).unwrap();
+        let mut v: Vec<TextItem> = pt.items.into_iter().filter(|i| i.vertical).collect();
+        v.sort_by(|a, b| b.x.partial_cmp(&a.x).unwrap());
+        v
+    };
+
+    // Longer text: columns as long as the longest, one more to the left (a
+    // full stop hangs at the foot of the last one),
+    // the tops level and the pitch kept; a closing mark never starts a column.
+    let longer = "春の川沿いに桜が咲き、花びらが水面に浮かび、ゆっくりと流れていく。";
+    let out = tmp("vertical-para-out.pdf");
+    let r = apply_edits(&input, None, &[para(longer, false)], &out, None).unwrap();
+    let v = columns_of(&out);
+    assert_eq!(v.iter().map(|i| i.text.as_str()).collect::<String>(), longer);
+    assert_eq!(v.len(), 4, "{:?}", v.iter().map(|i| &i.text).collect::<Vec<_>>());
+    assert!(v.iter().all(|i| !i.text.starts_with(['、', '。'])));
+    for (i, c) in v.iter().enumerate() {
+        // (Each column's box starts at the top of its first letter's shape.)
+        assert!((c.y - col0.y).abs() * 792.0 < 2.0, "{c:?}");
+        assert!(((col0.x - c.x) * 612.0 - 28.0 * i as f32).abs() < 1.0, "{i} {c:?}");
+        assert!(c.text.chars().count() <= 9);
+    }
+    assert!(r.notes.iter().any(|n| n.contains("columns")), "{:?}", r.notes);
+    // Again it is one paragraph.
+    let pt = page_text(&out, None, 0, None).unwrap();
+    assert!(pt.paragraphs.iter().any(|p| p.text == longer && p.items.len() == 4));
+
+    // With fit, the same text takes the paragraph's three columns, smaller.
+    let out = tmp("vertical-para-fit.pdf");
+    apply_edits(&input, None, &[para(longer, true)], &out, None).unwrap();
+    let v = columns_of(&out);
+    assert_eq!(v.len(), 3);
+    // (A hanging comma may reach one letter past the column's foot.)
+    assert!(v[0].size < 20.0 && v[0].h * 792.0 <= col0.h * 792.0 + v[0].size + 1.0, "{:?}", v[0]);
+    assert!(v[2].x > col0.x - 2.0 * 28.0 / 612.0 - 0.01);
+
+    // Shorter text: fewer columns; a new line starts a column.
+    let out = tmp("vertical-para-short.pdf");
+    apply_edits(&input, None, &[para("春が来た。\n桜が咲く。", false)], &out, None).unwrap();
+    let v = columns_of(&out);
+    assert_eq!(v.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["春が来た。", "桜が咲く。"]);
+    assert!(page_content(&out).contains("/FV 20 Tf"), "the paragraph's own font is used");
+
+    // Parts styled differently are refused.
+    let mut e = para("春", false);
+    if let TextEdit::Paragraph { spans, .. } = &mut e {
+        spans.push(StyledSpan { start: 0, end: 1, change: StyleChange { bold: Some(true), ..Default::default() } });
+    }
+    assert!(apply_edits(&input, None, &[e], &tmp("vertical-para-bad.pdf"), None).is_err());
+}
+
+#[test]
+fn a_page_of_vertical_writing_is_read_by_paragraph() {
+    if !pdfium_available() {
+        return;
+    }
+    // Two paragraphs written down columns from the right under a heading
+    // written across (an embedded subset of IPA Gothic, vertical forms).
+    let input = fixture("vertical.pdf");
+    let pt = page_text(&input, None, 0, None).unwrap();
+    let heading = item(&pt.items, "川沿いの四季");
+    assert!(!heading.vertical);
+    let paras: Vec<_> = pt.paragraphs.iter().filter(|p| pt.items[p.items[0]].vertical).collect();
+    assert_eq!(paras.len(), 2, "{:?}", pt.paragraphs.iter().map(|p| &p.text).collect::<Vec<_>>());
+    assert!(paras[0].text.starts_with("\u{3000}春になると、") && paras[0].text.ends_with("待っている。") && paras[0].lines == 4, "{:?}", paras[0]);
+    assert!(paras[1].text.starts_with("\u{3000}夏には") && paras[1].lines == 2, "{:?}", paras[1]);
+
+    // The first paragraph rewritten: letters its subset lacks come from the
+    // installed IPA Gothic; the second paragraph stays.
+    let objects: Vec<_> = paras[0].items.iter().flat_map(|i| pt.items[*i].objects.clone()).collect();
+    let text = "\u{3000}秋には紅葉が川面を赤く染め、冬には雪が静かに降り積もる。";
+    let out = tmp("vertical-fixture-out.pdf");
+    let edit = TextEdit::Paragraph { page: 0, objects, text: text.into(), fit: false, push_down: true, flow: false, spans: vec![], format: Default::default() };
+    apply_edits(&input, None, &[edit], &out, None).unwrap();
+    let after = page_text(&out, None, 0, None).unwrap();
+    let texts: Vec<&str> = after.paragraphs.iter().map(|p| p.text.as_str()).collect();
+    assert!(texts.contains(&text) && texts.contains(&paras[1].text.as_str()), "{texts:?}");
+}
+
+#[test]
+fn vertical_columns_break_where_typesetting_allows() {
+    use pdf2word_core::edit::vertical_columns;
+    assert_eq!(vertical_columns("あいうえ。かき", 4), ["あいうえ。", "かき"]);
+    assert_eq!(vertical_columns("あいう「えお」", 4), ["あいう", "「えお」"]);
+    assert_eq!(vertical_columns("あい\nう", 4), ["あい", "う"]);
+    assert_eq!(vertical_columns("あいうえおか", 3), ["あいう", "えおか"]);
+}
+
 /// A page using Helvetica (/F1) and Helvetica-Bold (/F2).
 fn two_font_pdf(name: &str, content: &str) -> PathBuf {
     let path = make_pdf(name, content, 0);
@@ -1406,6 +1670,34 @@ fn two_font_pdf(name: &str, content: &str) -> PathBuf {
     res.get_mut(b"Font").unwrap().as_dict_mut().unwrap().set("F2", bold);
     doc.save(&path).unwrap();
     path
+}
+
+#[test]
+fn long_searches_report_progress_and_can_be_stopped() {
+    if !pdfium_available() {
+        return;
+    }
+    let page = two_font_pdf("find-progress-page.pdf", "BT /F1 12 Tf 72 700 Td (A word on every page.) Tj ET");
+    let input = tmp("find-progress.pdf");
+    let copies: Vec<_> = (0..5).map(|_| (page.clone(), None)).collect();
+    pdf2word_core::pages::merge(&copies, &input).unwrap();
+    let mut seen = Vec::new();
+    let found = find_text_progress(&input, None, "word", FindOptions::default(), &StyleFilter::default(), None, None, &mut |done, total, so_far| {
+        seen.push((done, total, so_far.len()))
+    })
+    .unwrap();
+    assert_eq!(found.len(), 5);
+    assert_eq!(seen, vec![(1, 5, 1), (2, 5, 2), (3, 5, 3), (4, 5, 4), (5, 5, 5)]);
+
+    // Stopped after the second page: the matches so far are kept.
+    let cancel = pdf2word_core::CancelToken::new();
+    let found = find_text_progress(&input, None, "word", FindOptions::default(), &StyleFilter::default(), None, Some(&cancel), &mut |done, _, _| {
+        if done == 2 {
+            cancel.cancel()
+        }
+    })
+    .unwrap();
+    assert_eq!(found.len(), 2);
 }
 
 #[test]
@@ -2264,4 +2556,889 @@ fn untagged_pdfs_are_tagged_and_tags_edited() {
     let moved = b.iter().position(|e| e.role == "BlockQuote" && e.text == p.text).expect("the paragraph keeps its text");
     assert_eq!(b[moved - 1].text, next.text, "moved after the next block");
     assert!(auto_tag(&tagged, None, None, &tmp("again.pdf"), None).is_err(), "already tagged");
+}
+
+/// Text inside a form inside a form, and a form shown on two pages: all
+/// of it ends up in the tags (the repeat as an artifact), and the pages
+/// look the same.
+#[test]
+fn text_in_nested_and_repeated_forms_is_tagged() {
+    use lopdf::ObjectId;
+    use pdf2word_core::edit::{accessibility, auto_tag, compare_pdfs};
+    if !pdfium_available() {
+        return;
+    }
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
+    let form = |doc: &mut Document, content: &str, xobjects: lopdf::Dictionary| -> ObjectId {
+        doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id }, "XObject" => xobjects },
+            },
+            content.as_bytes().to_vec(),
+        ))
+    };
+    let inner = form(&mut doc, "BT /F1 12 Tf 72 500 Td (Text in a form inside a form) Tj ET", lopdf::Dictionary::new());
+    let outer = form(&mut doc, "q /Inner Do Q BT /F1 12 Tf 72 560 Td (Text in the outer form) Tj ET", dictionary! { "Inner" => inner });
+    let shared = form(&mut doc, "BT /F1 12 Tf 72 600 Td (A note shown on both pages) Tj ET", lopdf::Dictionary::new());
+    let mut kids = Vec::new();
+    for (content, xobjects) in [
+        ("/Shared Do BT /F1 12 Tf 72 650 Td (Body text on the first page) Tj ET /Outer Do", dictionary! { "Shared" => shared, "Outer" => outer }),
+        ("/Shared Do BT /F1 12 Tf 72 650 Td (Body text on the second page) Tj ET", dictionary! { "Shared" => shared }),
+    ] {
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+        kids.push(Object::from(doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => content_id,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id }, "XObject" => xobjects },
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        })));
+    }
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 2 }));
+    let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog_id);
+    let input = tmp("nested-forms.pdf");
+    doc.save(&input).unwrap();
+
+    let tagged = tmp("nested-forms-tagged.pdf");
+    let r = auto_tag(&input, None, Some("en"), &tagged, None).unwrap();
+    assert_eq!(r.skipped, 0, "{r:?}");
+    let info = accessibility(&tagged, None, None).unwrap();
+    let all: Vec<&str> = info.elements.iter().map(|e| e.text.as_str()).collect();
+    let text = all.join(" | ");
+    for t in ["Body text on the first page", "Text in the outer form", "Text in a form inside a form", "Body text on the second page"] {
+        assert!(text.contains(t), "{t:?} not tagged: {text}");
+    }
+    // The note is tagged once; its showing on page 2 is a repeat.
+    assert_eq!(text.matches("A note shown on both pages").count(), 1, "{text}");
+    assert!(!info.issues.iter().any(|i| i.message.contains("not in the tags") || i.message.contains("untagged")), "{}", info.report());
+    assert_eq!(compare_pdfs(&input, None, &tagged, None, None).unwrap().change_count(), 0);
+}
+
+#[test]
+fn scans_get_an_invisible_text_layer() {
+    use pdf2word_core::edit::{find_text, make_searchable, SearchableOptions};
+    use pdf2word_core::scan;
+    if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {
+        return;
+    }
+    // A scan of report.pdf: the first page upright, the second sideways and
+    // a little crooked.
+    let dpi = 150.0;
+    let (upright, sideways, words_at) = {
+        let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+        let doc = pdfium.load_pdf_from_file(&fixture("report.pdf"), None).unwrap();
+        let p1 = pdf2word_core::extract::render_page(&doc.pages().get(0).unwrap(), dpi).unwrap();
+        let p2 = pdf2word_core::extract::render_page(&doc.pages().get(1).unwrap(), dpi).unwrap();
+        let p2 = scan::rotate(&scan::quarter_turn(&p2, 1), 1.5);
+        (p1, p2, text_items(&fixture("report.pdf"), None, 1, None).unwrap())
+    };
+    let input = tmp("scan.pdf");
+    scan::image_pdf(&[(upright, dpi), (sideways, dpi)], &input).unwrap();
+    assert!(page_text(&input, None, 0, None).unwrap().items.is_empty());
+    let out = tmp("scan-searchable.pdf");
+    let opts = SearchableOptions { language: "eng".into(), threads: Some(2), ..Default::default() };
+    let mut steps = Vec::new();
+    let report = make_searchable(&input, None, &out, &opts, None, &mut |d, n| steps.push((d, n))).unwrap();
+    assert_eq!(report.pages, vec![1, 2], "{report:?}");
+    assert!(report.words > 60, "{report:?}");
+    assert_eq!(steps.last(), Some(&(2, 2)));
+
+    // The text can be found, and it is invisible.
+    let items = text_items(&out, None, 0, None).unwrap();
+    let all = texts(&items).join(" ");
+    assert!(all.contains("Executive Summary"), "{all}");
+    assert!(items.iter().all(|i| i.invisible), "{items:?}");
+    // On the word in the picture: where report.pdf has it.
+    let original = text_items(&fixture("report.pdf"), None, 0, None).unwrap();
+    let want = original.iter().find(|i| i.text.contains("Executive Summary")).unwrap();
+    let got = items.iter().find(|i| i.text.contains("Executive")).unwrap();
+    assert!((got.x - want.x).abs() < 0.01 && (got.y - want.y).abs() < 0.015, "{got:?} vs {want:?}");
+    assert!((got.baseline - want.baseline).abs() < 0.01, "{got:?} vs {want:?}");
+    let hits = find_text(&out, None, "Revenue", FindOptions::default(), None).unwrap();
+    assert!(hits.iter().any(|m| m.page == 0), "{hits:?}");
+    // Words come out apart, and lines whole.
+    assert!(all.contains("Prepared for the board of directors"), "{all}");
+    assert!(all.contains("Layout preservation means that paragraphs keep their alignment, indentation and spacing, that fonts"), "{all}");
+
+    // On the sideways page the words run up the page, over the picture's words.
+    let side = text_items(&out, None, 1, None).unwrap();
+    let outlook = side.iter().find(|i| i.text.contains("Outlook")).unwrap_or_else(|| panic!("{:?}", texts(&side)));
+    assert_eq!(outlook.text, "3. Outlook");
+    assert!((outlook.size - 17.0).abs() < 1.5, "{outlook:?}");
+    assert!(outlook.h > outlook.w, "{outlook:?}");
+    // Where the word is in the turned picture: (x, y) of the upright page
+    // goes to (y, 1 - x) in the sideways one (fractions), give or take the
+    // slant.
+    let o = words_at.iter().find(|i| i.text.contains("Outlook")).unwrap();
+    let (cx, cy) = (o.y + o.h / 2.0, 1.0 - (o.x + o.w / 2.0));
+    let (gx, gy) = (outlook.x + outlook.w / 2.0, outlook.y + outlook.h / 2.0);
+    assert!((gx - cx).abs() < 0.04 && (gy - cy).abs() < 0.04, "({gx}, {gy}) vs ({cx}, {cy})");
+
+    // The pages look exactly as before.
+    {
+        let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+        let a = pdfium.load_pdf_from_file(&input, None).unwrap();
+        let b = pdfium.load_pdf_from_file(&out, None).unwrap();
+        for i in 0..2 {
+            let ra = pdf2word_core::extract::render_page(&a.pages().get(i).unwrap(), 72.0).unwrap();
+            let rb = pdf2word_core::extract::render_page(&b.pages().get(i).unwrap(), 72.0).unwrap();
+            assert!(ra.as_bytes() == rb.as_bytes(), "page {} looks different", i + 1);
+        }
+    }
+
+    // Done twice, nothing more is added.
+    let again = tmp("scan-searchable-again.pdf");
+    let r2 = make_searchable(&out, None, &again, &opts, None, &mut |_, _| {}).unwrap();
+    assert!(r2.pages.is_empty() && r2.with_text == vec![1, 2], "{r2:?}");
+    for f in [input, out, again] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+/// The lines OCR reads on a page of `pdf`.
+fn scan_lines(pdf: &Path, page: usize) -> Vec<String> {
+    pdf2word_core::edit::scanned_text(pdf, None, page, "eng", None).unwrap().into_iter().map(|i| i.text).collect()
+}
+
+/// Pixels (share) that differ by more than `by` outside `skip` (fractions of the page).
+fn changed_outside(a: &Path, b: &Path, skip: [f32; 4], by: u8) -> f64 {
+    changed_outside_with(a, b, skip, by, false)
+}
+
+/// Like [`changed_outside`], optionally drawing annotations and form fields.
+fn changed_outside_with(a: &Path, b: &Path, skip: [f32; 4], by: u8, annotations: bool) -> f64 {
+    let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+    let da = pdfium.load_pdf_from_file(a, None).unwrap();
+    let db = pdfium.load_pdf_from_file(b, None).unwrap();
+    let render = |d: &pdfium_render::prelude::PdfDocument| {
+        let page = d.pages().get(0).unwrap();
+        pdf2word_core::extract::PageTransform::for_text(&page).render_with(&page, 100.0 / 72.0, annotations).unwrap().to_luma8()
+    };
+    let (ra, rb) = (render(&da), render(&db));
+    let (w, h) = (ra.width() as f32, ra.height() as f32);
+    let (mut n, mut changed) = (0usize, 0usize);
+    for (x, y, p) in ra.enumerate_pixels() {
+        let (fx, fy) = (x as f32 / w, y as f32 / h);
+        if fx >= skip[0] && fx <= skip[0] + skip[2] && fy >= skip[1] && fy <= skip[1] + skip[3] {
+            continue;
+        }
+        n += 1;
+        if p.0[0].abs_diff(rb.get_pixel(x, y).0[0]) > by {
+            changed += 1;
+        }
+    }
+    changed as f64 / n.max(1) as f64
+}
+
+/// The darkest pixel (luminance) in `rect` (fractions of the page).
+fn darkest_in(pdf: &Path, rect: [f32; 4]) -> u8 {
+    let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+    let doc = pdfium.load_pdf_from_file(pdf, None).unwrap();
+    let img = pdf2word_core::extract::render_page(&doc.pages().get(0).unwrap(), 150.0).unwrap().to_luma8();
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let (x0, y0) = ((rect[0] * w) as u32, (rect[1] * h) as u32);
+    let (x1, y1) = (((rect[0] + rect[2]) * w) as u32, ((rect[1] + rect[3]) * h) as u32);
+    (y0..y1.min(img.height())).flat_map(|y| (x0..x1.min(img.width())).map(move |x| (x, y))).map(|(x, y)| img.get_pixel(x, y).0[0]).min().unwrap_or(255)
+}
+
+fn scan_edit(input: &Path, out: &Path, find: &str, new_text: &str) -> TextItem {
+    let items = pdf2word_core::edit::scanned_text(input, None, 0, "eng", None).unwrap();
+    let line = items.iter().find(|i| i.text.contains(find)).unwrap_or_else(|| panic!("{find} not in {:?}", texts(&items))).clone();
+    let at = line.scan.clone().expect("scan box");
+    let style = NewTextStyle { family: line.font.clone(), bold: line.bold, italic: line.italic, ..Default::default() };
+    apply_edits(input, None, &[TextEdit::ScanText { page: 0, at, text: new_text.into(), size: line.size, color: line.color, style, fit: true }], out, None).unwrap();
+    line
+}
+
+#[test]
+fn scanned_lines_are_rewritten_in_the_picture() {
+    if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {
+        return;
+    }
+    let input = fixture("scanned.pdf");
+    let items = pdf2word_core::edit::scanned_text(&input, None, 0, "eng", None).unwrap();
+    let all = texts(&items);
+    assert!(all.iter().any(|t| t == "1. Executive Summary"), "{all:?}");
+    // The style of the letters: the heading is large and bold, the body is serif.
+    let heading = items.iter().find(|i| i.text == "1. Executive Summary").unwrap();
+    assert!(heading.size > 14.0 && heading.bold, "{heading:?}");
+    let body = items.iter().find(|i| i.text.starts_with("• Revenue grew")).unwrap_or_else(|| panic!("{all:?}"));
+    assert!(body.size > 8.0 && body.size < 13.0, "{body:?}");
+    // The fonts are named by the letters' shapes: the page is in Times and
+    // Helvetica (as PDFium draws them), whose installed clones are found.
+    let families = pdf2word_core::metrics::installed_families();
+    if families.iter().any(|f| f == "liberation serif") && families.iter().any(|f| f == "liberation sans") {
+        let times = ["Liberation Serif", "FreeSerif", "Tinos", "Nimbus Roman", "Times New Roman"];
+        let helvetica = ["Liberation Sans", "FreeSans", "Arimo", "Nimbus Sans", "Arial"];
+        let body_fonts: Vec<&str> = items.iter().filter(|i| i.text.starts_with("Layout preservation") || i.text.starts_with("• ")).map(|i| i.font.as_str()).collect();
+        assert!(body_fonts.iter().filter(|f| times.contains(f)).count() * 4 >= body_fonts.len() * 3, "{body_fonts:?}");
+        assert!(helvetica.contains(&heading.font.as_str()), "{heading:?}");
+    }
+
+    // A changed figure: the picture reads the new text, not the old.
+    let out = tmp("scan-edited.pdf");
+    let line = scan_edit(&input, &out, "Revenue grew", "• Revenue grew by 15% compared to the previous quarter, driven by new contracts.");
+    let after = scan_lines(&out, 0);
+    assert!(after.iter().any(|t| t.contains("grew by 15% compared")), "{after:?}");
+    assert!(!after.iter().any(|t| t.contains("12%")), "{after:?}");
+    // The edited line is real text now.
+    let visible = text_items(&out, None, 0, None).unwrap();
+    assert!(visible.iter().any(|i| !i.invisible && i.text.contains("15%")), "{:?}", texts(&visible));
+    // The rest of the page is as scanned (give or take JPEG).
+    let skip = [0.0, line.y - 0.01, 1.0, line.h + 0.02];
+    let share = changed_outside(&input, &out, skip, 48);
+    assert!(share < 0.001, "{share} of the page changed outside the line");
+
+    // A shorter middle: the words after it move up, as scanned, and no
+    // trace of the old words is left where they were.
+    let closed = tmp("scan-closed.pdf");
+    let line = scan_edit(&input, &closed, "Operating costs", "• Operating costs fell thanks to the merger of data centres.");
+    let items = pdf2word_core::edit::scanned_text(&closed, None, 0, "eng", None).unwrap();
+    let moved = items.iter().find(|i| i.text.contains("data centres")).unwrap_or_else(|| panic!("{:?}", texts(&items)));
+    let at = moved.scan.as_ref().unwrap();
+    let old = line.scan.as_ref().unwrap();
+    let (was, now) = (old.words.iter().find(|w| w.text == "data").unwrap(), at.words.iter().find(|w| w.text == "data").unwrap());
+    let pw = old.width / line.w;
+    let shift = (at.x - old.x) * pw + now.start - was.start;
+    assert!(shift < -50.0, "the words did not move up: {shift} pt\n{at:?}");
+    // Nothing is left past the line's new end, up to where it ended.
+    let (from, to) = (moved.x + moved.w + 3.0 / pw, line.x + line.w + 3.0 / pw);
+    let darkest = darkest_in(&closed, [from, line.y - 0.005, to - from, line.h + 0.01]);
+    assert!(darkest > 225, "marks are left where the old words were: {darkest}");
+
+    // A removed line leaves paper.
+    let gone = tmp("scan-removed.pdf");
+    scan_edit(&input, &gone, "Customer satisfaction", "");
+    let after = scan_lines(&gone, 0);
+    assert!(!after.iter().any(|t| t.contains("satisfaction")), "{after:?}");
+    assert!(after.iter().any(|t| t.contains("Operating costs")), "{after:?}");
+    for f in [out, gone, closed] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+#[test]
+fn scanned_words_keep_their_own_style() {
+    if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {
+        return;
+    }
+    let input = fixture("scanned.pdf");
+    let items = pdf2word_core::edit::scanned_text(&input, None, 0, "eng", None).unwrap();
+    let line = items.iter().find(|i| i.text.starts_with("Text can be")).unwrap_or_else(|| panic!("{:?}", texts(&items)));
+    let words = &line.scan.as_ref().unwrap().words;
+    let word = |t: &str| words.iter().find(|w| w.text == t).unwrap_or_else(|| panic!("{t} not in {words:?}"));
+    assert!(word("bold,").bold && !word("can").bold, "{words:?}");
+    assert!(word("italic,").italic && !word("can").italic, "{words:?}");
+    let red = word("red,").color.unwrap_or_else(|| panic!("{words:?}"));
+    assert!(red[0] > 150 && red[1] < 100, "{red:?}");
+    // Words written in their place take their style.
+    let out = tmp("scan-word-styles.pdf");
+    scan_edit(&input, &out, "Text can be", &line.text.replace("bold,", "heavy,").replace("italic,", "slanted,").replace("red,", "green,"));
+    let after = pdf2word_core::edit::scanned_text(&out, None, 0, "eng", None).unwrap();
+    let edited = after.iter().find(|i| i.text.starts_with("Text can be")).unwrap_or_else(|| panic!("{:?}", texts(&after)));
+    let words = &edited.scan.as_ref().unwrap().words;
+    let word = |t: &str| words.iter().find(|w| w.text == t).unwrap_or_else(|| panic!("{t} not in {words:?}"));
+    // Bold as written (OCR's stroke width tells new crisp bold letters from
+    // the scan's blurred regular ones only just).
+    let written = page_text(&out, None, 0, None).unwrap();
+    let drawn = |t: &str| written.items.iter().find(|i| !i.invisible && i.text.trim() == t).unwrap_or_else(|| panic!("{t} not in {:?}", texts(&written.items)));
+    assert!(drawn("heavy,").bold && !drawn("heavy,").italic, "{:?}", texts(&written.items));
+    assert!(drawn("slanted,").italic && !drawn("slanted,").bold, "{:?}", texts(&written.items));
+    // The longer words pushed the rest of the line on as scanned pixels
+    // (the formula further along is not retyped).
+    assert!(!written.items.iter().any(|i| !i.invisible && i.text.contains("underlined")), "{:?}", texts(&written.items));
+    assert!(word("slanted,").italic, "{words:?}");
+    assert!(word("green,").color.is_some_and(|c| c[0] > 150 && c[1] < 100), "{words:?}");
+    assert!(!word("can").bold && !word("can").italic, "{words:?}");
+    let _ = std::fs::remove_file(out);
+}
+
+#[test]
+fn signatures_are_not_text_on_scans() {
+    use pdf2word_core::edit::{make_searchable, SearchableOptions};
+    if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {
+        return;
+    }
+    // The lines to edit are the letter's, not the pen strokes'.
+    let input = fixture("signed.pdf");
+    let lines = scan_lines(&input, 0);
+    assert!(lines.iter().any(|l| l == "Bristol BS1 4QA"), "{lines:?}");
+    assert!(lines.iter().all(|l| !l.contains("avav") && !l.contains("vay")), "{lines:?}");
+    // Nor does the searchable layer hold them.
+    let out = tmp("signed-searchable.pdf");
+    let opts = SearchableOptions { language: "eng".into(), ..Default::default() };
+    make_searchable(&input, None, &out, &opts, None, &mut |_, _| {}).unwrap();
+    let all = texts(&text_items(&out, None, 0, None).unwrap()).join(" ");
+    assert!(all.contains("4QA") && all.contains("James Whitfield"), "{all}");
+    assert!(!all.contains("avav") && !all.contains("vay"), "{all}");
+    let _ = std::fs::remove_file(out);
+}
+
+#[test]
+fn scanned_fonts_are_named_by_their_shapes() {
+    use pdf2word_core::scan;
+    if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {
+        return;
+    }
+    // Lines in known installed fonts, written on a blank page and scanned.
+    let fonts = ["Liberation Serif", "DejaVu Sans", "Liberation Sans", "DejaVu Serif", "Liberation Mono"];
+    let families = pdf2word_core::metrics::installed_families();
+    if !fonts.iter().all(|f| families.contains(&f.to_lowercase())) {
+        eprintln!("skipping: the fonts are not installed");
+        return;
+    }
+    let mut doc = Document::with_version("1.5");
+    let pages = doc.new_object_id();
+    let content = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let page = doc.add_object(dictionary! { "Type" => "Page", "Parent" => pages, "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()], "Contents" => content });
+    doc.objects.insert(pages, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", catalog);
+    let blank = tmp("scan-fonts-blank.pdf");
+    doc.save(&blank).unwrap();
+    let lines = ["The quick brown fox jumps over the lazy dog.", "Pack my box with five dozen liquor jugs: 1234567890.", "Sphinx of black quartz, judge my vow. HOW VEXINGLY QUICK"];
+    let mut edits = Vec::new();
+    for (k, f) in fonts.iter().enumerate() {
+        for (j, l) in lines.iter().enumerate() {
+            let style = NewTextStyle { family: f.to_string(), ..Default::default() };
+            edits.push(TextEdit::Insert { page: 0, x: 0.08, y: 0.06 + (k * 4 + j) as f32 * 0.025, text: l.to_string(), size: 11.0, color: [0, 0, 0], style });
+        }
+    }
+    let written = tmp("scan-fonts-written.pdf");
+    apply_edits(&blank, None, &edits, &written, None).unwrap();
+    let img = {
+        let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+        let d = pdfium.load_pdf_from_file(&written, None).unwrap();
+        let img = pdf2word_core::extract::render_page(&d.pages().get(0).unwrap(), 200.0).unwrap();
+        img
+    };
+    let scanned = tmp("scan-fonts.pdf");
+    scan::image_pdf(&[(img, 200.0)], &scanned).unwrap();
+    let items = pdf2word_core::edit::scanned_text(&scanned, None, 0, "eng", None).unwrap();
+    let named: Vec<&str> = items.iter().map(|i| i.font.as_str()).collect();
+    assert_eq!(named.len(), fonts.len() * lines.len(), "{:?}", texts(&items));
+    let right = named.iter().enumerate().filter(|(i, f)| **f == fonts[i / lines.len()]).count();
+    assert!(right * 10 >= named.len() * 9, "{right} of {} named right: {named:?}", named.len());
+    for f in [blank, written, scanned] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+#[test]
+fn find_and_replace_rewrites_scans() {
+    use pdf2word_core::edit::{make_searchable, scan_replace, SearchableOptions};
+    if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {
+        return;
+    }
+    // A searchable scan: the match is in the OCR layer, the replacement in
+    // the picture.
+    let input = fixture("scanned.pdf");
+    let searchable = tmp("scan-find.pdf");
+    let opts = SearchableOptions { language: "eng".into(), threads: Some(2), ..Default::default() };
+    make_searchable(&input, None, &searchable, &opts, None, &mut |_, _| {}).unwrap();
+    let found = find_text(&searchable, None, "12%", FindOptions::default(), None).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let out = tmp("scan-find-replaced.pdf");
+    replace_matches_styled(&searchable, None, &found, "15%", &StyleChange::default(), &out, None).unwrap();
+    let after = scan_lines(&out, 0);
+    assert!(after.iter().any(|t| t.contains("grew by 15% compared")), "{after:?}");
+    assert!(!after.iter().any(|t| t.contains("12%")), "{after:?}");
+    assert!(find_text(&out, None, "12%", FindOptions::default(), None).unwrap().is_empty());
+    assert_eq!(find_text(&out, None, "15%", FindOptions::default(), None).unwrap().len(), 1);
+
+    // A scan without a text layer, replaced twice: once a line is rewritten
+    // the page has visible text, and it is still a scan.
+    let opts = FindOptions::default();
+    let (edits, n, pages) = scan_replace(&input, None, &[("consolidation of two", "merger of")], opts, &[], "eng", None).unwrap();
+    assert_eq!((n, pages), (vec![1], vec![0]));
+    let once = tmp("scan-replaced-once.pdf");
+    apply_edits(&input, None, &edits, &once, None).unwrap();
+    assert!(page_text(&once, None, 0, None).unwrap().scanned);
+    let (edits, n, _) = scan_replace(&once, None, &[("12%", "15%")], opts, &[], "eng", None).unwrap();
+    assert_eq!(n, vec![1]);
+    let twice = tmp("scan-replaced-twice.pdf");
+    apply_edits(&once, None, &edits, &twice, None).unwrap();
+    let after = scan_lines(&twice, 0);
+    assert!(after.iter().any(|t| t.contains("merger of data centres")), "{after:?}");
+    assert!(after.iter().any(|t| t.contains("grew by 15%")), "{after:?}");
+    // A page that is not a scan is left to find_text.
+    let (_, n, pages) = scan_replace(&fixture("report.pdf"), None, &[("Revenue", "Income")], opts, &[], "eng", None).unwrap();
+    assert_eq!((n, pages.len()), (vec![0], 0));
+    // Replacements in one line make one edit of it.
+    let (edits, n, _) = scan_replace(&input, None, &[("bold,", "heavy,"), ("red,", "green,"), ("absent", "x")], opts, &[], "eng", None).unwrap();
+    assert_eq!((edits.len(), n), (1, vec![1, 1, 0]));
+    for f in [searchable, out, once, twice] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+#[test]
+fn crooked_and_black_and_white_scans_are_edited() {
+    use pdf2word_core::scan;
+    if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {
+        return;
+    }
+    let dpi = 150.0;
+    let page = {
+        let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+        let doc = pdfium.load_pdf_from_file(&fixture("report.pdf"), None).unwrap();
+        let img = pdf2word_core::extract::render_page(&doc.pages().get(0).unwrap(), dpi).unwrap();
+        img
+    };
+    // Crooked: turned 1.2 degrees.
+    let crooked = tmp("scan-crooked.pdf");
+    scan::image_pdf(&[(scan::rotate(&page, 1.2), dpi)], &crooked).unwrap();
+    let out = tmp("scan-crooked-edited.pdf");
+    let line = scan_edit(&crooked, &out, "Operating costs", "Operating costs fell thanks to the consolidation of two data centres.");
+    assert!((line.scan.as_ref().unwrap().angle - 1.2).abs() < 0.3, "{line:?}");
+    let after = scan_lines(&out, 0);
+    assert!(after.iter().any(|t| t.contains("costs fell thanks")), "{after:?}");
+    assert!(!after.iter().any(|t| t.contains("decreased")), "{after:?}");
+
+    // Black and white, 1 bit per pixel, as office scanners make them.
+    let gray = page.to_luma8();
+    let (w, h) = gray.dimensions();
+    let row = (w as usize).div_ceil(8);
+    let mut bits = vec![0u8; row * h as usize];
+    for (x, y, p) in gray.enumerate_pixels() {
+        if p.0[0] >= 160 {
+            bits[y as usize * row + x as usize / 8] |= 0x80 >> (x % 8);
+        }
+    }
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let mut img = Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => w as i64, "Height" => h as i64, "ColorSpace" => "DeviceGray", "BitsPerComponent" => 1 }, bits);
+    img.compress().unwrap();
+    let img_id = doc.add_object(img);
+    let (pw, ph) = (w as f32 * 72.0 / dpi, h as f32 * 72.0 / dpi);
+    let content_id = doc.add_object(Stream::new(dictionary! {}, format!("q {pw} 0 0 {ph} 0 0 cm /Im0 Do Q").into_bytes()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content_id,
+        "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => img_id } },
+        "MediaBox" => vec![0.into(), 0.into(), Object::Real(pw), Object::Real(ph)],
+    });
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1 }));
+    let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog_id);
+    let bw = tmp("scan-bw.pdf");
+    doc.save(&bw).unwrap();
+    let out_bw = tmp("scan-bw-edited.pdf");
+    scan_edit(&bw, &out_bw, "Customer satisfaction", "Customer satisfaction reached a new high.");
+    let after = scan_lines(&out_bw, 0);
+    assert!(after.iter().any(|t| t.contains("reached a new high")), "{after:?}");
+    assert!(!after.iter().any(|t| t.contains("all-time")), "{after:?}");
+    // Still a black-and-white picture.
+    let saved = Document::load(&out_bw).unwrap();
+    let one_bit = saved.objects.values().filter_map(|o| o.as_stream().ok()).filter(|s| s.dict.get(b"Subtype").ok().and_then(|v| v.as_name().ok()) == Some(&b"Image"[..])).all(|s| s.dict.get(b"BitsPerComponent").ok().and_then(|v| v.as_i64().ok()) == Some(1));
+    assert!(one_bit);
+    for f in [crooked, out, bw, out_bw] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+#[test]
+fn black_and_white_scans_keep_their_picture() {
+    use pdf2word_core::edit::scan_replace;
+    if !pdfium_available() || pdf2word_core::ocr::OcrEngine::new(Default::default()).is_err() {
+        return;
+    }
+    // A 1-bit CCITT scan: PDFium renders it a pixel or two smaller than it
+    // is stored, and the edit must not resample the whole page to that.
+    let input = fixture("scanned-bw.pdf");
+    let (edits, n, _) = scan_replace(&input, None, &[("Quarterly Business", "Yearly Business")], FindOptions::default(), &[], "eng", None).unwrap();
+    assert_eq!(n, vec![1]);
+    let out = tmp("scan-bw-replaced.pdf");
+    apply_edits(&input, None, &edits, &out, None).unwrap();
+    let after = scan_lines(&out, 0);
+    assert!(after.iter().any(|t| t.contains("Yearly Business Report")), "{after:?}");
+    // The page's picture keeps its stored size, and the rest of the page
+    // looks as it did.
+    let doc = Document::load(&out).unwrap();
+    let sizes: Vec<(i64, i64)> = doc
+        .objects
+        .values()
+        .filter_map(|o| o.as_stream().ok())
+        .filter(|s| s.dict.get(b"Subtype").and_then(|v| v.as_name()).ok() == Some(b"Image".as_slice()))
+        .map(|s| (s.dict.get(b"Width").unwrap().as_i64().unwrap(), s.dict.get(b"Height").unwrap().as_i64().unwrap()))
+        .collect();
+    assert!(sizes.contains(&(1654, 2339)), "{sizes:?}");
+    assert!(changed_outside(&input, &out, [0.0, 0.0, 1.0, 0.2], 60) < 0.002);
+}
+
+#[test]
+fn pdf_ua_check_and_marking() {
+    use pdf2word_core::edit::{accessibility, apply_access, auto_tag, check_pdfua, mark_pdfua, AccessChange, Severity};
+    if !pdfium_available() {
+        return;
+    }
+    let input = fixture("report.pdf");
+    let codes = |r: &pdf2word_core::edit::UaReport| r.issues.iter().filter(|i| i.severity == Severity::Error).map(|i| i.code).collect::<Vec<_>>();
+    let before = check_pdfua(&input, None, None).unwrap();
+    assert!(!before.passes() && !before.claimed);
+    let c = codes(&before);
+    for want in ["tagged", "lang", "metadata", "font-embedded", "annot-tagged", "annot-alt"] {
+        assert!(c.contains(&want), "{want}: {}", before.report());
+    }
+    assert!(before.issues.iter().any(|i| i.code == "font-embedded" && i.fixable && i.message.contains("Helvetica")));
+    // Untagged: nothing is marked or written.
+    let out = tmp("ua.pdf");
+    let r = mark_pdfua(&input, None, &out, None).unwrap();
+    assert!(!r.passes() && !out.exists());
+
+    // Tagged, with a title and a language: only the pictures need a person.
+    let tagged = tmp("ua-tagged.pdf");
+    auto_tag(&input, None, Some("en-GB"), &tagged, None).unwrap();
+    let titled = tmp("ua-titled.pdf");
+    apply_access(&tagged, None, &[AccessChange::Title("Quarterly Business Report".into())], &titled).unwrap();
+    let r = mark_pdfua(&titled, None, &out, None).unwrap();
+    assert_eq!(codes(&r), vec!["alt", "alt"], "{}", r.report());
+    assert!(!r.claimed && !out.exists());
+    assert!(r.fixed.iter().any(|f| f.contains("Helvetica (Liberation Sans)")), "{:?}", r.fixed);
+
+    // Described: marked as PDF/UA-1, and the pages look as they did.
+    let info = accessibility(&titled, None, None).unwrap();
+    let alts: Vec<AccessChange> = info.elements.iter().filter(|e| e.role == "Figure").map(|e| AccessChange::Alt { elem: e.id, text: "A chart".into() }).collect();
+    let described = tmp("ua-described.pdf");
+    apply_access(&titled, None, &alts, &described).unwrap();
+    let r = mark_pdfua(&described, None, &out, None).unwrap();
+    assert!(r.passes() && r.claimed, "{}", r.report());
+    let after = check_pdfua(&out, None, None).unwrap();
+    assert!(after.passes() && after.claimed, "{}", after.report());
+    // The embedded fonts have the widths of the ones PDFium drew before:
+    // every line keeps its text and place (the pixels differ only in how the
+    // letters' edges are smoothed).
+    for page in 0..2 {
+        let (a, b) = (page_text(&input, None, page, None).unwrap(), page_text(&out, None, page, None).unwrap());
+        assert_eq!(a.items.len(), b.items.len());
+        for (x, y) in a.items.iter().zip(&b.items) {
+            assert_eq!(x.text, y.text);
+            assert!((x.x - y.x).abs() < 0.5 && (x.y - y.y).abs() < 0.5 && (x.w - y.w).abs() < 0.5, "{} {:?} {:?}", x.text, (x.x, x.y, x.w), (y.x, y.y, y.w));
+        }
+    }
+    assert!(changed_outside(&input, &out, [0.0, 0.0, 0.0, 0.0], 60) < 0.01);
+    let doc = Document::load(&out).unwrap();
+    for o in doc.objects.values() {
+        let Ok(d) = o.as_dict() else { continue };
+        if d.get(b"Type").ok().and_then(|t| t.as_name().ok()) == Some(b"Font".as_slice()) && d.get(b"Subtype").ok().and_then(|t| t.as_name().ok()) == Some(b"Type0".as_slice()) {
+            assert!(d.has(b"ToUnicode"));
+        }
+    }
+    // Marking again changes nothing it needs to.
+    let again = tmp("ua-again.pdf");
+    let r = mark_pdfua(&out, None, &again, None).unwrap();
+    assert!(r.passes() && r.fixed.is_empty(), "{:?}", r.fixed);
+
+    // A tag that is not standard needs the role map; standard tags must
+    // not be remapped; list items belong in lists.
+    let mut doc = Document::load(&out).unwrap();
+    let li: Vec<lopdf::ObjectId> = doc.objects.iter().filter(|(_, o)| o.as_dict().ok().and_then(|d| d.get(b"S").ok()).and_then(|s| s.as_name().ok()) == Some(b"LI".as_slice())).map(|(id, _)| *id).collect();
+    doc.get_dictionary_mut(li[0]).unwrap().set("S", Object::Name(b"Bullet".to_vec()));
+    let custom = tmp("ua-custom.pdf");
+    doc.save(&custom).unwrap();
+    let r = check_pdfua(&custom, None, None).unwrap();
+    assert!(codes(&r).contains(&"structure-type"), "{}", r.report());
+    let root = doc.catalog().unwrap().get(b"StructTreeRoot").unwrap().as_reference().unwrap();
+    doc.get_dictionary_mut(root).unwrap().set("RoleMap", dictionary! { "Bullet" => Object::Name(b"LI".to_vec()) });
+    doc.save(&custom).unwrap();
+    assert!(check_pdfua(&custom, None, None).unwrap().passes());
+    doc.get_dictionary_mut(root).unwrap().set("RoleMap", dictionary! { "Bullet" => Object::Name(b"LI".to_vec()), "P" => Object::Name(b"Span".to_vec()) });
+    let l = doc.get_dictionary(li[0]).unwrap().get(b"P").unwrap().as_reference().unwrap();
+    doc.get_dictionary_mut(l).unwrap().set("S", Object::Name(b"Div".to_vec()));
+    doc.save(&custom).unwrap();
+    let c = codes(&check_pdfua(&custom, None, None).unwrap());
+    assert!(c.contains(&"remapped") && c.contains(&"nesting"), "{c:?}");
+    // A title set on a file with no document information at all is kept
+    // (the update's trailer points at the new information).
+    let mut doc = Document::load(&input).unwrap();
+    doc.trailer.remove(b"Info");
+    let bare = tmp("ua-no-info.pdf");
+    doc.save(&bare).unwrap();
+    assert_eq!(accessibility(&bare, None, None).unwrap().title, "");
+    let named = tmp("ua-named.pdf");
+    apply_access(&bare, None, &[AccessChange::Title("Named".into())], &named).unwrap();
+    assert_eq!(accessibility(&named, None, None).unwrap().title, "Named");
+    for f in [out, tagged, titled, described, again, custom, bare, named] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+/// What poppler's pdfsig says of a file's signatures, when it is installed.
+fn pdfsig(path: &Path) -> Option<String> {
+    let out = std::process::Command::new("pdfsig").arg(path).output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[test]
+fn pdfs_are_signed_and_signatures_checked() {
+    use pdf2word_core::edit::{auto_tag, check_pdfua, sign_pdf, verify_signatures, SignOptions};
+    let input = fixture("report.pdf");
+    assert!(verify_signatures(&input, None).unwrap().is_empty());
+    let rsa = SignOptions { certificate: fixture("signer-rsa.p12"), certificate_password: "test".into(), reason: "Approved".into(), location: "London".into(), ..Default::default() };
+
+    // Invisible, with RSA.
+    let one = tmp("signed-1.pdf");
+    let c = sign_pdf(&input, None, &one, &rsa).unwrap();
+    assert!(c.valid() && c.covers_whole, "{}", c.summary());
+    assert_eq!((c.field.as_str(), c.signer.as_str(), c.hash.as_str(), c.reason.as_str()), ("Signature1", "Test Signer", "SHA-256", "Approved"));
+    let cert = c.certificate.clone().unwrap();
+    assert!(cert.self_signed && cert.organization == "pdf2word tests" && cert.issuer.contains("CN=Test Signer"));
+    // The original bytes are kept as they were: an incremental update.
+    let (orig, signed) = (std::fs::read(&input).unwrap(), std::fs::read(&one).unwrap());
+    assert_eq!(&signed[..orig.len()], &orig[..]);
+    if let Some(s) = pdfsig(&one) {
+        assert!(s.contains("Signature is Valid") && s.contains("Test Signer") && s.contains("Total document signed"), "{s}");
+    }
+
+    // A second, visible one with ECDSA: the first stays valid but no longer covers it all.
+    let ec = SignOptions { certificate: fixture("signer-ec.p12"), certificate_password: "test".into(), visible: Some((0, [0.55, 0.85, 0.4, 0.08])), ..Default::default() };
+    let two = tmp("signed-2.pdf");
+    sign_pdf(&one, None, &two, &ec).unwrap();
+    let all = verify_signatures(&two, None).unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(all[0].valid() && !all[0].covers_whole && all[0].later_updates == 1, "{}", all[0].summary());
+    assert!(all[1].valid() && all[1].covers_whole && all[1].signer == "Test EC Signer" && all[1].page == Some(0), "{}", all[1].summary());
+    if let Some(s) = pdfsig(&two) {
+        assert_eq!(s.matches("Signature is Valid").count(), 2, "{s}");
+    }
+    if pdfium_available() {
+        // Drawn in its box and nowhere else.
+        assert!(changed_outside_with(&one, &two, [0.55, 0.85, 0.4, 0.08], 60, true) < 0.0005);
+        assert!(changed_outside_with(&one, &two, [0.0, 0.0, 0.0, 0.0], 60, true) > 0.001);
+    }
+
+    // A field name that is taken, a wrong password.
+    assert!(sign_pdf(&one, None, &tmp("x.pdf"), &SignOptions { field: Some("Signature1".into()), ..rsa.clone() }).is_err());
+    let err = sign_pdf(&input, None, &tmp("x.pdf"), &SignOptions { certificate_password: "nope".into(), ..rsa.clone() }).unwrap_err();
+    assert!(err.to_string().contains("wrong password"), "{err}");
+
+    // Changing a signed byte breaks it.
+    let mut bad = signed.clone();
+    let at = orig.len() / 2;
+    bad[at] = if bad[at] == b'0' { b'1' } else { b'0' };
+    let tampered = tmp("signed-bad.pdf");
+    std::fs::write(&tampered, &bad).unwrap();
+    if let Ok(c) = verify_signatures(&tampered, None) {
+        assert!(c.iter().all(|c| !c.valid()), "{:?}", c.iter().map(|c| c.summary()).collect::<Vec<_>>());
+    }
+
+    // Edited after signing: still valid for what was signed.
+    if pdfium_available() {
+        let edited = tmp("signed-edited.pdf");
+        let (n, _) = find_replace(&one, None, "Quarterly Business", "Yearly Business", FindOptions::default(), &edited, None).unwrap();
+        assert!(n > 0);
+        let c = &verify_signatures(&edited, None).unwrap()[0];
+        assert!(c.valid() && !c.covers_whole, "{}", c.summary());
+
+        // A tagged document gets the signature tagged too.
+        let tagged = tmp("signed-tagged-in.pdf");
+        auto_tag(&input, None, Some("en-GB"), &tagged, None).unwrap();
+        let out = tmp("signed-tagged.pdf");
+        sign_pdf(&tagged, None, &out, &SignOptions { visible: Some((0, [0.1, 0.9, 0.3, 0.06])), ..rsa.clone() }).unwrap();
+        let before = check_pdfua(&tagged, None, None).unwrap();
+        let after = check_pdfua(&out, None, None).unwrap();
+        let annot = |r: &pdf2word_core::edit::UaReport| r.issues.iter().filter(|i| i.code.starts_with("annot") || i.code == "field-name").count();
+        assert_eq!(annot(&after), annot(&before), "{}", after.report());
+    }
+}
+
+#[test]
+fn form_fields_are_created_filled_and_signed() {
+    use pdf2word_core::edit::{add_form_fields, auto_tag, check_pdfua, sign_pdf, verify_signatures, FieldKind, NewField, SignOptions};
+    if !pdfium_available() {
+        return;
+    }
+    let input = fixture("report.pdf");
+    let field = |kind, name: &str, rect: [f32; 4], value: &str| NewField { kind, name: name.into(), page: 0, rect, value: value.into(), ..Default::default() };
+    let mut fields = vec![
+        field(FieldKind::Text, "Name", [0.1, 0.80, 0.35, 0.03], "Ada Lovelace"),
+        NewField { multiline: true, tooltip: "Anything we should know".into(), ..field(FieldKind::Text, "Notes", [0.1, 0.84, 0.35, 0.06], "") },
+        NewField { read_only: true, ..field(FieldKind::Text, "Ref", [0.5, 0.80, 0.15, 0.03], "R-1") },
+        field(FieldKind::CheckBox, "Agree", [0.7, 0.80, 0.025, 0.018], "on"),
+        NewField { export: "S".into(), ..field(FieldKind::Radio, "Size", [0.7, 0.84, 0.025, 0.018], "") },
+        NewField { export: "M".into(), ..field(FieldKind::Radio, "Size", [0.75, 0.84, 0.025, 0.018], "on") },
+        NewField { options: vec!["UK".into(), "France".into(), "Japan".into()], ..field(FieldKind::ComboBox, "Country", [0.5, 0.84, 0.15, 0.03], "France") },
+        NewField { options: vec!["Red".into(), "Green".into(), "Blue".into()], ..field(FieldKind::ListBox, "Colour", [0.5, 0.88, 0.15, 0.06], "Green") },
+        field(FieldKind::Signature, "Approver", [0.7, 0.88, 0.25, 0.06], ""),
+    ];
+    let out = tmp("fields.pdf");
+    let names = add_form_fields(&input, None, &fields, &out, None).unwrap();
+    assert_eq!(names.len(), 9);
+    // An update: the original bytes are kept.
+    let (orig, made) = (std::fs::read(&input).unwrap(), std::fs::read(&out).unwrap());
+    assert_eq!(&made[..orig.len()], &orig[..]);
+
+    let items = annotation_texts(&out, None, None).unwrap();
+    let get = |name: &str| items.iter().find(|i| i.name == name).unwrap_or_else(|| panic!("{name}: {items:?}"));
+    assert_eq!((get("Name").kind, get("Name").value.as_str()), (AnnotKind::TextField, "Ada Lovelace"));
+    assert!(get("Notes").multiline && get("Ref").read_only && get("Ref").value == "R-1");
+    assert_eq!((get("Agree").kind, get("Agree").value.as_str()), (AnnotKind::CheckBox, "Yes"));
+    let sizes: Vec<_> = items.iter().filter(|i| i.name == "Size").collect();
+    assert_eq!(sizes.len(), 2);
+    assert!(sizes.iter().all(|s| s.kind == AnnotKind::RadioButton && s.value == "M"));
+    assert_eq!(sizes.iter().map(|s| s.on_state.clone().unwrap()).collect::<Vec<_>>(), ["S", "M"]);
+    assert_eq!((get("Country").kind, get("Country").value.as_str(), get("Country").options.len()), (AnnotKind::ComboBox, "France", 3));
+    assert_eq!((get("Colour").kind, get("Colour").value.as_str()), (AnnotKind::ListBox, "Green"));
+    // Drawn in their boxes, the page itself untouched.
+    let boxes = [[0.09, 0.79, 0.88, 0.16]];
+    assert!(changed_outside_with(&input, &out, boxes[0], 60, true) < 0.0005);
+    assert!(darkest_in_with_annots(&out, [0.1, 0.80, 0.35, 0.03]) < 100, "the name is drawn");
+    assert!(darkest_in_with_annots(&out, [0.7, 0.80, 0.025, 0.018]) < 100, "the tick is drawn");
+
+    // Filled like any form; the read-only one is not.
+    let edit = |name: &str, text: &str| {
+        let i = get(name);
+        TextEdit::AnnotationText { page: i.page, annot: i.annot, text: text.into() }
+    };
+    let filled = tmp("fields-filled.pdf");
+    apply_edits(&out, None, &[edit("Name", "Grace Hopper"), edit("Size", "S"), edit("Agree", "off")], &filled, None).unwrap();
+    let after = annotation_texts(&filled, None, None).unwrap();
+    let value = |name: &str| after.iter().find(|i| i.name == name).unwrap().value.clone();
+    assert_eq!((value("Name"), value("Size"), value("Agree")), ("Grace Hopper".to_string(), "S".to_string(), "Off".to_string()));
+    assert!(apply_edits(&out, None, &[edit("Ref", "R-2")], &tmp("x.pdf"), None).is_err());
+
+    // A name that is taken; another button joins its radio group.
+    assert!(add_form_fields(&out, None, &[field(FieldKind::Text, "Name", [0.1, 0.1, 0.2, 0.03], "")], &tmp("x.pdf"), None).is_err());
+    let more = tmp("fields-more.pdf");
+    add_form_fields(&out, None, &[NewField { export: "L".into(), ..field(FieldKind::Radio, "Size", [0.8, 0.84, 0.025, 0.018], "on") }], &more, None).unwrap();
+    let sizes: Vec<_> = annotation_texts(&more, None, None).unwrap().into_iter().filter(|i| i.name == "Size").collect();
+    assert!(sizes.len() == 3 && sizes.iter().all(|s| s.value == "L"));
+
+    // The empty signature field is signed in place.
+    let signed = tmp("fields-signed.pdf");
+    let opts = SignOptions { certificate: fixture("signer-rsa.p12"), certificate_password: "test".into(), field: Some("Approver".into()), ..Default::default() };
+    let c = sign_pdf(&out, None, &signed, &opts).unwrap();
+    assert!(c.valid() && c.covers_whole && c.field == "Approver" && c.page == Some(0), "{}", c.summary());
+    assert_eq!(verify_signatures(&signed, None).unwrap().len(), 1);
+    assert!(sign_pdf(&signed, None, &tmp("x.pdf"), &opts).unwrap_err().to_string().contains("already signed"));
+    assert!(sign_pdf(&out, None, &tmp("x.pdf"), &SignOptions { field: Some("Name".into()), ..opts.clone() }).is_err());
+    if let Some(s) = pdfsig(&signed) {
+        assert!(s.contains("Signature is Valid"), "{s}");
+    }
+
+    // In a tagged file each field is tagged and described.
+    let tagged = tmp("fields-tagged-in.pdf");
+    auto_tag(&input, None, Some("en-GB"), &tagged, None).unwrap();
+    let tagged_out = tmp("fields-tagged.pdf");
+    fields.truncate(4);
+    add_form_fields(&tagged, None, &fields, &tagged_out, None).unwrap();
+    let count = |p: &Path| check_pdfua(p, None, None).unwrap().issues.iter().filter(|i| i.code.starts_with("annot") || i.code == "field-name").count();
+    assert_eq!(count(&tagged_out), count(&tagged));
+}
+
+/// The darkest pixel in `rect`, annotations and fields drawn.
+fn darkest_in_with_annots(pdf: &Path, rect: [f32; 4]) -> u8 {
+    let pdfium = pdf2word_core::load_pdfium(None).unwrap();
+    let doc = pdfium.load_pdf_from_file(pdf, None).unwrap();
+    let page = doc.pages().get(0).unwrap();
+    let img = pdf2word_core::extract::PageTransform::for_text(&page).render_with(&page, 150.0 / 72.0, true).unwrap().to_luma8();
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let mut min = 255;
+    for y in (rect[1] * h) as u32..((rect[1] + rect[3]) * h) as u32 {
+        for x in (rect[0] * w) as u32..((rect[0] + rect[2]) * w) as u32 {
+            min = min.min(img.get_pixel(x.min(img.width() - 1), y.min(img.height() - 1)).0[0]);
+        }
+    }
+    min
+}
+
+/// A page with an oversized photo (shown 2 in wide), the same photo again
+/// as a separate object, a two-colour drawing and a picture used only in an
+/// annotation's appearance; the content stream is not compressed.
+fn heavy_pdf(name: &str) -> PathBuf {
+    let mut doc = Document::with_version("1.4");
+    let pages_id = doc.new_object_id();
+    let (pw, ph) = (1600u32, 1600u32);
+    let photo: Vec<u8> = (0..pw * ph)
+        .flat_map(|i| {
+            let (x, y) = (i % pw, i / pw);
+            let n = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)) % 23;
+            [((x * 255 / pw) as u8).saturating_add(n as u8), ((y * 255 / ph) as u8).saturating_add(n as u8), (((x + y) * 127 / pw) as u8).saturating_add(n as u8)]
+        })
+        .collect();
+    let img = |w: u32, h: u32, data: Vec<u8>| {
+        let mut s = Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => w as i64, "Height" => h as i64, "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8 }, data);
+        s.compress().unwrap();
+        s
+    };
+    let photo_id = doc.add_object(img(pw, ph, photo.clone()));
+    let twin_id = doc.add_object(img(pw, ph, photo));
+    let drawing: Vec<u8> = (0..1600 * 400u32).flat_map(|i| if (i % 1600) < 800 { [255, 255, 255] } else { [30, 60, 200] }).collect();
+    let drawing_id = doc.add_object(img(1600, 400, drawing));
+    let stamp: Vec<u8> = (0..1000 * 1000u32).flat_map(|i| [(i % 251) as u8, (i % 241) as u8, (i % 239) as u8]).collect();
+    let stamp_id = doc.add_object(img(1000, 1000, stamp));
+    let ap = doc.add_object(Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 50.into(), 50.into()], "Resources" => dictionary! { "XObject" => dictionary! { "S" => stamp_id } } },
+        b"q 50 0 0 50 0 0 cm /S Do Q".to_vec(),
+    ));
+    let annot = doc.add_object(dictionary! { "Type" => "Annot", "Subtype" => "Stamp", "Rect" => vec![400.into(), 700.into(), 450.into(), 750.into()], "AP" => dictionary! { "N" => ap } });
+    let content = "q 144 0 0 144 72 600 cm /P Do Q q 72 0 0 72 300 600 cm /T Do Q q 288 0 0 72 72 400 cm /D Do Q BT /F1 12 Tf 72 300 Td (Shrink me) Tj ET ".to_string();
+    let content_id = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+    let font_id = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content_id, "Annots" => vec![annot.into()],
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id }, "XObject" => dictionary! { "P" => photo_id, "T" => twin_id, "D" => drawing_id } },
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    // Left over from an earlier version: used by nothing.
+    doc.add_object(Stream::new(dictionary! {}, vec![b'x'; 5000]));
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1 }));
+    let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog_id);
+    let path = tmp(name);
+    doc.save(&path).unwrap();
+    path
+}
+
+#[test]
+fn pdfs_are_shrunk_and_look_the_same() {
+    use pdf2word_core::edit::{shrink_pdf, ShrinkOptions};
+    if !pdfium_available() {
+        return;
+    }
+    let input = heavy_pdf("heavy.pdf");
+    let pictures = |p: &Path| -> Vec<(i64, i64, String)> {
+        let doc = Document::load(p).unwrap();
+        let mut v: Vec<_> = doc
+            .objects
+            .values()
+            .filter_map(|o| o.as_stream().ok())
+            .filter(|s| s.dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) == Some(b"Image"))
+            .map(|s| (s.dict.get(b"Width").unwrap().as_i64().unwrap(), s.dict.get(b"Height").unwrap().as_i64().unwrap(), String::from_utf8_lossy(s.dict.get(b"Filter").unwrap().as_name().unwrap()).into_owned()))
+            .collect();
+        v.sort();
+        v
+    };
+
+    // Lossless: pictures as they were, the duplicate and the leftover gone.
+    let out = tmp("heavy-lossless.pdf");
+    let r = shrink_pdf(&input, None, &out, &ShrinkOptions::LOSSLESS, None).unwrap();
+    assert!(r.after < r.before && r.duplicates_merged >= 1 && r.objects_removed >= 1 && r.images_scaled == 0, "{}", r.summary());
+    assert_eq!(pictures(&out), vec![(1000, 1000, "FlateDecode".into()), (1600, 400, "FlateDecode".into()), (1600, 1600, "FlateDecode".into())]);
+    assert_eq!(page_text(&out, None, 0, None).unwrap().items.iter().map(|i| i.text.clone()).collect::<Vec<_>>(), ["Shrink me"]);
+    assert!(changed_outside_with(&input, &out, [0.0; 4], 2, true) == 0.0);
+
+    // Medium: the photo (and its twin, now one) at 150 dpi of its largest
+    // use (2 in: 300 px) as JPEG, the drawing scaled but lossless, the
+    // annotation's picture (a photo) at its size as JPEG.
+    let out = tmp("heavy-medium.pdf");
+    let r = shrink_pdf(&input, None, &out, &ShrinkOptions::MEDIUM, None).unwrap();
+    assert_eq!((r.images_scaled, r.images_recompressed), (2, 1), "{}", r.summary());
+    assert!(r.after * 5 < r.before, "{}", r.summary());
+    assert_eq!(pictures(&out), vec![(300, 300, "DCTDecode".into()), (600, 150, "FlateDecode".into()), (1000, 1000, "DCTDecode".into())]);
+    assert!(changed_outside_with(&input, &out, [0.0; 4], 40, true) < 0.002);
+    assert_eq!(page_text(&out, None, 0, None).unwrap().items[0].text, "Shrink me");
+
+    // Strong: smaller still.
+    let strong = tmp("heavy-strong.pdf");
+    let s = shrink_pdf(&input, None, &strong, &ShrinkOptions::STRONG, None).unwrap();
+    assert!(s.after < r.after && pictures(&strong)[0].0 == 192, "{}", s.summary());
+
+    // A file that cannot get smaller is copied; a signed one is told it breaks.
+    let small = tmp("small-again.pdf");
+    let r2 = shrink_pdf(&strong, None, &small, &ShrinkOptions::LOSSLESS, None).unwrap();
+    assert!(r2.after <= r2.before);
+    let signed = shrink_pdf(&fixture("digitally-signed.pdf"), None, &tmp("signed-small.pdf"), &ShrinkOptions::LOSSLESS, None).unwrap();
+    assert!(signed.notes.iter().any(|n| n.contains("signature")), "{:?}", signed.notes);
 }

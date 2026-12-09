@@ -84,7 +84,18 @@ impl MAtom {
 }
 
 /// Builds an equation tree from atoms and horizontal bars (fraction / radical rules).
-pub fn parse(mut atoms: Vec<MAtom>, bars: &[Rect]) -> Vec<MathNode> {
+pub fn parse(atoms: Vec<MAtom>, bars: &[Rect]) -> Vec<MathNode> {
+    finish(structure(atoms, bars))
+}
+
+/// The left-to-right reading of atoms whose structures are built.
+fn finish(atoms: Vec<MAtom>) -> Vec<MathNode> {
+    attach_nary_bodies(parse_linear(atoms))
+}
+
+/// Folds radicals, fractions, arrays and operator limits into single atoms,
+/// leaving the main line of the formula.
+fn structure(mut atoms: Vec<MAtom>, bars: &[Rect]) -> Vec<MAtom> {
     let mut bars: Vec<Rect> = bars.to_vec();
     // Innermost structures first.
     bars.sort_by(|a, b| a.width().total_cmp(&b.width()));
@@ -143,14 +154,35 @@ pub fn parse(mut atoms: Vec<MAtom>, bars: &[Rect]) -> Vec<MathNode> {
         let bar = bars[k];
         let size = atoms.iter().map(|a| a.size).fold(0.0, f32::max).max(1.0);
         let within = |a: &MAtom| a.bbox.cx() >= bar.x0 - 1.0 && a.bbox.cx() <= bar.x1 + 1.0;
+        // Numerator and denominator grow away from the bar through atoms that
+        // touch, so a line above or below (an array row) stays out.
+        let mut above: Vec<usize> = (0..atoms.len()).filter(|&i| within(&atoms[i]) && atoms[i].bbox.cy() < bar.cy()).collect();
+        above.sort_by(|&a, &b| atoms[b].bbox.y1.total_cmp(&atoms[a].bbox.y1));
+        let mut below: Vec<usize> = (0..atoms.len()).filter(|&i| within(&atoms[i]) && atoms[i].bbox.cy() > bar.cy()).collect();
+        below.sort_by(|&a, &b| atoms[a].bbox.y0.total_cmp(&atoms[b].bbox.y0));
+        let mut take = vec![0u8; atoms.len()];
+        let mut top = bar.cy() - 0.3 * size;
+        for &i in &above {
+            if atoms[i].bbox.y1 < top - 0.3 * size {
+                break;
+            }
+            top = top.min(atoms[i].bbox.y0);
+            take[i] = 1;
+        }
+        let mut bottom = bar.cy() + 0.3 * size;
+        for &i in &below {
+            if atoms[i].bbox.y0 > bottom + 0.3 * size {
+                break;
+            }
+            bottom = bottom.max(atoms[i].bbox.y1);
+            take[i] = 2;
+        }
         let (mut num, mut den, mut rest) = (Vec::new(), Vec::new(), Vec::new());
-        for a in atoms.drain(..) {
-            if within(&a) && a.bbox.cy() < bar.cy() && bar.cy() - a.bbox.y1 < 2.5 * size {
-                num.push(a);
-            } else if within(&a) && a.bbox.cy() > bar.cy() && a.bbox.y0 - bar.cy() < 2.5 * size {
-                den.push(a);
-            } else {
-                rest.push(a);
+        for (i, a) in atoms.drain(..).enumerate() {
+            match take[i] {
+                1 => num.push(a),
+                2 => den.push(a),
+                _ => rest.push(a),
             }
         }
         if num.is_empty() || den.is_empty() {
@@ -168,7 +200,13 @@ pub fn parse(mut atoms: Vec<MAtom>, bars: &[Rect]) -> Vec<MathNode> {
         atoms = rest;
     }
 
-    // 3. Big operators with stacked limits.
+    // 3. Matrices, case distinctions and delimiters that grow.
+    let atoms = arrays(atoms);
+    // 4. Big operators with stacked limits.
+    operators(atoms)
+}
+
+fn operators(mut atoms: Vec<MAtom>) -> Vec<MAtom> {
     let ops: Vec<usize> = atoms.iter().enumerate().filter(|(_, a)| a.node.is_none() && is_big_operator(a.ch())).map(|(i, _)| i).collect();
     let mut replaced: Vec<(usize, MAtom)> = Vec::new();
     let mut consumed = vec![false; atoms.len()];
@@ -200,10 +238,248 @@ pub fn parse(mut atoms: Vec<MAtom>, bars: &[Rect]) -> Vec<MathNode> {
     for (oi, a) in replaced {
         atoms[oi] = a;
     }
-    let atoms: Vec<MAtom> = atoms.into_iter().enumerate().filter(|(j, _)| !consumed[*j]).map(|(_, a)| a).collect();
+    atoms.into_iter().enumerate().filter(|(j, _)| !consumed[*j]).map(|(_, a)| a).collect()
+}
 
-    // 4. Linear structure with scripts.
-    attach_nary_bodies(parse_linear(atoms))
+/// Opening and closing delimiters.
+pub fn is_delimiter(c: char) -> bool {
+    opening(c) || closing(c)
+}
+
+/// The closing delimiter that goes with an opening one.
+fn partner(c: char) -> char {
+    match c {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '⟨' => '⟩',
+        '⌈' => '⌉',
+        '⌊' => '⌋',
+        c => c,
+    }
+}
+
+fn opening(c: char) -> bool {
+    matches!(c, '(' | '[' | '{' | '|' | '⟨' | '‖' | '⌈' | '⌊')
+}
+
+fn closing(c: char) -> bool {
+    matches!(c, ')' | ']' | '}' | '|' | '⟩' | '‖' | '⌉' | '⌋')
+}
+
+/// The size of the formula's ordinary characters (not operators or delimiters).
+fn base_size(atoms: &[MAtom]) -> f32 {
+    atoms
+        .iter()
+        .filter(|a| a.node.is_none() && !is_big_operator(a.ch()) && !opening(a.ch()) && !closing(a.ch()) && a.bbox.height() < 2.0 * a.size)
+        .map(|a| a.size)
+        .fold(0.0, f32::max)
+}
+
+/// Tall delimiters and what they enclose. Several rows inside become a
+/// matrix (a case distinction when only an opening brace is drawn), one row
+/// a delimiter that grows with its content. Large TeX delimiters are drawn
+/// from pieces (top, extension, bottom), which are joined first.
+fn arrays(atoms: Vec<MAtom>) -> Vec<MAtom> {
+    let base = base_size(&atoms);
+    if base <= 0.0 || !atoms.iter().any(|a| a.node.is_none() && (opening(a.ch()) || closing(a.ch())) && a.bbox.height() > 1.3 * base) {
+        return atoms;
+    }
+    let mut atoms = join_pieces(atoms, base);
+    let tall = |a: &MAtom| a.node.is_none() && a.bbox.height() > 1.8 * base;
+    let mut tried: Vec<usize> = Vec::new();
+    loop {
+        // Candidates: a tall opening delimiter and the nearest tall closing
+        // one level with it (none for a brace), innermost first.
+        let mut cands: Vec<(usize, Option<usize>, f32)> = Vec::new();
+        for (i, d) in atoms.iter().enumerate() {
+            if !tall(d) || !opening(d.ch()) || tried.contains(&i) {
+                continue;
+            }
+            // The nearest closing delimiter of its own kind; half-open
+            // intervals mix round and square brackets.
+            let nearest = |fits: &dyn Fn(char) -> bool| {
+                atoms
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, c)| *j != i && tall(c) && fits(c.ch()) && c.bbox.x0 >= d.bbox.x1 - 0.5 && c.bbox.v_overlap(&d.bbox) > 0.7 * c.bbox.height().min(d.bbox.height()))
+                    .min_by(|a, b| a.1.bbox.x0.total_cmp(&b.1.bbox.x0))
+                    .map(|(j, _)| j)
+            };
+            let close = nearest(&|c| c == partner(d.ch())).or_else(|| if matches!(d.ch(), '(' | '[') { nearest(&|c| matches!(c, ')' | ']')) } else { None });
+            if close.is_none() && d.ch() != '{' {
+                continue;
+            }
+            let width = close.map(|j| atoms[j].bbox.x0 - d.bbox.x1).unwrap_or(f32::MAX);
+            cands.push((i, close, width));
+        }
+        cands.sort_by(|a, b| a.2.total_cmp(&b.2));
+        let Some(&(i, close, _)) = cands.first() else { break };
+        match build_array(&atoms, i, close, base) {
+            Some((consumed, atom)) => {
+                let mut k = 0;
+                atoms.retain(|_| {
+                    k += 1;
+                    !consumed.contains(&(k - 1))
+                });
+                atoms.push(atom);
+                // Indices moved: start the bookkeeping again.
+                tried.clear();
+            }
+            None => tried.push(i),
+        }
+    }
+    atoms
+}
+
+/// Joins pieces of one large delimiter stacked on top of each other.
+fn join_pieces(mut atoms: Vec<MAtom>, base: f32) -> Vec<MAtom> {
+    atoms.sort_by(|a, b| a.bbox.y0.total_cmp(&b.bbox.y0));
+    let mut out: Vec<MAtom> = Vec::new();
+    for a in atoms {
+        let c = a.ch();
+        if a.node.is_none() && (opening(c) || closing(c)) {
+            let piece = out.iter_mut().rev().find(|m| {
+                m.node.is_none()
+                    && m.ch() == c
+                    && m.bbox.h_overlap(&a.bbox) > 0.5 * a.bbox.width().min(m.bbox.width())
+                    && a.bbox.y0 <= m.bbox.y1 + 0.1 * base
+                    && a.bbox.y0 > m.bbox.y0 + 0.5
+            });
+            if let Some(m) = piece {
+                m.bbox = m.bbox.union(&a.bbox);
+                continue;
+            }
+        }
+        out.push(a);
+    }
+    out.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
+    out
+}
+
+/// Builds the structure between delimiter `open` and `close`: returns the
+/// atoms it takes and the atom that replaces them.
+fn build_array(atoms: &[MAtom], open: usize, close: Option<usize>, outer: f32) -> Option<(Vec<usize>, MAtom)> {
+    let base = outer;
+    let d = &atoms[open];
+    let inside = |a: &MAtom| a.bbox.cy() > d.bbox.y0 && a.bbox.cy() < d.bbox.y1 && a.bbox.x0 >= d.bbox.x1 - 0.5;
+    let mut content: Vec<usize> = (0..atoms.len()).filter(|&k| k != open && Some(k) != close && inside(&atoms[k])).collect();
+    match close {
+        Some(c) => content.retain(|&k| atoms[k].bbox.x1 <= atoms[c].bbox.x0 + 0.5),
+        None => {
+            // An open brace takes what follows it, up to a wide gap.
+            content.sort_by(|&a, &b| atoms[a].bbox.x0.total_cmp(&atoms[b].bbox.x0));
+            let mut right = d.bbox.x1;
+            let mut keep = Vec::new();
+            for k in content {
+                if atoms[k].bbox.x0 - right > 3.0 * base {
+                    break;
+                }
+                right = right.max(atoms[k].bbox.x1);
+                keep.push(k);
+            }
+            content = keep;
+        }
+    }
+    // A tall delimiter still inside belongs to a structure not built.
+    if content.is_empty() || content.iter().any(|&k| atoms[k].node.is_none() && atoms[k].bbox.height() > 1.8 * base && (opening(atoms[k].ch()) || closing(atoms[k].ch()))) {
+        return None;
+    }
+    // Rows from the baselines of full-size characters and built structures,
+    // measured against the content's own size (small matrices in text).
+    let base = content
+        .iter()
+        .map(|&k| &atoms[k])
+        .filter(|a| a.node.is_none() && !is_big_operator(a.ch()) && !is_delimiter(a.ch()))
+        .map(|a| a.size)
+        .fold(0.0, f32::max);
+    let base = if base > 0.0 { base } else { outer };
+    let mut bases: Vec<f32> = content
+        .iter()
+        .map(|&k| &atoms[k])
+        .filter(|a| a.node.is_some() || (a.size >= 0.9 * base && !is_big_operator(a.ch())))
+        .map(|a| a.baseline)
+        .collect();
+    bases.sort_by(|a, b| a.total_cmp(b));
+    let mut rows: Vec<Vec<f32>> = Vec::new();
+    for b in bases {
+        match rows.last_mut() {
+            Some(r) if b - r[r.len() - 1] <= 0.6 * base => r.push(b),
+            _ => rows.push(vec![b]),
+        }
+    }
+    let rows: Vec<f32> = rows.iter().map(|r| r[r.len() / 2]).collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let mut consumed = content.clone();
+    consumed.push(open);
+    consumed.extend(close);
+    let mut bbox = content.iter().fold(d.bbox, |r, &k| r.union(&atoms[k].bbox));
+    if let Some(c) = close {
+        bbox = bbox.union(&atoms[c].bbox);
+    }
+    let close_ch = close.map(|c| atoms[c].ch());
+    let body = if rows.len() == 1 {
+        finish(operators(content.iter().map(|&k| atoms[k].clone()).collect()))
+    } else {
+        let mut cells_by_row: Vec<Vec<usize>> = vec![Vec::new(); rows.len()];
+        for &k in &content {
+            let r = (0..rows.len()).min_by(|&x, &y| (atoms[k].baseline - rows[x]).abs().total_cmp(&(atoms[k].baseline - rows[y]).abs())).unwrap();
+            cells_by_row[r].push(k);
+        }
+        // Columns: the horizontal gaps that cross every row.
+        let mut spans: Vec<(f32, f32)> = content.iter().map(|&k| (atoms[k].bbox.x0, atoms[k].bbox.x1)).collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut cols: Vec<(f32, f32)> = Vec::new();
+        for (x0, x1) in spans {
+            match cols.last_mut() {
+                Some(c) if x0 - c.1 <= 0.6 * base => c.1 = c.1.max(x1),
+                _ => cols.push((x0, x1)),
+            }
+        }
+        let mut cells: Vec<Vec<Vec<MathNode>>> = Vec::new();
+        let mut edges: Vec<Vec<Option<(f32, f32)>>> = vec![Vec::new(); cols.len()];
+        for row in &cells_by_row {
+            let mut cells_of_row = Vec::new();
+            for (ci, col) in cols.iter().enumerate() {
+                let cell: Vec<MAtom> = row.iter().map(|&k| &atoms[k]).filter(|a| a.bbox.cx() >= col.0 - 0.5 && a.bbox.cx() <= col.1 + 0.5).cloned().collect();
+                edges[ci].push(Rect::union_all(cell.iter().map(|a| &a.bbox)).map(|b| (b.x0, b.x1)));
+                cells_of_row.push(if cell.is_empty() { Vec::new() } else { finish(operators(cell)) });
+            }
+            cells.push(cells_of_row);
+        }
+        // Alignment of each column from where its cells start and end.
+        let brace = d.ch() == '{' && close.is_none();
+        let align: String = cols
+            .iter()
+            .zip(&edges)
+            .map(|(col, e)| {
+                let e: Vec<(f32, f32)> = e.iter().flatten().copied().collect();
+                let left = e.iter().all(|c| (c.0 - col.0).abs() < 1.0);
+                let right = e.iter().all(|c| (c.1 - col.1).abs() < 1.0);
+                match (left, right) {
+                    (true, false) => 'l',
+                    (false, true) => 'r',
+                    _ if brace => 'l',
+                    _ => 'c',
+                }
+            })
+            .collect();
+        vec![MathNode::Matrix { rows: cells, align, gap: None }]
+    };
+    // On the line of the formula around it: delimiters are centred on the
+    // maths axis, a quarter em above the baseline.
+    let axis = d.bbox.cy() + 0.25 * outer;
+    let baseline = atoms
+        .iter()
+        .enumerate()
+        .filter(|(k, a)| !consumed.contains(k) && a.node.is_none() && a.size >= 0.9 * outer && a.bbox.v_overlap(&d.bbox) > 0.0 && !is_big_operator(a.ch()))
+        .map(|(_, a)| a.baseline)
+        .min_by(|a, b| (a - axis).abs().total_cmp(&(b - axis).abs()))
+        .unwrap_or(axis);
+    let node = MathNode::Delim { open: Some(d.ch()), close: close_ch, body };
+    Some((consumed, MAtom { text: String::new(), bbox, baseline, size: outer, upright: true, bold: false, node: Some(node) }))
 }
 
 fn main_baseline(atoms: &[MAtom]) -> Option<f32> {
@@ -366,6 +642,9 @@ pub struct DisplayEquation {
     pub nodes: Vec<MathNode>,
     pub baseline: f32,
     pub size: f32,
+    /// Where the first relation symbol (=, <, ≤ …) of the main line starts:
+    /// lines of an aligned block share it.
+    pub align_x: Option<f32>,
 }
 
 fn glyph_is_math(raw: &RawPage, g: &Glyph) -> bool {
@@ -390,9 +669,8 @@ pub fn atom_of(raw: &RawPage, g: &Glyph) -> MAtom {
     }
 }
 
-/// Structures the geometric parser cannot express (matrices, case
-/// distinctions): a tall delimiter enclosing several rows of base-size text
-/// that are not explained by fraction bars.
+/// Structures the parser could not build: a tall delimiter still enclosing
+/// several rows of base-size text that are not explained by fraction bars.
 fn is_complex(atoms: &[MAtom], bars: &[Rect]) -> bool {
     let base = atoms
         .iter()
@@ -536,13 +814,30 @@ pub fn extract_display_equations(raw: &mut RawPage) -> (Vec<DisplayEquation>, Ve
         }
         let atoms: Vec<MAtom> = gs.iter().flat_map(|&k| groups[k].iter()).map(|&i| atom_of(raw, &raw.glyphs[i])).collect();
         let bar_rects: Vec<Rect> = members.iter().filter(|&&k| k >= m).map(|&k| raw.rules[bars[k - m]].bbox).collect();
-        if is_complex(&atoms, &bar_rects) {
+        let size = atoms.iter().map(|a| a.size).fold(0.0, f32::max);
+        let baseline = main_baseline(&atoms).unwrap_or(bbox.y1);
+        let atoms = structure(atoms, &bar_rects);
+        if is_complex(&atoms, &[]) {
             complex.push(bbox);
             continue;
         }
-        let size = atoms.iter().map(|a| a.size).fold(0.0, f32::max);
-        let baseline = main_baseline(&atoms).unwrap_or(bbox.y1);
-        let nodes = parse(atoms, &bar_rects);
+        // Lines of an aligned block close enough to touch (through their
+        // scripts) come apart here, each its own equation.
+        let lines = split_lines(atoms, size);
+        let single = lines.len() == 1;
+        for line in lines {
+            let (line_box, line_base) = if single {
+                (bbox, baseline)
+            } else {
+                (Rect::union_all(line.iter().map(|a| &a.bbox)).unwrap(), main_baseline(&line).unwrap_or(baseline))
+            };
+            let align_x = line
+                .iter()
+                .filter(|a| a.node.is_none() && is_relation(a.ch()) && (a.baseline - line_base).abs() < 0.2 * size && a.size >= 0.9 * size)
+                .map(|a| a.bbox.x0)
+                .fold(None, |m: Option<f32>, x| Some(m.map_or(x, |m| m.min(x))));
+            out.push(DisplayEquation { bbox: line_box, nodes: finish(line), baseline: line_base, size, align_x });
+        }
         for &k in &gs {
             for &i in &groups[k] {
                 remove_glyph[i] = true;
@@ -551,7 +846,6 @@ pub fn extract_display_equations(raw: &mut RawPage) -> (Vec<DisplayEquation>, Ve
         for &k in members.iter().filter(|&&k| k >= m) {
             remove_rule[bars[k - m]] = true;
         }
-        out.push(DisplayEquation { bbox, nodes, baseline, size });
     }
     let mut i = 0;
     raw.glyphs.retain(|_| {
@@ -566,7 +860,123 @@ pub fn extract_display_equations(raw: &mut RawPage) -> (Vec<DisplayEquation>, Ve
         keep
     });
     out.sort_by(|a, b| a.bbox.y0.total_cmp(&b.bbox.y0));
-    (out, complex)
+    (aligned_blocks(same_line(out)), complex)
+}
+
+/// Splits built atoms into lines: full-size characters and structures on
+/// baselines more than a line apart, every other atom (scripts) going to the
+/// nearest line.
+fn split_lines(atoms: Vec<MAtom>, size: f32) -> Vec<Vec<MAtom>> {
+    let mut bases: Vec<f32> = atoms.iter().filter(|a| a.node.is_some() || (a.size >= 0.9 * size && !is_big_operator(a.ch()))).map(|a| a.baseline).collect();
+    bases.sort_by(|a, b| a.total_cmp(b));
+    let mut lines: Vec<Vec<f32>> = Vec::new();
+    for b in bases {
+        match lines.last_mut() {
+            Some(l) if b - l[l.len() - 1] <= 1.0 * size => l.push(b),
+            _ => lines.push(vec![b]),
+        }
+    }
+    if lines.len() < 2 {
+        return vec![atoms];
+    }
+    let lines: Vec<f32> = lines.iter().map(|l| l[l.len() / 2]).collect();
+    let mut out: Vec<Vec<MAtom>> = vec![Vec::new(); lines.len()];
+    for a in atoms {
+        let k = (0..lines.len()).min_by(|&x, &y| (a.baseline - lines[x]).abs().total_cmp(&(a.baseline - lines[y]).abs())).unwrap();
+        out[k].push(a);
+    }
+    out.retain(|l| !l.is_empty());
+    out
+}
+
+/// Joins equations set side by side on one display line (`A = …, \qquad
+/// f(x) = …`) into one, with em spaces for the gap between them.
+fn same_line(eqs: Vec<DisplayEquation>) -> Vec<DisplayEquation> {
+    let mut out: Vec<DisplayEquation> = Vec::new();
+    let mut eqs = eqs;
+    eqs.sort_by(|a, b| a.bbox.y0.total_cmp(&b.bbox.y0).then(a.bbox.x0.total_cmp(&b.bbox.x0)));
+    'next: for e in eqs {
+        for o in out.iter_mut() {
+            let level = e.bbox.v_overlap(&o.bbox) > 0.5 * e.bbox.height().min(o.bbox.height()) && (e.baseline - o.baseline).abs() < 0.3 * e.size.max(o.size);
+            if !level || e.bbox.h_overlap(&o.bbox) > 0.0 {
+                continue;
+            }
+            let (left, right) = if e.bbox.x0 >= o.bbox.x1 { (o.clone(), e.clone()) } else { (e.clone(), o.clone()) };
+            let gap = right.bbox.x0 - left.bbox.x1;
+            let size = left.size.max(right.size);
+            let quads = (gap / size).round().clamp(1.0, 4.0) as usize;
+            let mut nodes = left.nodes;
+            nodes.push(MathNode::Run { text: "\u{2003}".repeat(quads), upright: true, bold: false, size });
+            nodes.extend(right.nodes);
+            *o = DisplayEquation { bbox: left.bbox.union(&right.bbox), nodes, baseline: left.baseline, size, align_x: left.align_x.or(right.align_x) };
+            continue 'next;
+        }
+        out.push(e);
+    }
+    out.sort_by(|a, b| a.bbox.y0.total_cmp(&b.bbox.y0));
+    out
+}
+
+/// Consecutive display lines whose relation symbols stand one under the
+/// other (an `align` block) become one equation: a two-column array, the
+/// left sides set flush right and the rest flush left from the relation.
+fn aligned_blocks(eqs: Vec<DisplayEquation>) -> Vec<DisplayEquation> {
+    let mut groups: Vec<Vec<DisplayEquation>> = Vec::new();
+    for e in eqs {
+        let joins = groups.last().and_then(|g| g.last()).is_some_and(|p| {
+            let size = p.size.max(e.size);
+            let gap = e.bbox.y0 - p.bbox.y1;
+            matches!((p.align_x, e.align_x), (Some(a), Some(b)) if (a - b).abs() < 0.15 * size)
+                && (p.size - e.size).abs() < 0.15 * size
+                && gap > -0.3 * size
+                && gap < 0.9 * size
+        });
+        if joins {
+            groups.last_mut().unwrap().push(e);
+        } else {
+            groups.push(vec![e]);
+        }
+    }
+    groups
+        .into_iter()
+        .map(|g| {
+            if g.len() == 1 {
+                return g.into_iter().next().unwrap();
+            }
+            let bbox = g.iter().skip(1).fold(g[0].bbox, |r, e| r.union(&e.bbox));
+            let size = g.iter().map(|e| e.size).fold(0.0, f32::max);
+            let rows: Vec<Vec<Vec<MathNode>>> = g
+                .iter()
+                .map(|e| {
+                    let (l, r) = split_at_relation(&e.nodes);
+                    vec![l, r]
+                })
+                .collect();
+            // The relation keeps its usual space on the left.
+            let nodes = vec![MathNode::Matrix { rows, align: "rl".into(), gap: Some(0.28 * size) }];
+            DisplayEquation { bbox, nodes, baseline: g[0].baseline, size, align_x: g[0].align_x }
+        })
+        .collect()
+}
+
+/// Splits a formula before its first relation symbol on the main line.
+fn split_at_relation(nodes: &[MathNode]) -> (Vec<MathNode>, Vec<MathNode>) {
+    for (i, n) in nodes.iter().enumerate() {
+        if let MathNode::Run { text, upright, bold, size } = n {
+            if let Some(pos) = text.find(is_relation) {
+                let mut left = nodes[..i].to_vec();
+                let mut right = Vec::new();
+                let (a, b) = text.split_at(pos);
+                if !a.is_empty() {
+                    left.push(MathNode::Run { text: a.into(), upright: *upright, bold: *bold, size: *size });
+                }
+                right.push(MathNode::Run { text: b.into(), upright: *upright, bold: *bold, size: *size });
+                right.extend_from_slice(&nodes[i + 1..]);
+                return (left, right);
+            }
+        }
+    }
+    (nodes.to_vec(), Vec::new())
 }
 
 /// Sets every run to the equation's base size (Office Math scales scripts itself).
@@ -602,7 +1012,71 @@ pub fn normalize_sizes(nodes: &mut [MathNode], size: f32) {
                 }
                 normalize_sizes(body, size);
             }
+            MathNode::Delim { body, .. } => normalize_sizes(body, size),
+            MathNode::Matrix { rows, .. } => {
+                for c in rows.iter_mut().flatten() {
+                    normalize_sizes(c, size);
+                }
+            }
         }
+    }
+}
+
+/// What a display equation was rebuilt as, for the structure view:
+/// "Equation", "Equation with a matrix", "Equation, 3 aligned lines" …
+pub fn describe(nodes: &[MathNode]) -> String {
+    fn find(nodes: &[MathNode], found: &mut Vec<&'static str>) {
+        for n in nodes {
+            match n {
+                MathNode::Delim { close: None, body, .. } if matches!(body.first(), Some(MathNode::Matrix { .. })) => {
+                    found.push("a case distinction");
+                    if let Some(MathNode::Matrix { rows, .. }) = body.first() {
+                        rows.iter().flatten().for_each(|c| find(c, found));
+                    }
+                }
+                MathNode::Delim { body, .. } if matches!(body.first(), Some(MathNode::Matrix { .. })) => {
+                    found.push("a matrix");
+                    if let Some(MathNode::Matrix { rows, .. }) = body.first() {
+                        rows.iter().flatten().for_each(|c| find(c, found));
+                    }
+                }
+                MathNode::Delim { body, .. } => find(body, found),
+                MathNode::Matrix { rows, .. } => rows.iter().flatten().for_each(|c| find(c, found)),
+                MathNode::Frac { num, den } => {
+                    find(num, found);
+                    find(den, found);
+                }
+                MathNode::Script { base, sub, sup } => {
+                    find(base, found);
+                    sub.iter().chain(sup.iter()).for_each(|v| find(v, found));
+                }
+                MathNode::Radical { degree, body } => {
+                    degree.iter().for_each(|v| find(v, found));
+                    find(body, found);
+                }
+                MathNode::Nary { sub, sup, body, .. } => {
+                    sub.iter().chain(sup.iter()).for_each(|v| find(v, found));
+                    find(body, found);
+                }
+                MathNode::Run { .. } => {}
+            }
+        }
+    }
+    let mut found = Vec::new();
+    let (head, inner): (String, &[MathNode]) = match nodes {
+        [MathNode::Matrix { rows, align, .. }] if align == "rl" => (format!("Equation, {} aligned lines", rows.len()), &[]),
+        _ => ("Equation".into(), nodes),
+    };
+    if let [MathNode::Matrix { rows, .. }] = nodes {
+        rows.iter().flatten().for_each(|c| find(c, &mut found));
+    } else {
+        find(inner, &mut found);
+    }
+    found.dedup();
+    match found.as_slice() {
+        [] => head,
+        [one] => format!("{head} with {one}"),
+        many => format!("{head} with {} and {}", many[..many.len() - 1].join(", "), many[many.len() - 1]),
     }
 }
 
@@ -656,6 +1130,91 @@ mod tests {
         let nodes = parse(atoms, &[]);
         assert_eq!(MathNode::plain(&nodes), "∑_k^nk=n");
         assert!(matches!(&nodes[0], MathNode::Nary { body, .. } if MathNode::plain(body) == "k"));
+    }
+
+    fn tall(c: &str, x: f32, y0: f32, y1: f32) -> MAtom {
+        let mut a = at(c, x, y1 - 0.25 * (y1 - y0), 10.0);
+        a.bbox = Rect::new(x, y0, x + 6.0, y1);
+        a
+    }
+
+    #[test]
+    fn matrices_and_cases() {
+        // A = (1 2; 3 4), rows at baselines 95 and 109 around the axis at 102.
+        let atoms = vec![
+            at("A", 0.0, 102.0, 10.0),
+            at("=", 8.0, 102.0, 10.0),
+            tall("(", 16.0, 86.0, 112.0),
+            at("1", 23.0, 95.0, 10.0),
+            at("2", 37.0, 95.0, 10.0),
+            at("3", 23.0, 109.0, 10.0),
+            at("4", 37.0, 109.0, 10.0),
+            tall(")", 43.0, 86.0, 112.0),
+        ];
+        let nodes = parse(atoms, &[]);
+        assert_eq!(MathNode::plain(&nodes), "A=(1&2;3&4)");
+        assert!(matches!(nodes.last(), Some(MathNode::Delim { body, .. }) if matches!(&body[0], MathNode::Matrix { align, .. } if align == "cc")));
+
+        // f = {x² x≥0; −x x<0}: an open brace, the columns set flush left.
+        let atoms = vec![
+            at("f", 0.0, 102.0, 10.0),
+            at("=", 8.0, 102.0, 10.0),
+            tall("{", 16.0, 86.0, 112.0),
+            at("x", 23.0, 95.0, 10.0),
+            at("2", 28.0, 92.0, 7.0),
+            at("x", 45.0, 95.0, 10.0),
+            at("≥", 51.0, 95.0, 10.0),
+            at("0", 57.0, 95.0, 10.0),
+            at("−", 23.0, 109.0, 10.0),
+            at("x", 29.0, 109.0, 10.0),
+            at("x", 45.0, 109.0, 10.0),
+            at("<", 51.0, 109.0, 10.0),
+            at("0", 57.0, 109.0, 10.0),
+        ];
+        let nodes = parse(atoms, &[]);
+        assert_eq!(MathNode::plain(&nodes), "f={x^2&x≥0;−x&x<0");
+        assert!(matches!(nodes.last(), Some(MathNode::Delim { close: None, body, .. }) if matches!(&body[0], MathNode::Matrix { align, .. } if align == "ll")));
+        assert_eq!(describe(&nodes), "Equation with a case distinction");
+
+        // A large parenthesis drawn in two pieces is one delimiter.
+        let atoms = vec![
+            tall("(", 0.0, 80.0, 96.0),
+            tall("(", 0.0, 96.0, 112.0),
+            at("a", 7.0, 89.0, 10.0),
+            at("b", 7.0, 103.0, 10.0),
+            tall(")", 14.0, 80.0, 96.0),
+            tall(")", 14.0, 96.0, 112.0),
+        ];
+        assert_eq!(MathNode::plain(&parse(atoms, &[])), "(a;b)");
+    }
+
+    #[test]
+    fn aligned_lines_become_one_array() {
+        // Two lines touching through a superscript are split again.
+        let atoms = vec![
+            at("y", 0.0, 100.0, 10.0),
+            at("=", 8.0, 100.0, 10.0),
+            at("a", 16.0, 100.0, 10.0),
+            at("=", 8.0, 115.0, 10.0),
+            at("b", 16.0, 115.0, 10.0),
+            at("2", 21.0, 111.5, 7.0),
+        ];
+        let lines = split_lines(atoms, 10.0);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(MathNode::plain(&finish(lines[1].clone())), "=b^2");
+        let eq = |line: &[MAtom], x: f32| DisplayEquation {
+            bbox: Rect::union_all(line.iter().map(|a| &a.bbox)).unwrap(),
+            nodes: finish(line.to_vec()),
+            baseline: line[0].baseline,
+            size: 10.0,
+            align_x: Some(x),
+        };
+        let eqs = aligned_blocks(vec![eq(&lines[0], 8.0), eq(&lines[1], 8.0)]);
+        assert_eq!(eqs.len(), 1);
+        assert_eq!(MathNode::plain(&eqs[0].nodes), "y&=a;&=b^2");
+        assert_eq!(describe(&eqs[0].nodes), "Equation, 2 aligned lines");
+        // Relations at different places stay separate equations.
+        assert_eq!(aligned_blocks(vec![eq(&lines[0], 8.0), eq(&lines[1], 20.0)]).len(), 2);
     }
 
     #[test]

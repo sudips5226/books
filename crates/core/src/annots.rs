@@ -102,6 +102,200 @@ fn clean(s: Option<String>) -> String {
     s.unwrap_or_default().replace('\r', "\n").trim_matches(|c: char| c == '\0' || c.is_whitespace()).to_string()
 }
 
+/// What the PDF file says about an annotation that PDFium does not report
+/// safely: its colours and, for free text, its text style and frame.
+#[derive(Clone, Debug, Default)]
+pub struct AnnotDetail {
+    pub subtype: String,
+    /// /C: the mark's colour (the background of a free-text box).
+    pub color: Option<Rgb>,
+    /// /IC: the interior (background) colour.
+    pub interior: Option<Rgb>,
+    /// Text style of a free-text box from /DS and /DA.
+    pub font: Option<String>,
+    pub size: Option<f32>,
+    pub text_color: Option<Rgb>,
+    pub bold: bool,
+    pub italic: bool,
+    /// Border colour from /DA (`RG`) and width from /BS or /Border.
+    pub border_color: Option<Rgb>,
+    pub border_width: Option<f32>,
+    /// /Q or `text-align`: 0 left, 1 centre, 2 right.
+    pub align: u8,
+    /// A callout (with a leader line) or another intent not drawn as a plain box.
+    pub callout: bool,
+}
+
+/// The annotations of every page in the order of its /Annots array (the
+/// order PDFium lists them in).
+pub fn read_details(path: &std::path::Path, password: Option<&str>) -> Option<Vec<Vec<AnnotDetail>>> {
+    use lopdf::{Document, Object};
+    let bytes = std::fs::read(path).ok()?;
+    let doc = match password {
+        Some(p) => Document::load_mem_with_options(&bytes, lopdf::LoadOptions::with_password(p)).ok()?,
+        None => Document::load_mem(&bytes).ok()?,
+    };
+    let deref = |o: &'_ Object| -> Option<Object> {
+        match o {
+            Object::Reference(id) => doc.get_object(*id).ok().cloned(),
+            o => Some(o.clone()),
+        }
+    };
+    let color = |o: Option<Object>| -> Option<Rgb> {
+        let a = o?.as_array().ok()?.iter().filter_map(|v| v.as_float().ok().or_else(|| v.as_i64().ok().map(|i| i as f32))).collect::<Vec<f32>>();
+        let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        match a.as_slice() {
+            [g] => Some(Rgb(c(*g), c(*g), c(*g))),
+            [r, g, b] => Some(Rgb(c(*r), c(*g), c(*b))),
+            [cy, m, y, k] => Some(Rgb(c((1.0 - cy) * (1.0 - k)), c((1.0 - m) * (1.0 - k)), c((1.0 - y) * (1.0 - k)))),
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    for (_, page_id) in doc.get_pages() {
+        let mut list = Vec::new();
+        let annots = doc.get_dictionary(page_id).ok().and_then(|p| p.get(b"Annots").ok()).and_then(&deref);
+        for a in annots.as_ref().and_then(|a| a.as_array().ok()).into_iter().flatten() {
+            let Some(Object::Dictionary(d)) = deref(a) else {
+                list.push(AnnotDetail::default());
+                continue;
+            };
+            let get = |k: &[u8]| d.get(k).ok().and_then(&deref);
+            let text = |k: &[u8]| get(k).and_then(|o| o.as_str().ok().map(pdf_text));
+            let mut det = AnnotDetail {
+                subtype: get(b"Subtype").and_then(|o| o.as_name().ok().map(|n| String::from_utf8_lossy(n).into_owned())).unwrap_or_default(),
+                color: color(get(b"C")),
+                interior: color(get(b"IC")),
+                ..Default::default()
+            };
+            if det.subtype == "FreeText" {
+                if let Some(da) = text(b"DA") {
+                    default_appearance(&da, &mut det);
+                }
+                if let Some(ds) = text(b"DS") {
+                    default_style(&ds, &mut det);
+                }
+                det.align = get(b"Q").and_then(|o| o.as_i64().ok()).map(|q| q.clamp(0, 2) as u8).unwrap_or(det.align);
+                let bs = get(b"BS").and_then(|o| o.as_dict().ok().and_then(|b| b.get(b"W").ok().and_then(|w| w.as_float().ok().or_else(|| w.as_i64().ok().map(|i| i as f32)))));
+                let border = get(b"Border").and_then(|o| o.as_array().ok().and_then(|a| a.get(2).and_then(|w| w.as_float().ok().or_else(|| w.as_i64().ok().map(|i| i as f32)))));
+                det.border_width = bs.or(border);
+                let intent = get(b"IT").and_then(|o| o.as_name().ok().map(|n| n.to_vec()));
+                det.callout = get(b"CL").is_some() || intent.as_deref() == Some(b"FreeTextCallout".as_slice());
+            }
+            list.push(det);
+        }
+        out.push(list);
+    }
+    Some(out)
+}
+
+/// A PDF text string (UTF-16 with a byte order mark, or PDFDocEncoding read as Latin-1).
+fn pdf_text(b: &[u8]) -> String {
+    if b.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = b[2..].as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        b.iter().map(|&c| c as char).collect()
+    }
+}
+
+/// Reads `/Helv 12 Tf 0 0 1 rg 1 0 0 RG` (a default appearance string).
+fn default_appearance(da: &str, det: &mut AnnotDetail) {
+    let toks: Vec<&str> = da.split_whitespace().collect();
+    let num = |t: &str| t.parse::<f32>().ok();
+    let rgb = |v: &[f32]| {
+        let c = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        match v {
+            [g] => Some(Rgb(c(*g), c(*g), c(*g))),
+            [r, g, b] => Some(Rgb(c(*r), c(*g), c(*b))),
+            [cy, m, y, k] => Some(Rgb(c((1.0 - cy) * (1.0 - k)), c((1.0 - m) * (1.0 - k)), c((1.0 - y) * (1.0 - k)))),
+            _ => None,
+        }
+    };
+    for (i, t) in toks.iter().enumerate() {
+        let args = |n: usize| -> Option<Vec<f32>> { (i >= n).then(|| toks[i - n..i].iter().filter_map(|t| num(t)).collect::<Vec<f32>>()).filter(|v| v.len() == n) };
+        match *t {
+            "Tf" if i >= 2 => {
+                det.size = num(toks[i - 1]).filter(|s| *s > 0.0).or(det.size);
+                det.font = Some(toks[i - 2].trim_start_matches('/').to_string());
+            }
+            "rg" => det.text_color = args(3).and_then(|v| rgb(&v)).or(det.text_color),
+            "g" => det.text_color = args(1).and_then(|v| rgb(&v)).or(det.text_color),
+            "k" => det.text_color = args(4).and_then(|v| rgb(&v)).or(det.text_color),
+            "RG" => det.border_color = args(3).and_then(|v| rgb(&v)).or(det.border_color),
+            "G" => det.border_color = args(1).and_then(|v| rgb(&v)).or(det.border_color),
+            _ => {}
+        }
+    }
+}
+
+/// Reads a default style string (CSS): `font: italic bold 12pt Helvetica;
+/// text-align:left; color:#1F3A93`.
+fn default_style(ds: &str, det: &mut AnnotDetail) {
+    for decl in ds.split(';') {
+        let Some((k, v)) = decl.split_once(':') else { continue };
+        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+        let size = |t: &str| t.strip_suffix("pt").or_else(|| t.strip_suffix("px")).unwrap_or(t).parse::<f32>().ok().filter(|s| *s > 0.0);
+        match k.as_str() {
+            "font" => {
+                // Style and weight words, then the size, then the family.
+                let mut words = v.split_whitespace().peekable();
+                while let Some(w) = words.peek() {
+                    match w.to_ascii_lowercase().as_str() {
+                        "italic" | "oblique" => det.italic = true,
+                        "bold" => det.bold = true,
+                        "normal" => {}
+                        _ => break,
+                    }
+                    words.next();
+                }
+                if let Some(s) = words.peek().and_then(|w| size(w)) {
+                    det.size = Some(s);
+                    words.next();
+                }
+                let family: Vec<&str> = words.collect();
+                if !family.is_empty() {
+                    det.font = Some(family.join(" ").split(',').next().unwrap_or("").trim_matches(['\'', '"']).to_string());
+                }
+            }
+            "font-size" => det.size = size(v).or(det.size),
+            "font-family" => det.font = Some(v.split(',').next().unwrap_or("").trim_matches(['\'', '"', ' ']).to_string()),
+            "font-weight" => det.bold = v.eq_ignore_ascii_case("bold") || v.parse::<u32>().is_ok_and(|w| w >= 600),
+            "font-style" => det.italic = v.eq_ignore_ascii_case("italic") || v.eq_ignore_ascii_case("oblique"),
+            "color" => det.text_color = parse_hex(v).or(det.text_color),
+            "text-align" => {
+                det.align = match v.to_ascii_lowercase().as_str() {
+                    "center" => 1,
+                    "right" => 2,
+                    _ => 0,
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_hex(v: &str) -> Option<Rgb> {
+    let h = v.trim().strip_prefix('#')?;
+    let n = u32::from_str_radix(h, 16).ok()?;
+    match h.len() {
+        6 => Some(Rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)),
+        3 => Some(Rgb(((n >> 8) & 15) as u8 * 17, ((n >> 4) & 15) as u8 * 17, (n & 15) as u8 * 17)),
+        _ => None,
+    }
+}
+
+/// The Word font for an annotation's font name (`Helv`, `TiRo`, `Cour` are
+/// the AcroForm abbreviations).
+fn annotation_font(name: Option<&str>) -> String {
+    match name.unwrap_or("Helvetica") {
+        "Helv" | "" => "Arial".into(),
+        "TiRo" => "Times New Roman".into(),
+        "Cour" => "Courier New".into(),
+        n => crate::fonts::analyse_font_name(n).family,
+    }
+}
+
 /// What the page's annotations contributed: rectangles to draw as overlays.
 pub struct AnnotationResult {
     /// Graphic annotations (ink, shapes, stamps …) to rasterise as overlays.
@@ -111,10 +305,20 @@ pub struct AnnotationResult {
 /// Reads review annotations and form fields of a page into `raw`:
 /// comments, markup formatting on the glyphs, form controls (as placeholder
 /// glyphs) and the areas of graphic annotations.
-pub fn extract_annotations(page: &PdfPage, tf: &PageTransform, raw: &mut RawPage) -> AnnotationResult {
+pub fn extract_annotations(page: &PdfPage, tf: &PageTransform, raw: &mut RawPage, details: Option<&[AnnotDetail]>) -> AnnotationResult {
     let mut overlays = Vec::new();
-    for annot in page.annotations().iter() {
+    for (index, annot) in page.annotations().iter().enumerate() {
         let ty = annot.annotation_type();
+        // What lopdf read for the same annotation, if it is the same kind.
+        let subtype = match ty {
+            PdfPageAnnotationType::Highlight => "Highlight",
+            PdfPageAnnotationType::Underline => "Underline",
+            PdfPageAnnotationType::Squiggly => "Squiggly",
+            PdfPageAnnotationType::Strikeout => "StrikeOut",
+            PdfPageAnnotationType::FreeText => "FreeText",
+            _ => "",
+        };
+        let detail = details.and_then(|d| d.get(index)).filter(|d| !subtype.is_empty() && d.subtype == subtype);
         if annot.is_hidden() {
             continue;
         }
@@ -138,8 +342,10 @@ pub fn extract_annotations(page: &PdfPage, tf: &PageTransform, raw: &mut RawPage
                     quads.push(bbox);
                 }
                 // Not `stroke_color()`: for annotations with appearance streams
-                // pdfium-render falls back to a page-object call that crashes PDFium.
-                let color = Rgb(255, 255, 0);
+                // pdfium-render falls back to a page-object call that crashes
+                // PDFium. The colour comes from the file (lopdf) instead.
+                let mark_color = detail.and_then(|d| d.color);
+                let color = mark_color.unwrap_or(Rgb(255, 255, 0));
                 let mut new_styles = Vec::new();
                 for (gi, g) in raw.glyphs.iter().enumerate() {
                     if quads.iter().any(|q| q.expand(0.5).contains_point(g.bbox.cx(), g.bbox.cy())) {
@@ -147,7 +353,11 @@ pub fn extract_annotations(page: &PdfPage, tf: &PageTransform, raw: &mut RawPage
                         match ty {
                             PdfPageAnnotationType::Highlight => st.highlight = Some(color),
                             PdfPageAnnotationType::Strikeout => st.strike = true,
-                            _ => st.underline = true,
+                            _ => {
+                                st.underline = true;
+                                st.underline_color = mark_color.filter(|c| *c != st.color);
+                                st.underline_wavy = ty == PdfPageAnnotationType::Squiggly;
+                            }
                         }
                         new_styles.push((gi, st));
                     }
@@ -164,8 +374,11 @@ pub fn extract_annotations(page: &PdfPage, tf: &PageTransform, raw: &mut RawPage
                     overlays.push(bbox);
                 }
             }
+            PdfPageAnnotationType::FreeText if detail.is_some_and(|d| !d.callout) && !contents.trim().is_empty() => {
+                raw.annotation_boxes.push(free_text_box(&contents, bbox, detail.unwrap()));
+            }
             _ => {
-                // Ink, shapes, stamps, free text …: drawn over the page.
+                // Ink, shapes, stamps, callouts …: drawn over the page.
                 overlays.push(bbox);
                 if ty != PdfPageAnnotationType::FreeText {
                     comment(raw, bbox);
@@ -174,6 +387,48 @@ pub fn extract_annotations(page: &PdfPage, tf: &PageTransform, raw: &mut RawPage
         }
     }
     AnnotationResult { overlays }
+}
+
+/// A free-text annotation as an editable text box with its frame.
+fn free_text_box(text: &str, bbox: Rect, d: &AnnotDetail) -> TextBox {
+    let font = annotation_font(d.font.as_deref());
+    let style = TextStyle {
+        generic: crate::fonts::generic_of(&font),
+        font,
+        size: d.size.unwrap_or(12.0).clamp(4.0, 72.0),
+        bold: d.bold,
+        italic: d.italic,
+        color: d.text_color.unwrap_or(Rgb::BLACK),
+        ..Default::default()
+    };
+    let mut inlines = Vec::new();
+    for (i, line) in text.replace("\r\n", "\n").split(['\r', '\n']).enumerate() {
+        if i > 0 {
+            inlines.push(Inline::LineBreak);
+        }
+        if !line.is_empty() {
+            inlines.push(Inline::Text { text: line.to_string(), style: style.clone(), link: None, pdf_width: 0.0, pdf_tracking: 0.0 });
+        }
+    }
+    let width = d.border_width.unwrap_or(1.0).max(0.0);
+    TextBox {
+        inlines,
+        cx: bbox.cx(),
+        cy: bbox.cy(),
+        width: bbox.width(),
+        height: bbox.height(),
+        fill: d.interior.or(d.color),
+        border: (width > 0.0).then(|| (d.border_color.or(d.text_color).unwrap_or(Rgb::BLACK), width)),
+        wrap: true,
+        inset: width + 2.0,
+        align: match d.align {
+            1 => Align::Center,
+            2 => Align::Right,
+            _ => Align::Left,
+        },
+        annotation: true,
+        ..Default::default()
+    }
 }
 
 /// Adds a form field as a placeholder glyph standing where the widget is.
@@ -222,6 +477,18 @@ fn add_form_field(annot: &PdfPageAnnotation, bbox: Rect, raw: &mut RawPage) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_text_styles() {
+        let mut d = AnnotDetail::default();
+        default_appearance("/Helv 11 Tf 0 0 1 rg 1 0 0 RG", &mut d);
+        assert_eq!((d.font.as_deref(), d.size, d.text_color, d.border_color), (Some("Helv"), Some(11.0), Some(Rgb(0, 0, 255)), Some(Rgb(255, 0, 0))));
+        default_style("font: italic bold 12pt Helvetica,sans-serif;text-align:center;color:#1F3A93", &mut d);
+        assert_eq!((d.font.as_deref(), d.size, d.text_color, d.bold, d.italic, d.align), (Some("Helvetica"), Some(12.0), Some(Rgb(0x1f, 0x3a, 0x93)), true, true, 1));
+        assert_eq!(annotation_font(Some("Helv")), "Arial");
+        assert_eq!(annotation_font(Some("TiRo")), "Times New Roman");
+        assert_eq!(pdf_text(&[0xFE, 0xFF, 0, b'h', 0, b'i']), "hi");
+    }
 
     #[test]
     fn dates_and_links() {

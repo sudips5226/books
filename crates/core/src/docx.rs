@@ -128,6 +128,9 @@ struct Writer {
     no_header: std::collections::HashSet<usize>,
     no_footer: std::collections::HashSet<usize>,
     blank_refs: String,
+    /// Running-title variants: their part ids (headers, footers) and each page's variant.
+    running_ids: [Vec<String>; 2],
+    running_pages: [std::collections::HashMap<usize, usize>; 2],
     page_numbers: std::collections::HashMap<usize, (i64, bool)>,
     title_page: bool,
     first_page_number: usize,
@@ -160,6 +163,8 @@ impl Writer {
             no_header: Default::default(),
             no_footer: Default::default(),
             blank_refs: String::new(),
+            running_ids: Default::default(),
+            running_pages: Default::default(),
             page_numbers: Default::default(),
             title_page: false,
             first_page_number: 1,
@@ -247,7 +252,15 @@ impl Writer {
             let _ = write!(r, r#"<w:sz w:val="{hp}"/><w:szCs w:val="{hp}"/>"#);
         }
         if st.underline {
-            r.push_str(r#"<w:u w:val="single"/>"#);
+            let val = if st.underline_wavy { "wave" } else { "single" };
+            match st.underline_color {
+                Some(c) => {
+                    let _ = write!(r, r#"<w:u w:val="{val}" w:color="{}"/>"#, c.hex());
+                }
+                None => {
+                    let _ = write!(r, r#"<w:u w:val="{val}"/>"#);
+                }
+            }
         }
         if let Some(h) = st.highlight {
             let _ = write!(r, r#"<w:shd w:val="clear" w:color="auto" w:fill="{}"/>"#, h.hex());
@@ -359,6 +372,45 @@ impl Writer {
                     s.push_str("</m:sup><m:e>");
                     Self::math_nodes(s, body);
                     s.push_str("</m:e></m:nary>");
+                }
+                MathNode::Delim { open, close, body } => {
+                    let side = |c: &Option<char>| c.map(|c| esc(&c.to_string())).unwrap_or_default();
+                    let _ = write!(s, r#"<m:d><m:dPr><m:begChr m:val="{}"/><m:endChr m:val="{}"/></m:dPr><m:e>"#, side(open), side(close));
+                    Self::math_nodes(s, body);
+                    s.push_str("</m:e></m:d>");
+                }
+                MathNode::Matrix { rows, align, gap } => {
+                    s.push_str("<m:m><m:mPr>");
+                    if let Some(g) = gap {
+                        // Rule 3: exactly cGp twentieths of a point.
+                        let _ = write!(s, r#"<m:cGpRule m:val="3"/><m:cGp m:val="{}"/>"#, (g * 20.0).round().max(0.0) as i64);
+                    }
+                    s.push_str("<m:mcs>");
+                    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+                    for k in 0..cols {
+                        let jc = match align.as_bytes().get(k) {
+                            Some(b'l') => "left",
+                            Some(b'r') => "right",
+                            _ => "center",
+                        };
+                        let _ = write!(s, r#"<m:mc><m:mcPr><m:count m:val="1"/><m:mcJc m:val="{jc}"/></m:mcPr></m:mc>"#);
+                    }
+                    s.push_str("</m:mcs></m:mPr>");
+                    for r in rows {
+                        s.push_str("<m:mr>");
+                        for k in 0..cols {
+                            match r.get(k) {
+                                Some(c) if !c.is_empty() => {
+                                    s.push_str("<m:e>");
+                                    Self::math_nodes(s, c);
+                                    s.push_str("</m:e>");
+                                }
+                                _ => s.push_str("<m:e/>"),
+                            }
+                        }
+                        s.push_str("</m:mr>");
+                    }
+                    s.push_str("</m:m>");
                 }
             }
         }
@@ -505,11 +557,16 @@ impl Writer {
                 inl @ (Inline::Tab | Inline::LineBreak | Inline::SoftBreak(_)) => self.break_inline(out, inl, &last_style),
                 Inline::Field { kind, text, style } => {
                     let instr = match kind {
-                        FieldKind::PageNumber => " PAGE ",
-                        FieldKind::PageCount => " NUMPAGES ",
+                        FieldKind::PageNumber => " PAGE ".to_string(),
+                        FieldKind::PageCount => " NUMPAGES ".into(),
+                        FieldKind::StyleRef { level, upper } => format!(" STYLEREF \"heading {level}\"{} ", if *upper { r" \* Upper" } else { "" }),
                     };
-                    let rpr = self.run_props(style);
-                    let _ = write!(out, r#"<w:fldSimple w:instr="{instr}"><w:r>{rpr}<w:t xml:space="preserve">{}</w:t></w:r></w:fldSimple>"#, esc(text));
+                    let mut rpr = self.run_props(style);
+                    if matches!(kind, FieldKind::StyleRef { upper: true, .. }) {
+                        // Capitals also where the switch is ignored (LibreOffice).
+                        rpr = with_caps(&rpr);
+                    }
+                    let _ = write!(out, r#"<w:fldSimple w:instr="{}"><w:r>{rpr}<w:t xml:space="preserve">{}</w:t></w:r></w:fldSimple>"#, esc(&instr), esc(text));
                     last_style = Some(style.clone());
                 }
                 Inline::FootnoteRef(id) => {
@@ -810,9 +867,17 @@ impl Writer {
         self.next_drawing += 1;
         let (w, h) = (tb.width.max(1.0), tb.height.max(1.0));
         let (cx, cy) = (emu(w), emu(h));
-        let mut content = String::from(
-            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr>"#,
-        );
+        let jc = if !tb.wrap {
+            "center"
+        } else {
+            match tb.align {
+                Align::Center => "center",
+                Align::Right => "right",
+                Align::Justify => "both",
+                _ => "left",
+            }
+        };
+        let mut content = format!(r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="{jc}"/></w:pPr>"#);
         let normal = self.styles.get("Normal").cloned();
         let saved = std::mem::replace(&mut self.base, normal);
         self.inlines(&mut content, &tb.inlines);
@@ -832,11 +897,22 @@ impl Writer {
             ("horz", (r * 60000.0).round() as i64, w, h, cx, cy)
         };
         format!(
-            r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{rh}" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>{x}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="{vrel}"><wp:posOffset>{y}</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{id}" name="Text Box {id}"/><wp:cNvGraphicFramePr/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm rot="{rot}"><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></wps:spPr><wps:txbx><w:txbxContent>{content}</w:txbxContent></wps:txbx><wps:bodyPr rot="0" vert="{vert}" wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="ctr" anchorCtr="0"><a:noAutofit/></wps:bodyPr></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice></mc:AlternateContent></w:r>"#,
+            r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{rh}" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>{x}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="{vrel}"><wp:posOffset>{y}</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{id}" name="Text Box {id}"/><wp:cNvGraphicFramePr/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm rot="{rot}"><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{fill}{line}</wps:spPr><wps:txbx><w:txbxContent>{content}</w:txbxContent></wps:txbx><wps:bodyPr rot="0" vert="{vert}" wrap="{wrap}" lIns="{ins}" tIns="{ins}" rIns="{ins}" bIns="{ins}" anchor="{anchor}" anchorCtr="0"><a:noAutofit/></wps:bodyPr></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice></mc:AlternateContent></w:r>"#,
             rh = 251660000 + id,
             x = emu(tb.cx - w / 2.0),
             y = emu(dy.map(|d| d + (tb.height.max(tb.width) - h) / 2.0).unwrap_or(tb.cy - h / 2.0)),
             vrel = if dy.is_some() { "paragraph" } else { "page" },
+            fill = match tb.fill {
+                Some(c) => format!(r#"<a:solidFill><a:srgbClr val="{}"/></a:solidFill>"#, c.hex()),
+                None => "<a:noFill/>".into(),
+            },
+            line = match tb.border {
+                Some((c, w)) => format!(r#"<a:ln w="{}"><a:solidFill><a:srgbClr val="{}"/></a:solidFill></a:ln>"#, emu(w), c.hex()),
+                None => "<a:ln><a:noFill/></a:ln>".into(),
+            },
+            wrap = if tb.wrap { "square" } else { "none" },
+            ins = emu(tb.inset),
+            anchor = if tb.wrap { "t" } else { "ctr" },
         )
     }
 
@@ -1063,6 +1139,21 @@ impl Writer {
                 }
                 out.push_str(r);
                 out.push_str("/>");
+            }
+            refs = out;
+        }
+        // A page with its own running title uses its own header/footer.
+        if let Some(p) = g.page {
+            let mut out = String::new();
+            for r in refs.split("/>").filter(|r| !r.is_empty()) {
+                let k = if r.starts_with("<w:headerReference") { 0 } else { 1 };
+                if let Some(&v) = self.running_pages[k].get(&p) {
+                    let ty = r.split("w:type=\"").nth(1).and_then(|t| t.split('"').next()).unwrap_or("default");
+                    let _ = write!(out, r#"<w:{}Reference w:type="{ty}" r:id="{}"/>"#, if k == 0 { "header" } else { "footer" }, self.running_ids[k][v]);
+                } else {
+                    out.push_str(r);
+                    out.push_str("/>");
+                }
             }
             refs = out;
         }
@@ -1305,6 +1396,8 @@ fn num_fmt(f: NumFormat) -> &'static str {
         NumFormat::UpperLetter => "upperLetter",
         NumFormat::LowerRoman => "lowerRoman",
         NumFormat::UpperRoman => "upperRoman",
+        NumFormat::Hebrew => "hebrew1",
+        NumFormat::ArabicAlpha => "arabicAlpha",
     }
 }
 
@@ -1435,6 +1528,19 @@ fn core_xml(meta: &DocMeta) -> String {
 const APP_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><Application>pdf2word</Application></Properties>"#;
 
+/// Adds all capitals to run properties, in its place in the schema's order.
+fn with_caps(rpr: &str) -> String {
+    if rpr.is_empty() {
+        return "<w:rPr><w:caps/></w:rPr>".into();
+    }
+    let at = ["<w:smallCaps", "<w:strike", "<w:dstrike", "<w:color", "<w:spacing", "<w:w ", "<w:position", "<w:sz", "<w:u ", "<w:shd", "<w:vertAlign", "</w:rPr>"]
+        .iter()
+        .filter_map(|t| rpr.find(t))
+        .min()
+        .unwrap_or(rpr.len());
+    format!("{}<w:caps/>{}", &rpr[..at], &rpr[at..])
+}
+
 /// Serialises the analysed pages to a DOCX package.
 pub fn write_docx<W: Write + Seek>(out: W, pages: &[PageLayout], meta: &DocMeta, mode: LayoutMode) -> anyhow::Result<()> {
     let mut w = Writer::new(mode);
@@ -1508,6 +1614,22 @@ pub fn write_docx<W: Write + Seek>(out: W, pages: &[PageLayout], meta: &DocMeta,
             overrides.push((format!("/word/{name}"), kind));
             distance = distance.min(e.distance);
             room = room.max(e.distance + e.height + 2.0);
+        }
+        // Running titles: a part per variant (page-by-page layouts).
+        let running = if kind == "header" { &st.running_header } else { &st.running_footer };
+        if mode != LayoutMode::Continuous {
+            let k = (kind == "footer") as usize;
+            for (i, v) in running.variants.iter().enumerate() {
+                let (xml, rels) = write_part(&mut w, v);
+                let name = format!("{kind}{}.xml", 10 + i);
+                let id = w.add_rel(rel, name.clone(), false);
+                w.running_ids[k].push(id);
+                parts.push((name.clone(), xml, rels));
+                overrides.push((format!("/word/{name}"), kind));
+                distance = distance.min(v.distance);
+                room = room.max(v.distance + v.height + 2.0);
+            }
+            w.running_pages[k] = running.pages.iter().map(|(p, r)| (*p, r.variant)).collect();
         }
         if kind == "header" {
             w.header_distance = distance;

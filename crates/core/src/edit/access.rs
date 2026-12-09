@@ -61,6 +61,10 @@ pub enum Severity {
 #[derive(Clone, Debug)]
 pub struct AccessIssue {
     pub severity: Severity,
+    /// What kind of problem it is: "tagged", "marked", "title",
+    /// "display-title", "lang", "alt", "heading", "table-header",
+    /// "untagged", "tab-order" or "link-untagged".
+    pub code: &'static str,
     pub message: String,
     pub page: Option<usize>,
     /// The element it is about ([`StructElem::id`]).
@@ -129,15 +133,15 @@ pub enum AccessChange {
 }
 
 /// A structure element as walked: object, parent, depth, kids, content.
-struct Node {
-    obj: ObjectId,
-    parent: Option<usize>,
+pub(super) struct Node {
+    pub(super) obj: ObjectId,
+    pub(super) parent: Option<usize>,
     depth: usize,
-    children: Vec<usize>,
+    pub(super) children: Vec<usize>,
     /// Marked content (page, form XObject it is in, id) and annotations
     /// (page, object) it holds directly.
     mcids: Vec<(usize, Option<ObjectId>, i64)>,
-    objrs: Vec<(usize, ObjectId)>,
+    pub(super) objrs: Vec<(usize, ObjectId)>,
 }
 
 fn page_index(doc: &lopdf::Document) -> HashMap<ObjectId, usize> {
@@ -145,7 +149,7 @@ fn page_index(doc: &lopdf::Document) -> HashMap<ObjectId, usize> {
 }
 
 /// An array's items, or the object itself.
-fn as_list(doc: &lopdf::Document, o: &Object) -> Vec<Object> {
+pub(super) fn as_list(doc: &lopdf::Document, o: &Object) -> Vec<Object> {
     match deref(doc, o) {
         Object::Array(a) => a.clone(),
         _ => vec![o.clone()],
@@ -153,7 +157,7 @@ fn as_list(doc: &lopdf::Document, o: &Object) -> Vec<Object> {
 }
 
 /// The structure elements in document order.
-fn walk_tree(doc: &lopdf::Document) -> Vec<Node> {
+pub(super) fn walk_tree(doc: &lopdf::Document) -> Vec<Node> {
     let mut out = Vec::new();
     let Some(root) = tags::struct_root_id(doc) else { return out };
     let pages = page_index(doc);
@@ -250,7 +254,7 @@ fn page_content(s: &mut Session, page: usize) -> anyhow::Result<PageContent> {
     // Forms on the page holding text: their own marked content, and that around their Do.
     let mut forms: HashMap<usize, (usize, Option<usize>)> = HashMap::new();
     for (rank, f) in top.map(|ci| ci.forms.clone()).unwrap_or_default().into_iter().enumerate() {
-        if !a.runs.iter().any(|g| a.po.objs[g[0]].path.len() == 2 && a.po.objs[g[0]].path[0] == f) {
+        if !a.runs.iter().any(|g| a.po.objs[g[0]].path.len() >= 2 && a.po.objs[g[0]].path[0] == f) {
             continue;
         }
         if let Ok(ci) = s.container(&mut plan, &a.po, &[f]) {
@@ -281,6 +285,16 @@ fn page_content(s: &mut Session, page: usize) -> anyhow::Result<PageContent> {
                 let Some(&(m, art)) = states[&ci].get(cp.scan.shows[si].op) else { continue };
                 let outer = do_op.and_then(|o| states[&c].get(o)).copied().unwrap_or((None, false));
                 (m.map(|m| (cp.xobject, m)).or(outer.0.map(|m| (None, m))), art || outer.1)
+            }
+            // Deeper: the marked content around the inner form's Do in the
+            // outer form, else around the outer form's Do on the page.
+            [f, g, _, ..] => {
+                let Some(&(ci, do_op)) = forms.get(f) else { continue };
+                let cp = &plan.containers[ci];
+                let rank = a.po.containers.iter().find(|x| x.path.as_slice() == [*f]).and_then(|x| x.forms.iter().position(|y| y == g));
+                let inner = rank.and_then(|r| cp.scan.form_dos.get(r)).and_then(|o| states[&ci].get(*o)).copied().unwrap_or((None, false));
+                let outer = do_op.and_then(|o| states[&c].get(o)).copied().unwrap_or((None, false));
+                (inner.0.map(|m| (cp.xobject, m)).or(outer.0.map(|m| (None, m))), inner.1 || outer.1)
             }
             _ => continue,
         };
@@ -319,14 +333,14 @@ fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [x0, y0, x1 - x0, y1 - y0]
 }
 
-fn text_of(doc: &lopdf::Document, d: &Dictionary, key: &[u8]) -> Option<String> {
+pub(super) fn text_of(doc: &lopdf::Document, d: &Dictionary, key: &[u8]) -> Option<String> {
     match d.get(key).ok().map(|o| deref(doc, o)) {
         Some(Object::String(b, _)) => Some(decode_text(b)),
         _ => None,
     }
 }
 
-fn info_title(doc: &lopdf::Document) -> String {
+pub(super) fn info_title(doc: &lopdf::Document) -> String {
     let info = doc.trailer.get(b"Info").ok().map(|o| deref(doc, o)).and_then(|o| o.as_dict().ok());
     info.and_then(|d| text_of(doc, d, b"Title")).map(|t| t.trim().to_string()).unwrap_or_default()
 }
@@ -409,31 +423,31 @@ pub fn accessibility(input: &Path, password: Option<&str>, pdfium_path: Option<&
     }
 
     let mut issues = Vec::new();
-    let mut issue = |severity, message: String, page, elem| issues.push(AccessIssue { severity, message, page, elem });
+    let mut issue = |severity, code, message: String, page, elem| issues.push(AccessIssue { severity, code, message, page, elem });
     if !tagged {
-        issue(Severity::Error, "The document is not tagged: screen readers cannot tell headings, paragraphs, lists, tables and pictures apart, nor the order to read them in".into(), None, None);
+        issue(Severity::Error, "tagged", "The document is not tagged: screen readers cannot tell headings, paragraphs, lists, tables and pictures apart, nor the order to read them in".into(), None, None);
     } else if !marked {
-        issue(Severity::Warning, "The document does not say that it is tagged (MarkInfo)".into(), None, None);
+        issue(Severity::Warning, "marked", "The document does not say that it is tagged (MarkInfo)".into(), None, None);
     }
     if title.is_empty() {
-        issue(Severity::Error, "The document has no title".into(), None, None);
+        issue(Severity::Error, "title", "The document has no title".into(), None, None);
     } else if !display_title {
-        issue(Severity::Warning, "Viewers show the file name instead of the title".into(), None, None);
+        issue(Severity::Warning, "display-title", "Viewers show the file name instead of the title".into(), None, None);
     }
     if lang.is_empty() {
-        issue(Severity::Error, "No language is set, so screen readers may read the text with the wrong voice".into(), None, None);
+        issue(Severity::Error, "lang", "No language is set, so screen readers may read the text with the wrong voice".into(), None, None);
     }
     for e in &elements {
         if matches!(e.role.as_str(), "Figure" | "Formula") && e.alt.as_deref().unwrap_or("").trim().is_empty() && e.actual_text.as_deref().unwrap_or("").trim().is_empty() {
             let what = if e.role == "Figure" { "A picture" } else { "A formula" };
-            issue(Severity::Error, format!("{what} has no alternative text"), e.page(), Some(e.id));
+            issue(Severity::Error, "alt", format!("{what} has no alternative text"), e.page(), Some(e.id));
         }
     }
     let mut last = 1;
     for e in &elements {
         let Some(level) = e.role.strip_prefix('H').and_then(|n| n.parse::<usize>().ok()) else { continue };
         if level > last + 1 {
-            issue(Severity::Warning, format!("Heading level skipped: H{level} after H{last}"), e.page(), Some(e.id));
+            issue(Severity::Warning, "heading", format!("Heading level skipped: H{level} after H{last}"), e.page(), Some(e.id));
         }
         last = level;
     }
@@ -445,23 +459,23 @@ pub fn accessibility(input: &Path, password: Option<&str>, pdfium_path: Option<&
             stack.extend(nodes[k].children.iter().copied());
         }
         if !has_th {
-            issue(Severity::Warning, "A table has no header cells (TH)".into(), e.page(), Some(e.id));
+            issue(Severity::Warning, "table-header", "A table has no header cells (TH)".into(), e.page(), Some(e.id));
         }
     }
     let tagged_annots: HashSet<ObjectId> = nodes.iter().flat_map(|n| n.objrs.iter().map(|o| o.1)).collect();
     for (p, &page_id) in s.page_ids.iter().enumerate() {
         if untagged[p] > 0 {
-            issue(Severity::Warning, format!("{} line{} of text {} not in the tags", untagged[p], if untagged[p] == 1 { "" } else { "s" }, if untagged[p] == 1 { "is" } else { "are" }), Some(p), None);
+            issue(Severity::Warning, "untagged", format!("{} line{} of text {} not in the tags", untagged[p], if untagged[p] == 1 { "" } else { "s" }, if untagged[p] == 1 { "is" } else { "are" }), Some(p), None);
         }
         let Ok(pd) = doc.get_dictionary(page_id) else { continue };
         let annots: Vec<ObjectId> = pd.get(b"Annots").ok().map(|o| as_list(&doc, o)).unwrap_or_default().iter().filter_map(|o| o.as_reference().ok()).collect();
         let is_link = |id: &ObjectId| doc.get_dictionary(*id).ok().and_then(|d| d.get(b"Subtype").ok()).and_then(|o| o.as_name().ok()) == Some(b"Link".as_slice());
         if tagged && !annots.is_empty() && pd.get(b"Tabs").ok().and_then(|o| o.as_name().ok()) != Some(b"S") {
-            issue(Severity::Warning, "The tab order does not follow the tags".into(), Some(p), None);
+            issue(Severity::Warning, "tab-order", "The tab order does not follow the tags".into(), Some(p), None);
         }
         let bare = annots.iter().filter(|id| is_link(id) && !tagged_annots.contains(id)).count();
         if tagged && bare > 0 {
-            issue(Severity::Warning, format!("{bare} link{} not in the tags", if bare == 1 { " is" } else { "s are" }), Some(p), None);
+            issue(Severity::Warning, "link-untagged", format!("{bare} link{} not in the tags", if bare == 1 { " is" } else { "s are" }), Some(p), None);
         }
     }
     Ok(AccessInfo { pages, tagged, title, display_title, lang, elements, issues })
@@ -536,14 +550,14 @@ fn set_xmp_title(doc: &mut lopdf::Document, title: &str) {
 }
 
 /// The catalog's viewer preferences, made inline.
-fn set_display_title(doc: &mut lopdf::Document) -> anyhow::Result<()> {
+pub(super) fn set_display_title(doc: &mut lopdf::Document) -> anyhow::Result<()> {
     let mut prefs = doc.catalog()?.get(b"ViewerPreferences").ok().map(|o| deref(doc, o)).and_then(|o| o.as_dict().ok()).cloned().unwrap_or_default();
     prefs.set("DisplayDocTitle", true);
     doc.catalog_mut()?.set("ViewerPreferences", prefs);
     Ok(())
 }
 
-fn set_title(doc: &mut lopdf::Document, title: &str) -> anyhow::Result<()> {
+pub(super) fn set_title(doc: &mut lopdf::Document, title: &str) -> anyhow::Result<()> {
     let info = match doc.trailer.get(b"Info").ok().and_then(|o| o.as_reference().ok()) {
         Some(id) => id,
         None => {
@@ -799,12 +813,15 @@ pub fn auto_tag(input: &Path, password: Option<&str>, language: Option<&str>, ou
         let c = s.container(&mut plan, &a.po, &[])?;
         // Forms on the page that hold text are tagged inside (each once).
         let mut form_cont: HashMap<usize, usize> = HashMap::new();
+        // Each form's XObject, to tell its later showings.
+        let mut form_x: HashMap<usize, Option<ObjectId>> = HashMap::new();
         for f in a.po.containers.iter().find(|ci| ci.path.is_empty()).map(|ci| ci.forms.clone()).unwrap_or_default() {
             let has_text = a.runs.iter().enumerate().any(|(r, g)| a.po.objs[g[0]].path.len() == 2 && a.po.objs[g[0]].path[0] == f && !a.texts[r].trim().is_empty());
             if !has_text {
                 continue;
             }
             if let Ok(ci) = s.container(&mut plan, &a.po, &[f]) {
+                form_x.insert(f, plan.containers[ci].xobject);
                 if plan.containers[ci].scan_error.is_none() && plan.containers[ci].xobject.is_some_and(|x| done_forms.insert(x)) {
                     form_cont.insert(f, ci);
                 }
@@ -812,6 +829,37 @@ pub fn auto_tag(input: &Path, password: Option<&str>, language: Option<&str>, ou
         }
         let conts = &plan.containers;
         let mut markings: HashMap<usize, Marking> = std::iter::once(c).chain(form_cont.values().copied()).map(|ci| (ci, Marking::new(&conts[ci], ci != c))).collect();
+        // The operator that marks a piece of text: its own text-showing one,
+        // or, where the text cannot be marked inside its form, the Do that
+        // shows the form, which then goes whole into the tag: forms inside
+        // forms (in the outer form, rewritten anyway) and forms whose
+        // content is tagged inside already (shown earlier). Those are
+        // repeats of tagged content, so artifacts (the bool).
+        let forms_in = |holder: &[usize]| a.po.containers.iter().find(|x| x.path.as_slice() == holder).map(|x| x.forms.clone()).unwrap_or_default();
+        let (top_forms, mut inner_forms) = (forms_in(&[]), HashMap::new());
+        for f in form_cont.keys() {
+            inner_forms.insert(*f, forms_in(&[*f]));
+        }
+        let target = |path: &[usize]| -> Option<(usize, usize, bool)> {
+            let (ci, forms, form) = match path {
+                [k] => {
+                    let si = conts[c].show_of(*k)?;
+                    return Some((c, conts[c].scan.shows[si].op, false));
+                }
+                [f, k] if form_cont.contains_key(f) => {
+                    let ci = form_cont[f];
+                    let si = conts[ci].show_of(*k)?;
+                    return Some((ci, conts[ci].scan.shows[si].op, false));
+                }
+                [f, g, ..] if form_cont.contains_key(f) => (form_cont[f], &inner_forms[f], *g),
+                [f, ..] => (c, &top_forms, *f),
+                [] => return None,
+            };
+            let rank = forms.iter().position(|x| *x == form)?;
+            let op = *conts[ci].scan.form_dos.get(rank)?;
+            let repeat = ci == c && form_x.get(&form).copied().flatten().is_some_and(|x| done_forms.contains(&x));
+            Some((ci, op, repeat))
+        };
         // Marks the text of `runs` with `tag`: the ids given (none for artifacts).
         let mut mark = |runs: &[usize], tag: &str, artifact: bool| -> Vec<Id> {
             let mut ids = Vec::new();
@@ -820,18 +868,9 @@ pub fn auto_tag(input: &Path, password: Option<&str>, language: Option<&str>, ou
                     continue;
                 }
                 for g in &a.runs[*r] {
-                    let (ci, k) = match a.po.objs[*g].path.as_slice() {
-                        [k] => (c, *k),
-                        [f, k] => match form_cont.get(f) {
-                            Some(ci) => (*ci, *k),
-                            None => continue,
-                        },
-                        _ => continue,
-                    };
-                    let cp = &conts[ci];
+                    let Some((ci, op, repeat)) = target(&a.po.objs[*g].path) else { continue };
                     let Some(m) = markings.get_mut(&ci) else { continue };
-                    let Some(si) = cp.show_of(k) else { continue };
-                    if let Some(id) = m.wrap(cp, cp.scan.shows[si].op, tag, artifact) {
+                    if let Some(id) = m.wrap(&conts[ci], op, tag, artifact || repeat) {
                         ids.push(id);
                     }
                 }
@@ -1079,14 +1118,14 @@ pub fn auto_tag(input: &Path, password: Option<&str>, language: Option<&str>, ou
                 m.inserts.push((paint.paint.1, "EMC".into()));
             }
         }
-        // Text not reached (in forms inside forms, or forms shown before).
+        // Text under no tag and no artifact.
         report.skipped += a
             .runs
             .iter()
             .enumerate()
-            .filter(|(r, g)| {
-                let path = &a.po.objs[g[0]].path;
-                !a.texts[*r].trim().is_empty() && (path.len() > 2 || (path.len() == 2 && !form_cont.contains_key(&path[0])))
+            .filter(|(r, gs)| {
+                !a.texts[*r].trim().is_empty()
+                    && !gs.iter().any(|g| target(&a.po.objs[*g].path).is_some_and(|(ci, op, _)| markings.get(&ci).is_some_and(|m| m.used.contains(&op) || m.state.get(op).is_some_and(|st| st.0.is_some() || st.1))))
             })
             .count();
         // The page's content is rewritten when the plan is finished; forms in place.

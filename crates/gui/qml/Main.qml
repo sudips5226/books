@@ -30,11 +30,17 @@ ApplicationWindow {
     // the next drag draws ("" for none), with these colours and width.
     property bool shapeMode: false
     property string drawShape: ""
+    // A form field to place: its kind ("text", "check", "radio", "combo",
+    // "list", "signature") while the box is dragged on the page.
+    property string drawField: ""
+    readonly property var fieldKinds: [["text", "Text box"], ["check", "Check box"], ["radio", "Radio button"], ["combo", "Drop-down list"], ["list", "List box"], ["signature", "Signature place"]]
     // Click the page to put a sticky note there.
     property bool noteMode: false
     readonly property var comments: pageText.comments || []
     // What screen readers get from the file (read when the panel opens).
     readonly property var access: JSON.parse(conv.accessJson)
+    // The problems the accessibility panel lists: those against PDF/UA-1 when asked.
+    readonly property var accessIssues: uaCheck.checked && access.ua ? access.ua.issues : (access.issues || [])
     property int accessSel: -1
     readonly property var accessRoleColors: ({ "H": "#7b3fbf", "P": "#4a78b0", "Figure": "#d9822b", "Formula": "#d9822b", "Caption": "#8a8a3a", "TH": "#2e8b57", "TD": "#3fa36b", "LI": "#1f9e9e", "LBody": "#1f9e9e", "Lbl": "#1f9e9e" })
     function accessColor(role) {
@@ -536,18 +542,29 @@ ApplicationWindow {
         onAccepted: conv.addUrls(selectedFiles)
     }
 
+    // What conversions write, in the order of the core's formats.
+    readonly property var formats: [
+        { label: "Word document (.docx)", ext: "docx", filter: "Word documents (*.docx)" },
+        { label: "OpenDocument text (.odt)", ext: "odt", filter: "OpenDocument text (*.odt)" },
+        { label: "Web page (.html)", ext: "html", filter: "Web pages (*.html *.htm)" },
+        { label: "Markdown (.md)", ext: "md", filter: "Markdown (*.md)" },
+        { label: "E-book (.epub)", ext: "epub", filter: "EPUB e-books (*.epub)" },
+        { label: "Excel workbook of the tables (.xlsx)", ext: "xlsx", filter: "Excel workbooks (*.xlsx)" }
+    ]
+    readonly property var format: formats[conv.outputFormat] || formats[0]
+
     FileDialog {
         id: saveDialog
-        title: "Save Word document as"
+        title: "Save " + window.format.label + " as"
         fileMode: FileDialog.SaveFile
-        defaultSuffix: "docx"
-        nameFilters: ["Word documents (*.docx)"]
+        defaultSuffix: window.format.ext
+        nameFilters: [window.format.filter]
         onAccepted: conv.setOutputUrl(selectedFile)
     }
 
     FolderDialog {
         id: folderDialog
-        title: "Folder for the Word documents"
+        title: "Folder for the converted files"
         onAccepted: conv.setOutputFolderUrl(selectedFolder)
     }
 
@@ -609,6 +626,130 @@ ApplicationWindow {
             RowLayout {
                 Item { Layout.fillWidth: true }
                 Button { text: "Close"; onClicked: historyPopup.close() }
+            }
+        }
+    }
+
+    // Conversions from the list and from a watched folder, newest first.
+    readonly property var jobs: JSON.parse(conv.jobsJson || "[]")
+    readonly property int activeJobs: jobs.filter(function(j) { return j.status === "waiting" || j.status === "converting" }).length
+    function duration(s) { return s < 1 ? "under a second" : s < 60 ? Math.round(s) + " s" : Math.floor(s / 60) + " min " + Math.round(s % 60) + " s" }
+    FolderDialog {
+        id: watchDialog
+        title: "Folder to watch for new PDFs"
+        onAccepted: conv.setWatchFolderUrl(selectedFolder)
+    }
+    Timer {
+        interval: 2000
+        repeat: true
+        running: conv.watching
+        onTriggered: conv.pollWatch()
+    }
+    Popup {
+        id: jobsPopup
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 80, 620)
+        height: Math.min(window.height - 80, 480)
+        padding: 12
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 6
+            Label { text: "Jobs"; font.bold: true }
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    text: conv.watching
+                        ? "Watching " + conv.watchFolder + ": each new PDF is converted to " + window.format.label + " once it stops changing."
+                        : "Watch a folder to convert each PDF that arrives in it, using the settings of the Output box."
+                    color: window.subtle
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                }
+                Button {
+                    text: conv.watching ? "Stop watching" : "Watch a folder…"
+                    onClicked: conv.watching ? conv.setWatchFolderUrl("") : watchDialog.open()
+                }
+            }
+            ListView {
+                id: jobsList
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                spacing: 2
+                ScrollBar.vertical: ScrollBar {}
+                model: window.jobs.slice().reverse()
+                delegate: Frame {
+                    id: job
+                    required property var modelData
+                    width: ListView.view.width
+                    padding: 6
+                    RowLayout {
+                        anchors.fill: parent
+                        spacing: 8
+                        Label {
+                            text: ({ waiting: "…", converting: "⟳", done: "✔", failed: "✖" })[job.modelData.status]
+                            color: job.modelData.status === "failed" ? "#c00000" : job.modelData.status === "done" ? "#2e7d32" : window.subtle
+                            font.pointSize: 12
+                        }
+                        ColumnLayout {
+                            spacing: 0
+                            Layout.fillWidth: true
+                            Label {
+                                text: job.modelData.name + " → " + job.modelData.outputName
+                                elide: Text.ElideMiddle
+                                Layout.fillWidth: true
+                            }
+                            Label {
+                                text: [
+                                    job.modelData.source === "watch" ? "watched folder" : "file list",
+                                    window.clock(job.modelData.time),
+                                    job.modelData.status === "waiting" ? "waiting" : job.modelData.status === "converting" ? "converting…" : window.duration(job.modelData.seconds),
+                                    job.modelData.message
+                                ].filter(function(x) { return x }).join(" · ")
+                                color: job.modelData.status === "failed" ? "#c00000" : window.subtle
+                                font.pointSize: 9
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                                ToolTip.text: job.modelData.message
+                                ToolTip.visible: job.modelData.message.length > 60 && jobHover.hovered
+                                HoverHandler { id: jobHover }
+                            }
+                        }
+                        ToolButton {
+                            text: "Open"
+                            visible: job.modelData.status === "done"
+                            onClicked: Qt.openUrlExternally("file://" + job.modelData.output)
+                        }
+                        ToolButton {
+                            text: "Retry"
+                            visible: job.modelData.status === "failed"
+                            onClicked: conv.retryJob(job.modelData.id)
+                        }
+                        ToolButton {
+                            text: "×"
+                            visible: job.modelData.status !== "converting"
+                            onClicked: conv.removeJob(job.modelData.id)
+                            ToolTip.text: "Remove from the list (the files stay)"
+                            ToolTip.visible: hovered
+                        }
+                    }
+                }
+                Label {
+                    anchors.centerIn: parent
+                    visible: window.jobs.length === 0
+                    text: "No jobs yet."
+                    color: window.subtle
+                }
+            }
+            RowLayout {
+                Button {
+                    text: "Clear finished"
+                    enabled: window.jobs.length > window.activeJobs
+                    onClicked: conv.clearJobs()
+                }
+                Item { Layout.fillWidth: true }
+                Button { text: "Close"; onClicked: jobsPopup.close() }
             }
         }
     }
@@ -878,17 +1019,44 @@ ApplicationWindow {
                     Button { text: "Add tags"; enabled: !conv.editBusy; onClicked: conv.autoTag(accessLang.editText.trim()) }
                 }
             }
+            // PDF/UA-1, the standard for accessible PDF: its checks and the mark.
+            RowLayout {
+                Layout.fillWidth: true
+                visible: !!window.access.ua
+                CheckBox {
+                    id: uaCheck
+                    text: "PDF/UA-1"
+                    padding: 0
+                    ToolTip.text: "List the problems against PDF/UA-1, the standard for accessible PDF (what a program can check)"
+                    ToolTip.visible: hovered
+                }
+                Label {
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                    readonly property var ua: window.access.ua || {}
+                    text: ua.passes ? (ua.claimed ? "✓ passes, marked" : "✓ passes, not marked") : ua.errors === undefined ? "" : "✗ " + ua.errors + " problem" + (ua.errors === 1 ? "" : "s") + (ua.errors > ua.forPeople ? ", " + (ua.errors - ua.forPeople) + " fixed by Make" : "")
+                    color: ua.passes ? "#2e8b57" : "#c0392b"
+                }
+                Button {
+                    text: "Make PDF/UA"
+                    enabled: !conv.editBusy && window.access.tagged === true && !!window.access.ua && window.access.ua.forPeople === 0 && !(window.access.ua.passes && window.access.ua.claimed)
+                    onClicked: conv.markPdfua()
+                    ToolTip.text: window.access.ua && window.access.ua.forPeople > 0 ? "First fix the problems that need a person (tick PDF/UA-1 to list them)" : "Fixes what needs no person (marks, metadata, tab order, fonts not embedded …) and marks the file as PDF/UA-1"
+                    ToolTip.visible: hovered
+                }
+            }
             Label {
-                text: window.access.issues === undefined ? "Reading…" : window.access.issues.length === 0 ? "✓ No problems found" : "Problems (" + window.access.issues.length + ")"
+                readonly property var list: window.accessIssues
+                text: window.access.issues === undefined ? "Reading…" : list.length === 0 ? "✓ No problems found" : "Problems (" + list.length + ")"
                 font.bold: true
-                color: window.access.issues !== undefined && window.access.issues.length === 0 ? "#2e8b57" : window.palette.windowText
+                color: window.access.issues !== undefined && list.length === 0 ? "#2e8b57" : window.palette.windowText
             }
             ListView {
                 Layout.fillWidth: true
                 Layout.preferredHeight: Math.min(contentHeight, 120)
-                visible: (window.access.issues || []).length > 0
+                visible: window.accessIssues.length > 0
                 clip: true
-                model: window.access.issues || []
+                model: window.accessIssues
                 ScrollBar.vertical: ScrollBar {}
                 delegate: ItemDelegate {
                     required property var modelData
@@ -899,7 +1067,7 @@ ApplicationWindow {
                         if (modelData.elem !== null && modelData.elem !== undefined) window.accessSel = modelData.elem
                     }
                     contentItem: Label {
-                        text: (modelData.error ? "✗ " : "! ") + (modelData.page > 0 ? "p. " + modelData.page + ": " : "") + modelData.message
+                        text: (modelData.error ? "✗ " : "! ") + (modelData.page > 0 ? "p. " + modelData.page + ": " : "") + modelData.message + (modelData.fixable ? " (fixed by Make PDF/UA)" : "")
                         color: modelData.error ? "#c0392b" : window.dark ? "#e0b050" : "#9a6a00"
                         wrapMode: Text.Wrap
                     }
@@ -986,6 +1154,291 @@ ApplicationWindow {
         function onEditCountChanged() { if (accessPanel.visible) conv.refreshAccess() }
         function onRedoCountChanged() { if (accessPanel.visible) conv.refreshAccess() }
         function onInputPathChanged() { if (accessPanel.visible) conv.refreshAccess() }
+    }
+
+    // Making the file smaller: how much, then a new version.
+    Dialog {
+        id: shrinkDialog
+        title: "Make the file smaller"
+        anchors.centerIn: parent
+        modal: true
+        width: 440
+        standardButtons: Dialog.Close
+        property string level: "medium"
+        readonly property bool done: conv.status.toString().startsWith("Making the file smaller")
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 6
+            Repeater {
+                model: [["lossless", "Lossless", "Unused and repeated objects, thumbnails and leftovers removed, everything compressed. Looks exactly the same."],
+                        ["medium", "Medium", "Also pictures at 150 dpi where they are shown, photos as JPEG. For reading on screen and printing at home."],
+                        ["strong", "Strong", "Pictures at 96 dpi, photos at lower quality. For e-mail."]]
+                delegate: ColumnLayout {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    spacing: 0
+                    RadioButton {
+                        text: modelData[1]
+                        font.bold: true
+                        checked: shrinkDialog.level === modelData[0]
+                        onClicked: shrinkDialog.level = modelData[0]
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 30
+                        wrapMode: Text.Wrap
+                        opacity: 0.75
+                        font.pixelSize: 12
+                        text: modelData[2]
+                    }
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                opacity: 0.6
+                font.pixelSize: 11
+                text: "A new version of the file, which Undo takes back. Digital signatures do not survive it."
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    visible: shrinkDialog.done
+                    text: conv.status.toString().replace("Making the file smaller: done — ", "✓ ")
+                }
+                BusyIndicator { running: conv.editBusy; visible: running; Layout.preferredWidth: 22; Layout.preferredHeight: 22 }
+                Button { text: "Make smaller"; highlighted: true; enabled: !conv.editBusy; onClicked: conv.shrinkPdf(shrinkDialog.level) }
+            }
+        }
+    }
+
+    // A new form field's name and settings, once its box is placed.
+    Popup {
+        id: fieldPopup
+        parent: editOverlay.parent
+        width: 330
+        modal: false
+        closePolicy: Popup.CloseOnEscape
+        padding: 10
+        property string kind: "text"
+        property var box: [0, 0, 0, 0]
+        readonly property bool choice: kind === "combo" || kind === "list"
+        readonly property bool button: kind === "check" || kind === "radio"
+        onOpened: { fieldName.text = ""; fieldTip.text = ""; fieldValue.text = ""; fieldChoices.text = ""; fieldRequired.checked = false; fieldMultiline.checked = false; fieldOn.checked = false; fieldName.forceActiveFocus() }
+        onClosed: window.drawField = ""
+        function add() {
+            var options = fieldChoices.text.split(/[\n,]/).map(function (o) { return o.trim() }).filter(function (o) { return o !== "" })
+            conv.addFormField(JSON.stringify({
+                kind: kind, name: fieldName.text.trim(), page: conv.previewPage, x: box[0], y: box[1], w: box[2], h: box[3],
+                tooltip: fieldTip.text.trim(), value: button ? (fieldOn.checked ? "on" : "") : fieldValue.text,
+                options: options, export: button ? fieldValue.text.trim() : "", multiline: fieldMultiline.checked, required: fieldRequired.checked }))
+            close()
+        }
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 6
+            Label {
+                font.bold: true
+                text: { for (var i = 0; i < window.fieldKinds.length; i++) if (window.fieldKinds[i][0] === fieldPopup.kind) return window.fieldKinds[i][1]; return "" }
+            }
+            GridLayout {
+                Layout.fillWidth: true
+                columns: 2
+                columnSpacing: 6
+                rowSpacing: 4
+                Label { text: fieldPopup.kind === "radio" ? "Group" : "Name" }
+                TextField {
+                    id: fieldName
+                    Layout.fillWidth: true
+                    placeholderText: fieldPopup.kind === "radio" ? "Buttons with one group name are one choice" : "Automatic (e.g. Text1)"
+                }
+                Label { text: "Description" }
+                TextField { id: fieldTip; Layout.fillWidth: true; placeholderText: "What screen readers say (default: the name)" }
+                Label { text: "Choices"; visible: fieldPopup.choice }
+                TextArea { id: fieldChoices; visible: fieldPopup.choice; Layout.fillWidth: true; Layout.preferredHeight: 70; placeholderText: "One per line (or separated by commas)" }
+                Label { text: fieldPopup.button ? "Value" : fieldPopup.choice ? "Chosen" : "Text"; visible: fieldPopup.kind !== "signature" }
+                TextField {
+                    id: fieldValue
+                    visible: fieldPopup.kind !== "signature"
+                    Layout.fillWidth: true
+                    placeholderText: fieldPopup.button ? "When selected (default Yes, or 1, 2 … in a group)" : fieldPopup.choice ? "The choice it starts with" : "The text it starts with"
+                }
+            }
+            RowLayout {
+                CheckBox { id: fieldOn; visible: fieldPopup.button; text: "Selected"; padding: 0 }
+                CheckBox { id: fieldMultiline; visible: fieldPopup.kind === "text"; text: "Several lines"; padding: 0 }
+                CheckBox { id: fieldRequired; visible: fieldPopup.kind !== "signature"; text: "Required"; padding: 0 }
+            }
+            Label {
+                visible: fieldPopup.kind === "signature"
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                opacity: 0.7
+                font.pixelSize: 12
+                text: "An empty place for a digital signature: sign it with Document ▾ → Signatures…, or in another program."
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                Button { text: "Cancel"; onClicked: fieldPopup.close() }
+                Button { text: "Add"; highlighted: true; enabled: !fieldPopup.choice || fieldChoices.text.trim() !== ""; onClicked: fieldPopup.add() }
+            }
+        }
+    }
+
+    // Digital signatures: the file's, checked, and signing it.
+    Popup {
+        id: signPanel
+        parent: stage
+        x: stage.width - width - 12
+        y: 12
+        width: Math.min(stage.width - 24, 380)
+        height: stage.height - 24
+        modal: false
+        closePolicy: Popup.CloseOnEscape
+        padding: 10
+        onOpened: conv.refreshSignatures()
+        readonly property var list: JSON.parse(conv.signaturesJson)
+        property url certificate: ""
+        function sign() {
+            conv.signPdf(certificate, signPassword.text, JSON.stringify({
+                reason: signReason.text.trim(), location: signLocation.text.trim(),
+                page: signVisible.checked ? conv.previewPage : 0, box: [0.55, 0.86, 0.4, 0.08] }))
+        }
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 6
+            RowLayout {
+                Layout.fillWidth: true
+                Label { text: "Signatures"; font.bold: true; Layout.fillWidth: true }
+                BusyIndicator { running: conv.editBusy; visible: running; Layout.preferredWidth: 22; Layout.preferredHeight: 22 }
+                Button { text: "Close"; onClicked: signPanel.close() }
+            }
+            Label {
+                visible: signPanel.list.length === 0
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                opacity: 0.75
+                text: "This file is not signed."
+            }
+            ListView {
+                id: signList
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(contentHeight, 260)
+                visible: signPanel.list.length > 0
+                clip: true
+                spacing: 6
+                model: signPanel.list
+                delegate: Pane {
+                    width: signList.width
+                    padding: 8
+                    readonly property var sig: modelData
+                    background: Rectangle {
+                        radius: 4
+                        color: !sig.valid ? (window.dark ? "#3a2222" : "#fdecea") : sig.wholeFile ? (window.dark ? "#1f3326" : "#e8f5ec") : (window.dark ? "#3a2f20" : "#fff4e0")
+                    }
+                    ColumnLayout {
+                        width: parent.width
+                        spacing: 2
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            font.bold: true
+                            text: (sig.valid ? (sig.wholeFile ? "✓ " : "◐ ") : "✗ ") + (sig.signer || "Unknown signer")
+                            color: sig.valid ? (sig.wholeFile ? "#2e8b57" : "#b9770e") : "#c0392b"
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            text: sig.problem ? "Cannot be checked: " + sig.problem
+                                : !sig.valid ? "Invalid: the document was changed where it was signed, or the signature does not match its certificate."
+                                : sig.wholeFile ? "Valid: the document is as it was signed."
+                                : "Valid for the document as signed; " + sig.laterUpdates + " later change" + (sig.laterUpdates === 1 ? " is" : "s are") + " not covered."
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            opacity: 0.75
+                            font.pixelSize: 12
+                            text: [sig.time ? "Signed " + sig.time : "", sig.reason ? "Reason: " + sig.reason : "", sig.location ? "Location: " + sig.location : "",
+                                   "Certificate from " + (sig.selfSigned ? "the signer (self-signed)" : sig.issuer) + (sig.validTo ? ", valid to " + sig.validTo.slice(0, 10) : ""),
+                                   sig.field + (sig.page > 0 ? " on page " + sig.page : ", invisible")].filter(function (t) { return t !== "" }).join("\n")
+                        }
+                    }
+                }
+            }
+            Label {
+                visible: signPanel.list.length > 0
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                opacity: 0.6
+                font.pixelSize: 11
+                text: "Whether the certificate is trusted (who issued it, whether it was revoked) is not checked."
+            }
+            MenuSeparator { Layout.fillWidth: true }
+            Label { text: "Sign this document"; font.bold: true }
+            GridLayout {
+                Layout.fillWidth: true
+                columns: 2
+                columnSpacing: 6
+                rowSpacing: 4
+                Label { text: "Certificate" }
+                RowLayout {
+                    Layout.fillWidth: true
+                    Label {
+                        Layout.fillWidth: true
+                        elide: Text.ElideMiddle
+                        text: signPanel.certificate.toString() === "" ? "none chosen" : decodeURIComponent(signPanel.certificate.toString().split("/").pop())
+                        opacity: signPanel.certificate.toString() === "" ? 0.6 : 1
+                    }
+                    Button { text: "Choose…"; onClicked: certDialog.open() }
+                }
+                Label { text: "Password" }
+                TextField { id: signPassword; Layout.fillWidth: true; echoMode: TextInput.Password; placeholderText: "The certificate file's password" }
+                Label { text: "Reason" }
+                TextField { id: signReason; Layout.fillWidth: true; placeholderText: "e.g. I approve this document" }
+                Label { text: "Location" }
+                TextField { id: signLocation; Layout.fillWidth: true; placeholderText: "Optional" }
+            }
+            CheckBox {
+                id: signVisible
+                checked: true
+                padding: 0
+                text: "Show it at the bottom of page " + conv.previewPage
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    opacity: 0.6
+                    font.pixelSize: 11
+                    text: "Edits made after signing are added after the signature: it stays valid for the version signed."
+                }
+                Button {
+                    text: "Sign"
+                    highlighted: true
+                    enabled: !conv.editBusy && signPanel.certificate.toString() !== ""
+                    onClicked: signPanel.sign()
+                }
+            }
+            Item { Layout.fillHeight: true }
+        }
+    }
+    FileDialog {
+        id: certDialog
+        title: "Sign with (a certificate with its key)"
+        fileMode: FileDialog.OpenFile
+        nameFilters: ["Certificates with keys (*.p12 *.pfx)", "All files (*)"]
+        onAccepted: signPanel.certificate = selectedFile
+    }
+    Connections {
+        target: conv
+        function onEditCountChanged() { if (signPanel.visible) conv.refreshSignatures() }
+        function onRedoCountChanged() { if (signPanel.visible) conv.refreshSignatures() }
+        function onInputPathChanged() { if (signPanel.visible) conv.refreshSignatures() }
     }
 
     // What changed between two PDFs, page by page.
@@ -1571,7 +2024,14 @@ ApplicationWindow {
             spacing: 8
             RowLayout {
                 TextField { id: findField; Layout.fillWidth: true; placeholderText: "Find"; onAccepted: findDialog.search() }
-                Button { text: "Find"; enabled: !conv.findBusy && (findField.text.length > 0 || findDialog.hasFilter()); onClicked: findDialog.search() }
+                Button { text: "Find"; visible: !conv.findBusy; enabled: findField.text.length > 0 || findDialog.hasFilter(); onClicked: findDialog.search() }
+                Button {
+                    text: "Stop"
+                    visible: conv.findBusy
+                    onClicked: conv.stopFind()
+                    ToolTip.text: "Stop searching and keep the matches found so far"
+                    ToolTip.visible: hovered
+                }
                 Button {
                     text: "Check spelling"
                     enabled: !conv.findBusy
@@ -1614,7 +2074,9 @@ ApplicationWindow {
                 BusyIndicator { running: conv.findBusy; visible: running; implicitHeight: 24; implicitWidth: 24 }
                 Label {
                     color: window.subtle
-                    text: findDialog.results.length === 0 ? "" : findDialog.results.length + (findDialog.results.length === 1 ? " match" : " matches")
+                    // While a long document is searched: the page reached and the matches so far.
+                    text: conv.findBusy && conv.status.startsWith("Searching") ? conv.status.replace("Searching… ", "")
+                          : findDialog.results.length === 0 ? "" : findDialog.results.length + (findDialog.results.length === 1 ? " match" : " matches")
                 }
             }
             ListView {
@@ -1719,8 +2181,17 @@ ApplicationWindow {
                 color: window.subtle
                 Layout.fillWidth: true
             }
+            // Scans: an invisible text layer, so they can be searched and copied.
+            ToolButton {
+                text: "Make searchable"
+                visible: conv.scannedPages > 0
+                enabled: !conv.busy && !conv.editBusy
+                ToolTip.visible: hovered
+                ToolTip.text: "Recognise the scanned pages and put their text over the scan, invisibly: they can be searched, selected and copied, and look the same"
+                onClicked: conv.makeSearchable("")
+            }
             Button {
-                text: conv.busy ? "Cancel" : (conv.pending > 1 ? "Convert " + conv.pending + " files" : "Convert to Word")
+                text: conv.busy ? "Cancel" : (conv.pending > 1 ? "Convert " + conv.pending + " files" : (conv.outputFormat === 0 ? "Convert to Word" : "Convert"))
                 highlighted: !conv.busy
                 enabled: conv.busy || conv.pending > 0
                 onClicked: conv.busy ? conv.cancel() : conv.convert()
@@ -1793,6 +2264,17 @@ ApplicationWindow {
                                 ToolTip.visible: hover.containsMouse
                                 ToolTip.text: modelData.label
                                 ToolTip.delay: 300
+                                // Equations say what they were rebuilt as.
+                                Rectangle {
+                                    visible: modelData.kind === "equation" && modelData.label !== "Equation"
+                                    anchors.left: parent.left
+                                    anchors.bottom: parent.top
+                                    width: eqCaption.implicitWidth + 8
+                                    height: eqCaption.implicitHeight + 2
+                                    color: parent.kindColor
+                                    radius: 2
+                                    Label { id: eqCaption; anchors.centerIn: parent; text: modelData.label; color: "white"; font.pixelSize: 10 }
+                                }
                             }
                         }
                     }
@@ -2314,11 +2796,14 @@ ApplicationWindow {
                         readonly property real x0: (editor.boxLeft >= 0 ? editor.boxLeft : t.x) + (editor.fmt.indent || 0) / (window.pageText.w || 612)
                         readonly property real x1: editor.boxRight >= 0 ? editor.boxRight : t.x + t.w
                         visible: editor.visible && editor.para && !!window.editTarget
-                        x: editOverlay.x + x0 * editOverlay.width - 2
-                        y: editOverlay.y + (editor.boxTop >= 0 ? editor.boxTop : t.y) * editOverlay.height - 2
-                        width: Math.max(40, (x1 - x0) * editOverlay.width) + 4
-                        height: Math.max(t.h * editOverlay.height, paraField.contentHeight + 2) + 4
-                        z: 17
+                        // A paragraph of vertical writing is typed in the editor
+                        // panel (in its slot) while the page shows its columns
+                        // as they will be.
+                        x: editor.vertical ? editor.x + editor.leftPadding + verticalSlot.x : editOverlay.x + x0 * editOverlay.width - 2
+                        y: editor.vertical ? editor.y + editor.topPadding + verticalSlot.y : editOverlay.y + (editor.boxTop >= 0 ? editor.boxTop : t.y) * editOverlay.height - 2
+                        width: editor.vertical ? verticalSlot.width : Math.max(40, (x1 - x0) * editOverlay.width) + 4
+                        height: editor.vertical ? verticalSlot.height : Math.max(t.h * editOverlay.height, paraField.contentHeight + 2) + 4
+                        z: editor.vertical ? 21 : 17
                         color: "white"
                         border.color: window.accent
                         border.width: 1
@@ -2367,7 +2852,7 @@ ApplicationWindow {
                         readonly property var t: window.editTarget || ({ x: 0, y: 0, w: 0, h: 0 })
                         readonly property real k: editOverlay.height / (window.pageText.h || 792)
                         readonly property bool rendered: conv.previewing && editor.renderedKey === editor.key()
-                        visible: editor.visible && !editor.para && !!window.editTarget
+                        visible: editor.visible && !editor.para && !!window.editTarget && !editor.vertical
                         // Right-to-left lines grow to the left from their right edge.
                         x: editor.item.rtl ? editOverlay.x + (t.x + t.w) * editOverlay.width + 2 - width : editOverlay.x + t.x * editOverlay.width - 2
                         y: editOverlay.y + t.y * editOverlay.height - 2
@@ -2401,7 +2886,7 @@ ApplicationWindow {
                             SpellMarks {
                                 plain: inPlaceInput.text
                                 active: inPlace.visible
-                                onReplaced: { lineField.text = inPlaceInput.text; editor.schedulePreview() }
+                                onReplaced: { lineField.text = inPlaceInput.text; inPlaceVField.text = inPlaceInput.text; editor.schedulePreview() }
                             }
                             onAccepted: editor.apply(-1)
                             Keys.onEscapePressed: window.closeEditor(true)
@@ -2412,6 +2897,45 @@ ApplicationWindow {
                                 var b = event.key === Qt.Key_B ? boldBtn : event.key === Qt.Key_I ? italicBtn : event.key === Qt.Key_U ? underlineBtn : null
                                 if (b) { b.checked = !b.checked; editor.schedulePreview(); event.accepted = true }
                             }
+                        }
+                    }
+                    // A column of vertical writing is edited in place too: the
+                        // letters stack down the column (one letter wide, wrapping
+                        // after each), growing down from its top.
+                    Rectangle {
+                        id: inPlaceV
+                        readonly property var t: window.editTarget || ({ x: 0, y: 0, w: 0, h: 0 })
+                        readonly property real k: editOverlay.height / (window.pageText.h || 792)
+                        readonly property real em: Math.max(4, sizeBox.value * k)
+                        readonly property bool rendered: conv.previewing && editor.renderedKey === editor.key()
+                        visible: editor.visible && !editor.para && !!window.editTarget && editor.vertical
+                        width: Math.max(t.w * editOverlay.width, em * 1.25) + 6
+                        x: editOverlay.x + (t.x + t.w / 2) * editOverlay.width - width / 2
+                        y: editOverlay.y + t.y * editOverlay.height - 2
+                        height: Math.max(t.h * editOverlay.height, inPlaceVField.contentHeight) + 4
+                        z: 19
+                        color: rendered || editor.text() === editor.item.text && editor.styleJson() === "{}" ? "transparent" : "white"
+                        border.color: window.accent
+                        border.width: 1
+                        TextEdit {
+                            id: inPlaceVField
+                            anchors.fill: parent
+                            anchors.margins: 2
+                            wrapMode: TextEdit.WrapAnywhere
+                            horizontalAlignment: TextEdit.AlignHCenter
+                            selectByMouse: true
+                            font.family: window.familyOf(editor.item.font) || "sans-serif"
+                            font.pixelSize: inPlaceV.em
+                            color: !inPlaceV.rendered && (editor.text() !== editor.item.text || editor.styleJson() !== "{}")
+                                   ? (editor.pickedColor || editor.item.color || "#000000") : "transparent"
+                            selectionColor: Qt.rgba(window.accent.r, window.accent.g, window.accent.b, 0.35)
+                            selectedTextColor: color
+                            onTextChanged: if (text !== lineField.text) { lineField.text = text; editor.schedulePreview() }
+                            Keys.onReturnPressed: editor.apply(-1)
+                            Keys.onEnterPressed: editor.apply(-1)
+                            Keys.onEscapePressed: window.closeEditor(true)
+                            Keys.onTabPressed: editor.apply(window.editIndex + 1 < window.textItems.length ? window.editIndex + 1 : -1)
+                            Keys.onBacktabPressed: editor.apply(window.editIndex > 0 ? window.editIndex - 1 : -1)
                         }
                     }
                     Connections {
@@ -2425,7 +2949,7 @@ ApplicationWindow {
                     // change the width it wraps in, its top bar to move it.
                     Item {
                         id: paraBox
-                        visible: conv.editMode && window.paragraphMode && editor.visible && !!window.editTarget
+                        visible: conv.editMode && window.paragraphMode && editor.visible && !!window.editTarget && !editor.vertical
                         z: 18
                         readonly property var t: window.editTarget || ({ x: 0, y: 0, w: 0, h: 0 })
                         x: editOverlay.x + (editor.boxLeft >= 0 ? editor.boxLeft : t.x) * editOverlay.width
@@ -2867,6 +3391,52 @@ ApplicationWindow {
                         }
                     }
 
+                    // A new form field: drag its box (a click gives a check box or
+                    // radio button its usual size), then name it.
+                    MouseArea {
+                        id: fieldArea
+                        visible: conv.editMode && window.drawField !== "" && preview.status === Image.Ready
+                        x: editOverlay.x
+                        y: editOverlay.y
+                        width: editOverlay.width
+                        height: editOverlay.height
+                        z: 16
+                        cursorShape: Qt.CrossCursor
+                        enabled: !conv.editBusy
+                        property point start
+                        property rect box: Qt.rect(0, 0, 0, 0)
+                        onPressed: (m) => { start = Qt.point(m.x, m.y); box = Qt.rect(m.x, m.y, 0, 0) }
+                        onPositionChanged: (m) => {
+                            if (pressed)
+                                box = Qt.rect(Math.min(start.x, m.x), Math.min(start.y, m.y), Math.abs(m.x - start.x), Math.abs(m.y - start.y))
+                        }
+                        onReleased: {
+                            var b = box
+                            var small = window.drawField === "check" || window.drawField === "radio"
+                            if (small && (b.width < 6 || b.height < 6)) {
+                                var side = Math.max(10, width * 0.022)
+                                b = Qt.rect(start.x - side / 2, start.y - side / 2, side, side)
+                            }
+                            box = Qt.rect(0, 0, 0, 0)
+                            if (b.width < 6 || b.height < 6)
+                                return
+                            fieldPopup.kind = window.drawField
+                            fieldPopup.box = [b.x / width, b.y / height, b.width / width, b.height / height]
+                            fieldPopup.x = Math.min(editOverlay.x + b.x, editOverlay.width - fieldPopup.width)
+                            fieldPopup.y = editOverlay.y + b.y + b.height + 6
+                            fieldPopup.open()
+                        }
+                        Rectangle {
+                            x: fieldArea.box.x
+                            y: fieldArea.box.y
+                            width: fieldArea.box.width
+                            height: fieldArea.box.height
+                            color: Qt.rgba(0.27, 0.45, 0.75, 0.12)
+                            border.color: "#4a73b5"
+                            border.width: 1.5
+                        }
+                    }
+
                     // The on-page editor, next to the text being changed.
                     Pane {
                         id: editor
@@ -2881,9 +3451,17 @@ ApplicationWindow {
                         property real boxRight: -1
                         property real boxTop: -1
                         readonly property bool para: window.paragraphMode
+                        // Vertical writing: a column, or a paragraph of columns.
+                        readonly property bool vertical: {
+                            var t = window.editTarget
+                            if (!t) return false
+                            if (!para) return !!t.vertical
+                            var first = t.items && t.items.length > 0 ? window.textItems[t.items[0]] : null
+                            return !!(first && first.vertical)
+                        }
                         readonly property real tx: editOverlay.x + (window.editTarget ? window.editTarget.x * editOverlay.width : 0)
                         readonly property real ty: editOverlay.y + (window.editTarget ? window.editTarget.y * editOverlay.height : 0)
-                        readonly property real th: !window.editTarget ? 0 : para ? Math.max(window.editTarget.h * editOverlay.height, inPlacePara.height) : window.editTarget.h * editOverlay.height
+                        readonly property real th: !window.editTarget ? 0 : para && !vertical ? Math.max(window.editTarget.h * editOverlay.height, inPlacePara.height) : window.editTarget.h * editOverlay.height
                         width: Math.min(stage.width - 8, Math.max(editorColumn.implicitWidth + 2 * padding, para ? 480 : 420, (window.editTarget ? window.editTarget.w * editOverlay.width : 0) + 40))
                         x: Math.max(4, Math.min(tx - 10, stage.width - width - 4))
                         // Above the text when there is room, else below it.
@@ -2949,11 +3527,15 @@ ApplicationWindow {
                                 paraField.cursorPosition = paraField.length
                             } else {
                                 inPlaceInput.text = t.text
+                                inPlaceVField.text = t.text
                                 pendingKey = ""
                                 renderedKey = ""
                                 if (inPlace.visible) {
                                     inPlaceInput.forceActiveFocus()
                                     inPlaceInput.selectAll()
+                                } else if (inPlaceV.visible) {
+                                    inPlaceVField.forceActiveFocus()
+                                    inPlaceVField.selectAll()
                                 } else {
                                     lineField.forceActiveFocus()
                                     lineField.selectAll()
@@ -3150,8 +3732,11 @@ ApplicationWindow {
                                     color: window.subtle
                                     font.pointSize: 9
                                     text: editor.para
-                                          ? (editor.item.role ? editor.item.role + " · " : "") + "Paragraph · " + (editor.item.lines || 1) + " lines · " + (editor.item.align || "")
-                                          : (editor.item.font || "") + " · " + (editor.item.size || 0) + " pt" + (editor.item.outlined ? " · recognised from outlines" : "")
+                                          ? (editor.item.role ? editor.item.role + " · " : "") + (editor.vertical
+                                              ? "Vertical paragraph · " + (editor.item.lines || 1) + " columns, right to left"
+                                              : "Paragraph · " + (editor.item.lines || 1) + " lines · " + (editor.item.align || ""))
+                                          : (editor.item.font || "") + " · " + (editor.item.size || 0) + " pt" + (editor.vertical ? " · vertical" : "")
+                                            + (editor.item.scan ? " · recognised in the scan" : editor.item.outlined ? " · recognised from outlines" : "")
                                 }
                                 Label {
                                     visible: conv.previewing
@@ -3167,7 +3752,7 @@ ApplicationWindow {
                             TextField {
                                 id: lineField
                                 // Typed on the page when it can be, else here.
-                                visible: !editor.para && !inPlace.visible
+                                visible: !editor.para && !inPlace.visible && !inPlaceV.visible
                                 Layout.fillWidth: true
                                 Layout.preferredWidth: 380
                                 font.bold: boldBtn.checked
@@ -3175,7 +3760,7 @@ ApplicationWindow {
                                 font.underline: underlineBtn.checked
                                 font.strikeout: strikeBtn.checked
                                 horizontalAlignment: editor.item.rtl ? Text.AlignRight : Text.AlignLeft
-                                onTextEdited: { inPlaceInput.text = text; editor.schedulePreview() }
+                                onTextEdited: { inPlaceInput.text = text; inPlaceVField.text = text; editor.schedulePreview() }
                                 onAccepted: editor.apply(-1)
                                 Keys.onEscapePressed: window.closeEditor(true)
                                 Keys.onTabPressed: editor.apply(window.editIndex + 1 < window.textItems.length ? window.editIndex + 1 : -1)
@@ -3200,12 +3785,12 @@ ApplicationWindow {
                                 Layout.preferredWidth: 380
                                 spacing: 4
                                 visible: !editor.para
-                                ToolButton { id: boldBtn; text: "B"; font.bold: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Bold (Ctrl+B)"; ToolTip.visible: hovered }
-                                ToolButton { id: italicBtn; text: "I"; font.italic: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Italic (Ctrl+I)"; ToolTip.visible: hovered }
-                                ToolButton { id: underlineBtn; text: "U"; font.underline: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Underline (Ctrl+U)"; ToolTip.visible: hovered }
-                                ToolButton { id: strikeBtn; text: "S"; font.strikeout: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Strike through"; ToolTip.visible: hovered }
-                                ToolButton { id: superBtn; text: "x²"; checkable: true; onToggled: { if (checked) subBtn.checked = false; editor.schedulePreview() } ToolTip.text: "Superscript"; ToolTip.visible: hovered }
-                                ToolButton { id: subBtn; text: "x₂"; checkable: true; onToggled: { if (checked) superBtn.checked = false; editor.schedulePreview() } ToolTip.text: "Subscript"; ToolTip.visible: hovered }
+                                ToolButton { id: boldBtn; enabled: !editor.vertical; text: "B"; font.bold: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Bold (Ctrl+B)"; ToolTip.visible: hovered }
+                                ToolButton { id: italicBtn; enabled: !editor.vertical; text: "I"; font.italic: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Italic (Ctrl+I)"; ToolTip.visible: hovered }
+                                ToolButton { id: underlineBtn; enabled: !editor.vertical; text: "U"; font.underline: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Underline (Ctrl+U)"; ToolTip.visible: hovered }
+                                ToolButton { id: strikeBtn; enabled: !editor.vertical; text: "S"; font.strikeout: true; checkable: true; onToggled: editor.schedulePreview(); ToolTip.text: "Strike through"; ToolTip.visible: hovered }
+                                ToolButton { id: superBtn; enabled: !editor.vertical; text: "x²"; checkable: true; onToggled: { if (checked) subBtn.checked = false; editor.schedulePreview() } ToolTip.text: "Superscript"; ToolTip.visible: hovered }
+                                ToolButton { id: subBtn; enabled: !editor.vertical; text: "x₂"; checkable: true; onToggled: { if (checked) superBtn.checked = false; editor.schedulePreview() } ToolTip.text: "Subscript"; ToolTip.visible: hovered }
                                 SpinBox {
                                     id: sizeBox
                                     from: 4
@@ -3217,6 +3802,8 @@ ApplicationWindow {
                                 }
                                 ComboBox {
                                     id: runFamily
+                                    // Vertical text keeps its font; only its size and colour change.
+                                    enabled: !editor.vertical
                                     implicitWidth: 150
                                     model: ["Same font"].concat(Qt.fontFamilies())
                                     onActivated: editor.schedulePreview()
@@ -3224,6 +3811,7 @@ ApplicationWindow {
                                 }
                                 SpinBox {
                                     id: runSpacing
+                                    enabled: !editor.vertical
                                     from: -20
                                     to: 100
                                     editable: true
@@ -3235,6 +3823,7 @@ ApplicationWindow {
                                 }
                                 SpinBox {
                                     id: runScale
+                                    enabled: !editor.vertical
                                     from: 50
                                     to: 200
                                     value: 100
@@ -3264,14 +3853,23 @@ ApplicationWindow {
                                     }
                                 }
                                 ToolButton { text: "…"; onClicked: { colorDialog.target = "run"; colorDialog.open() } ToolTip.text: "Other colour"; ToolTip.visible: hovered }
-                                FeaturesButton { id: runFeatures; onEdited: editor.schedulePreview() }
+                                FeaturesButton { id: runFeatures; enabled: !editor.vertical; onEdited: editor.schedulePreview() }
+                            }
+                            // Where the text of a vertical paragraph is typed (the
+                            // paragraph editor is placed over this).
+                            Item {
+                                id: verticalSlot
+                                visible: editor.para && editor.vertical
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 520
+                                Layout.preferredHeight: visible ? Math.max(48, paraField.contentHeight + 8) : 0
                             }
                             // Character formatting of the selection (or the whole paragraph).
                             Flow {
                                 Layout.fillWidth: true
                                 Layout.preferredWidth: 520
                                 spacing: 4
-                                visible: editor.para
+                                visible: editor.para && !editor.vertical
                                 ToolButton { text: "B"; font.bold: true; onClicked: editor.toggle("bold"); ToolTip.text: "Bold (Ctrl+B) — the selection, or the whole paragraph"; ToolTip.visible: hovered }
                                 ToolButton { text: "I"; font.italic: true; onClicked: editor.toggle("italic"); ToolTip.text: "Italic (Ctrl+I)"; ToolTip.visible: hovered }
                                 ToolButton { text: "U"; font.underline: true; onClicked: editor.toggle("underline"); ToolTip.text: "Underline (Ctrl+U)"; ToolTip.visible: hovered }
@@ -3330,7 +3928,7 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 Layout.preferredWidth: 520
                                 spacing: 4
-                                visible: editor.para
+                                visible: editor.para && !editor.vertical
                                 ButtonGroup { id: alignButtons }
                                 component AlignButton: ToolButton {
                                     property string value
@@ -3379,22 +3977,28 @@ ApplicationWindow {
                             RowLayout {
                                 CheckBox {
                                     id: fitBox
-                                    text: editor.para ? "Make smaller to fit" : "Keep within the width"
+                                    text: editor.vertical ? (editor.para ? "Keep within its columns" : "Keep within the column's length") : editor.para ? "Make smaller to fit" : "Keep within the width"
                                     checked: !editor.para
                                     onToggled: editor.schedulePreview()
                                 }
                                 CheckBox {
                                     id: pushBox
-                                    visible: editor.para
-                                    text: "Move the text below down"
+                                    visible: editor.para && !editor.vertical
+                                    text: "Move the text below with it"
                                     checked: true
+                                    ToolTip.visible: hovered
+                                    ToolTip.delay: 600
+                                    ToolTip.text: "Text below in the column moves down when the paragraph gets longer and up when it gets shorter"
                                     onToggled: editor.schedulePreview()
                                 }
                                 CheckBox {
                                     id: flowBox
-                                    visible: editor.para
+                                    visible: editor.para && !editor.vertical
                                     text: "Flow on to the next column and page"
                                     checked: false
+                                    ToolTip.visible: hovered
+                                    ToolTip.delay: 600
+                                    ToolTip.text: "What no longer fits moves to the next column or page (a page is added at the end if needed); pictures, tables and framed text stay where they are and the text goes around them"
                                     onToggled: editor.schedulePreview()
                                 }
                                 Item { Layout.fillWidth: true }
@@ -3411,7 +4015,9 @@ ApplicationWindow {
                                 wrapMode: Text.WordWrap
                                 font.pointSize: 8
                                 color: window.subtle
-                                text: editor.para ? "Ctrl+Enter applies · Esc cancels · Ctrl+B/I/U format the selection · the paragraph wraps over as many lines as it needs"
+                                text: editor.para && editor.vertical ? "Ctrl+Enter applies · Esc cancels · the text is set down the paragraph's columns, right to left; a new line starts a column · its size and colour change in Lines"
+                                    : editor.para ? "Ctrl+Enter applies · Esc cancels · Ctrl+B/I/U format the selection · the paragraph wraps over as many lines as it needs"
+                                    : inPlaceV.visible ? "Type down the column · Enter applies · Tab applies and edits the next column · Esc cancels"
                                     : inPlace.visible ? "Type on the page · Enter applies · Tab applies and edits the next line · Esc cancels"
                                                   : "Enter applies · Tab applies and edits the next line · Esc cancels"
                             }
@@ -3507,11 +4113,12 @@ ApplicationWindow {
                               : "Click text to change it, empty space to add text"
                     }
                     Button {
-                        text: conv.ocrBusy ? "Recognising…" : "Recognise outlined text"
-                        visible: (window.pageText.outlined || 0) > 0 && !window.pageText.recognised
+                        text: conv.ocrBusy ? "Recognising…" : window.pageText.scanned ? "Recognise scanned text" : "Recognise outlined text"
+                        visible: ((window.pageText.outlined || 0) > 0 || window.pageText.scanned === true) && !window.pageText.recognised
                         enabled: !conv.ocrBusy
                         onClicked: conv.recognizeOutlined()
-                        ToolTip.text: "Letters on this page are drawn as shapes. Recognise them (OCR) to edit them."
+                        ToolTip.text: window.pageText.scanned ? "This page is a scan. Recognise its text (OCR) to edit it: changed words are rewritten in the picture."
+                                                              : "Letters on this page are drawn as shapes. Recognise them (OCR) to edit them."
                         ToolTip.visible: hovered
                     }
                     Button {
@@ -3542,6 +4149,21 @@ ApplicationWindow {
                                     required property var modelData
                                     text: modelData[1]
                                     onTriggered: { window.closeEditor(true); window.drawShape = modelData[0]; conv.status = "Drag on the page to draw the " + modelData[1].toLowerCase() + " — Esc cancels" }
+                                }
+                            }
+                            Menu {
+                                title: "Form field"
+                                Repeater {
+                                    model: window.fieldKinds
+                                    delegate: MenuItem {
+                                        required property var modelData
+                                        text: modelData[1]
+                                        onTriggered: {
+                                            window.closeEditor(true)
+                                            window.drawField = modelData[0]
+                                            conv.status = (modelData[0] === "check" || modelData[0] === "radio" ? "Click or drag" : "Drag") + " on the page where the " + modelData[1].toLowerCase() + " goes — Esc cancels"
+                                        }
+                                    }
                                 }
                             }
                             MenuSeparator {}
@@ -3775,10 +4397,10 @@ ApplicationWindow {
                 }
                 Shortcut {
                     sequence: "Esc"
-                    enabled: conv.editMode && window.editIndex < 0 && (window.selection.length > 0 || window.painting || window.linking || window.drawShape !== "" || window.cropIndex >= 0 || window.noteMode)
+                    enabled: conv.editMode && window.editIndex < 0 && (window.selection.length > 0 || window.painting || window.linking || window.drawShape !== "" || window.drawField !== "" || window.cropIndex >= 0 || window.noteMode)
                     onActivated: {
                         window.selection = []; window.painting = false
-                        window.drawShape = ""; window.cropIndex = -1; window.noteMode = false
+                        window.drawShape = ""; window.drawField = ""; window.cropIndex = -1; window.noteMode = false
                         if (window.linking) { window.linking = false; window.linkPara = -1; conv.status = "No box linked" }
                     }
                 }
@@ -3935,26 +4557,23 @@ ApplicationWindow {
                                 MenuItem { text: "Split into files…"; onTriggered: splitDialog.open() }
                             }
                         }
+                        // The document as a whole: accessibility, signatures, comparing.
                         Button {
-                            text: "Accessibility…"
+                            id: documentButton
+                            text: conv.compareBusy ? "Comparing…" : "Document ▾"
                             enabled: !conv.busy
-                            onClicked: accessPanel.visible ? accessPanel.close() : accessPanel.open()
-                            ToolTip.text: "Title, language, tags and reading order for screen readers; add tags to an untagged file"
-                            ToolTip.visible: hovered
-                        }
-                        Button {
-                            id: compareButton
-                            text: conv.compareBusy ? "Comparing…" : "Compare ▾"
-                            enabled: !conv.compareBusy && !conv.busy
-                            onClicked: compareMenu.open()
-                            ToolTip.text: "What changed: words, pictures and pages, against another PDF or the file as it was opened"
+                            onClicked: documentMenu.open()
+                            ToolTip.text: "Accessibility, digital signatures, and what changed against another PDF or the file as it was opened"
                             ToolTip.visible: hovered
                             Menu {
-                                id: compareMenu
+                                id: documentMenu
                                 y: -implicitHeight
-                                MenuItem { text: "With the file as opened"; enabled: conv.editCount > 0 || conv.redoCount > 0; onTriggered: conv.compareWithOriginal() }
-                                MenuItem { text: "With another PDF…"; onTriggered: compareFileDialog.open() }
+                                MenuItem { text: "Accessibility…"; onTriggered: accessPanel.visible ? accessPanel.close() : accessPanel.open() }
+                                MenuItem { text: "Signatures…"; onTriggered: signPanel.visible ? signPanel.close() : signPanel.open() }
+                                MenuItem { text: "Make smaller…"; enabled: !conv.editBusy; onTriggered: shrinkDialog.open() }
                                 MenuSeparator {}
+                                MenuItem { text: "Compare with the file as opened"; enabled: !conv.compareBusy && (conv.editCount > 0 || conv.redoCount > 0); onTriggered: conv.compareWithOriginal() }
+                                MenuItem { text: "Compare with another PDF…"; enabled: !conv.compareBusy; onTriggered: compareFileDialog.open() }
                                 MenuItem { text: "Show the changes"; enabled: window.comparing; onTriggered: comparePanel.open() }
                                 MenuItem { text: "Clear the comparison"; enabled: window.comparing; onTriggered: conv.clearComparison() }
                             }
@@ -4081,6 +4700,13 @@ ApplicationWindow {
                                 }
                             }
                             Button {
+                                text: window.activeJobs > 0 ? "Jobs (" + window.activeJobs + ")…" : "Jobs…"
+                                highlighted: conv.watching
+                                onClicked: jobsPopup.open()
+                                ToolTip.text: conv.watching ? "Watching " + conv.watchFolder : "Past conversions, and watching a folder for new PDFs"
+                                ToolTip.visible: hovered
+                            }
+                            Button {
                                 readonly property int count: window.recoverable.length
                                 visible: count > 0
                                 text: "Unsaved edits (" + count + ")…"
@@ -4102,10 +4728,28 @@ ApplicationWindow {
                         anchors.fill: parent
                         columns: 3
                         columnSpacing: 8
+                        Label { text: "Format" }
+                        ComboBox {
+                            id: formatBox
+                            Layout.fillWidth: true
+                            Layout.columnSpan: 2
+                            model: window.formats.map(function(f) { return f.label })
+                            currentIndex: conv.outputFormat
+                            onActivated: (index) => conv.setFormat(index)
+                            ToolTip.text: [
+                                "Editable Word document, with the PDF's fonts",
+                                "For LibreOffice and other office programs: styles, lists, tables, pictures, notes and equations",
+                                "One web page with its pictures inside; equations as MathML",
+                                "Plain text with markup; pictures go in a folder beside it",
+                                "An e-book with a chapter at each top heading and a table of contents",
+                                "Each table found in the PDF on a sheet of its own, numbers as numbers"
+                            ][conv.outputFormat] || ""
+                            ToolTip.visible: hovered
+                        }
                         Label { text: "Document" }
                         TextField {
                             Layout.fillWidth: true
-                            placeholderText: "document.docx"
+                            placeholderText: "document." + window.format.ext
                             text: conv.outputPath
                             enabled: conv.selected >= 0
                             onEditingFinished: conv.setOutputText(text)
@@ -4148,6 +4792,7 @@ ApplicationWindow {
                         anchors.fill: parent
                         ComboBox {
                             Layout.fillWidth: true
+                            enabled: conv.outputFormat === 0
                             model: ["Flowing text, page by page", "Continuous text (reflow)", "Exact positions (frames)"]
                             currentIndex: conv.layoutMode
                             onActivated: (index) => conv.layoutMode = index
@@ -4157,7 +4802,9 @@ ApplicationWindow {
                             wrapMode: Text.WordWrap
                             color: window.subtle
                             font.pointSize: 9
-                            text: [
+                            text: conv.outputFormat > 0 ? (conv.outputFormat === 5
+                                ? "The workbook holds only the tables: each on a sheet, its header row bold and kept in view, numbers as numbers."
+                                : "This format is flowing text: headings, lists, tables, pictures, notes and equations keep their structure; the layout choice applies to Word documents.") : [
                                 "Paragraphs, columns, lists, tables and equations are rebuilt with the original fonts, indents and spacing; every PDF page stays a page. Best for editing.",
                                 "One flowing document: page breaks are dropped, text columns become Word columns, and paragraphs and tables split across pages are joined. Best for reusing the text.",
                                 "Every text block is placed in a frame at its exact position on the page. Best visual fidelity, harder to edit."
@@ -4200,11 +4847,16 @@ ApplicationWindow {
                         }
                         CheckBox {
                             text: "Embed the PDF's fonts (when their licence allows)"
+                            enabled: conv.outputFormat === 0  // Word documents only
                             checked: conv.embedFonts
                             onToggled: conv.embedFonts = checked
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 600
+                            ToolTip.text: "Copies the fonts the PDF carries into the Word file, so it looks the same on computers that lack them. TrueType fonts go in as they are; Type 1 and CFF fonts (as LaTeX and many printers use) are rebuilt as TrueType first."
                         }
                         CheckBox {
                             text: "Keep text widths when fonts are substituted"
+                            enabled: conv.outputFormat === 0  // Word documents only
                             checked: conv.keepWidths
                             onToggled: conv.keepWidths = checked
                         }
@@ -4491,13 +5143,23 @@ ApplicationWindow {
     // PDF2WORD_EDIT_DEMO="text": turns on editing, replaces the first text run
     // and opens the editor on the second.
     Timer {
-        running: conv.editDemo.length > 0
+        // Every demo but the structure view edits.
+        running: conv.editDemo.length > 0 && conv.editDemo !== "structure"
         interval: 2500
         onTriggered: conv.enableEditing(true)
     }
-    readonly property bool paraDemo: conv.editDemo.startsWith("para:")
+    readonly property bool paraDemo: conv.editDemo.startsWith("para:") || conv.editDemo.startsWith("flow:")
+    // "flow:text" adds text to the first long paragraph with Flow on ticked
+    // and applies it: what follows moves around the table and onto the next page.
+    readonly property bool flowDemo: conv.editDemo.startsWith("flow:")
+    Timer {
+        running: window.flowDemo
+        interval: 5500
+        onTriggered: editor.apply(-1)
+    }
     readonly property bool ocrDemo: conv.editDemo === "ocr"
-    readonly property bool findDemo: conv.editDemo.startsWith("find:")
+    // "findstop:N:word" searches for the word and stops after N pages, as Stop would.
+    readonly property bool findDemo: conv.editDemo.startsWith("find:") || conv.editDemo.startsWith("findstop:")
     readonly property bool pageDemo: conv.editDemo.startsWith("page:")
     // "box:text" adds a text box; "narrow:" narrows the longest paragraph by its handle.
     readonly property bool boxDemo: conv.editDemo.startsWith("box:")
@@ -4561,12 +5223,13 @@ ApplicationWindow {
         running: window.inplaceDemo
         interval: 3500
         onTriggered: {
-            // The "Revenue grew" line, or else the first right-to-left line.
+            // The "Revenue grew" line, or else the first right-to-left line
+            // or column of vertical writing.
             var k = -1
             for (var i = 0; i < window.textItems.length; i++) {
                 var it = window.textItems[i]
                 if (it.text.indexOf("Revenue grew") === 0) { k = i; break }
-                if (k < 0 && it.rtl) k = i
+                if (k < 0 && (it.rtl || it.vertical)) k = i
             }
             if (k >= 0) window.openEditor(k)
         }
@@ -4577,10 +5240,29 @@ ApplicationWindow {
         onTriggered: {
             var t = conv.editDemo.substring(conv.editDemo.indexOf(":") + 1)
             inPlaceInput.text = t
+            inPlaceVField.text = t
             lineField.text = t
             inPlaceInput.cursorPosition = 12
             inPlaceInput.select(8, 14)
             editor.schedulePreview()
+        }
+    }
+    // "vertical:text" opens the first paragraph of vertical writing in the
+    // paragraph editor and types text in place of its own: the page shows
+    // the new columns as they will be.
+    readonly property bool verticalDemo: conv.editDemo.startsWith("vertical:")
+    Timer {
+        running: window.verticalDemo
+        interval: 4000
+        onTriggered: {
+            window.paragraphMode = true
+            for (var i = 0; i < window.paragraphs.length; i++) {
+                var p = window.paragraphs[i], first = p.items.length > 0 ? window.textItems[p.items[0]] : null
+                if (first && first.vertical) { window.openEditor(i); break }
+            }
+            paraField.selectAll()
+            paraField.remove(0, paraField.length)
+            paraField.insert(0, conv.editDemo.substring(9))
         }
     }
     // "typo:text" types text with mistakes into a paragraph, takes the first
@@ -4926,13 +5608,186 @@ ApplicationWindow {
                 if (els[i].role === "Figure") { window.accessChange([{ elem: els[i].id, alt: "Company logo" }]); window.accessSel = els[i].id; break }
         }
     }
+    // "pdfua": tags the file, describes its pictures, then marks it PDF/UA-1.
+    Timer {
+        running: conv.editDemo === "pdfua"
+        interval: 2500
+        onTriggered: { accessPanel.open(); uaCheck.checked = true }
+    }
+    Timer {
+        running: conv.editDemo === "pdfua"
+        interval: 4500
+        onTriggered: conv.autoTag("en-US")
+    }
+    Timer {
+        running: conv.editDemo === "pdfua"
+        interval: 8500
+        onTriggered: {
+            var list = [{ title: "Quarterly Business Report" }]
+            var els = window.access.elements || []
+            var alts = ["Company logo", "Bar chart of revenue by quarter"]
+            for (var i = 0, k = 0; i < els.length; i++)
+                if (els[i].role === "Figure") list.push({ elem: els[i].id, alt: alts[Math.min(k++, alts.length - 1)] })
+            window.accessChange(list)
+        }
+    }
+    Timer {
+        running: conv.editDemo === "pdfua"
+        interval: 12500
+        onTriggered: conv.markPdfua()
+    }
+    // "structure": the detected structure shown over the page.
+    Timer {
+        running: conv.editDemo === "structure"
+        interval: 2500
+        onTriggered: conv.setStructureVisible(true)
+    }
+    // "shrink": makes the file smaller (medium), the dialog showing how much.
+    Timer {
+        running: conv.editDemo === "shrink"
+        interval: 2500
+        onTriggered: shrinkDialog.open()
+    }
+    Timer {
+        running: conv.editDemo === "shrink"
+        interval: 4000
+        onTriggered: conv.shrinkPdf("medium")
+    }
+    // "fields": a small form under the table: name, country, a check box
+    // and a signature place, with the popup open on another.
+    Timer {
+        running: conv.editDemo === "fields"
+        interval: 3000
+        onTriggered: conv.addFormField(JSON.stringify({ kind: "text", name: "Name", tooltip: "Your full name", page: 1, x: 0.1, y: 0.8, w: 0.36, h: 0.03, value: "Ada Lovelace", required: true }))
+    }
+    Timer {
+        running: conv.editDemo === "fields"
+        interval: 5500
+        onTriggered: conv.addFormField(JSON.stringify({ kind: "combo", name: "Country", page: 1, x: 0.5, y: 0.8, w: 0.2, h: 0.03, options: ["United Kingdom", "France", "Japan"], value: "France" }))
+    }
+    Timer {
+        running: conv.editDemo === "fields"
+        interval: 8000
+        onTriggered: conv.addFormField(JSON.stringify({ kind: "check", name: "Agree", tooltip: "I agree to the terms", page: 1, x: 0.1, y: 0.845, w: 0.025, h: 0.018, value: "on" }))
+    }
+    Timer {
+        running: conv.editDemo === "fields"
+        interval: 10500
+        onTriggered: conv.addFormField(JSON.stringify({ kind: "signature", name: "Approver", page: 1, x: 0.55, y: 0.845, w: 0.3, h: 0.06 }))
+    }
+    Timer {
+        running: conv.editDemo === "fields"
+        interval: 13000
+        onTriggered: {
+            window.drawField = "list"
+            fieldPopup.kind = "list"
+            fieldPopup.box = [0.1, 0.875, 0.2, 0.05]
+            fieldPopup.x = editOverlay.x + 0.15 * editOverlay.width
+            fieldPopup.y = editOverlay.y + 0.08 * editOverlay.height
+            fieldPopup.open()
+            fieldName.text = "Colour"
+            fieldChoices.text = "Red\nGreen\nBlue"
+        }
+    }
+    // "sign:P12": signs the file with P12 (password "test"), shown on the page.
+    Timer {
+        running: conv.editDemo.startsWith("sign:")
+        interval: 2500
+        onTriggered: {
+            signPanel.open()
+            signPanel.certificate = "file://" + conv.editDemo.slice(5)
+            signPassword.text = "test"
+            signReason.text = "Approved"
+            signLocation.text = "London"
+        }
+    }
+    Timer {
+        running: conv.editDemo.startsWith("sign:")
+        interval: 4500
+        onTriggered: signPanel.sign()
+    }
+    // "searchable:WORD": makes the scan searchable, then finds WORD in it.
+    Timer {
+        running: conv.editDemo.startsWith("searchable:")
+        interval: 3000
+        onTriggered: conv.makeSearchable("eng")
+    }
+    Connections {
+        target: conv
+        enabled: conv.editDemo.startsWith("searchable:")
+        // The new version is kept just after the edit finishes.
+        function onEditBusyChanged() { if (!conv.editBusy) searchableFind.start() }
+    }
+    Timer {
+        id: searchableFind
+        interval: 1000
+        onTriggered: {
+            findDialog.open()
+            findField.text = conv.editDemo.substring(11)
+            findDialog.search()
+        }
+    }
+    // "scanedit:FIND=>NEW": recognises the scanned page, rewrites the line
+    // with FIND in it as NEW, then opens the editor on it. NEW written as
+    // "/A/B/C/D" replaces A with B and C with D in the line instead.
+    readonly property bool scanEditDemo: conv.editDemo.startsWith("scanedit:")
+    property string scanDemoOld: ""
+    function scanDemoLine() {
+        var find = conv.editDemo.substring(9).split("=>")[0]
+        for (var i = 0; i < window.textItems.length; i++)
+            if (window.textItems[i].scan && window.textItems[i].text.indexOf(find) >= 0) return i
+        return -1
+    }
+    Timer {
+        running: window.scanEditDemo
+        interval: 3500
+        onTriggered: conv.recognizeOutlined()
+    }
+    Connections {
+        target: conv
+        enabled: window.scanEditDemo
+        function onOcrBusyChanged() {
+            var i = window.scanDemoLine()
+            if (conv.ocrBusy || i < 0 || window.scanDemoOld !== "") return
+            window.scanDemoOld = window.textItems[i].text
+            var text = conv.editDemo.substring(9).split("=>")[1]
+            if (text.startsWith("/")) {
+                var parts = text.substring(1).split("/")
+                text = window.scanDemoOld
+                for (var k = 0; k + 1 < parts.length; k += 2) text = text.replace(parts[k], parts[k + 1])
+            }
+            conv.editRun(i, text, true, "{}")
+        }
+        // The page is recognised again after the edit: the editor opens on
+        // the new line once it is there.
+        function onPageTextJsonChanged() {
+            var i = window.scanDemoLine()
+            if (window.scanDemoOld !== "" && i >= 0 && window.textItems[i].text !== window.scanDemoOld && !conv.editBusy) scanEditOpen.start()
+        }
+    }
+    Timer {
+        id: scanEditOpen
+        interval: 500
+        onTriggered: { var i = window.scanDemoLine(); if (i >= 0) window.openEditor(i) }
+    }
     // "compare:OLD": compares the file with OLD.
     Timer {
         running: conv.editDemo.startsWith("compare:")
         interval: 3000
         onTriggered: conv.compareWith(Qt.url("file://" + conv.editDemo.substring(8)))
     }
-    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare):/.test(conv.editDemo)
+    // "jobs": watches the opened file's folder, then shows the jobs.
+    Timer {
+        running: conv.editDemo === "jobs"
+        interval: 2000
+        onTriggered: conv.setWatchFolderUrl("file://" + conv.inputPath.substring(0, conv.inputPath.lastIndexOf("/")))
+    }
+    Timer {
+        running: conv.editDemo === "jobs"
+        interval: 8000
+        onTriggered: jobsPopup.open()
+    }
+    readonly property bool namedDemo: conv.editDemo === "ocr" || conv.editDemo === "history" || conv.editDemo === "access" || conv.editDemo === "pdfua" || conv.editDemo === "recover" || conv.editDemo.startsWith("autosave:") || /^(para|find|findstop|page|box|narrow|rich|clip|form|join|spell|regex|inplace0?|typo|look|feat0?|link0?|linkp|shape|link-add|marks|comment|compare|searchable|scanedit|sign|flow|vertical):/.test(conv.editDemo) || conv.editDemo === "fields" || conv.editDemo === "shrink" || conv.editDemo === "structure" || conv.editDemo === "jobs"
     Timer {
         running: window.richDemo
         interval: 4000
@@ -4995,7 +5850,7 @@ ApplicationWindow {
         interval: 3500
         onTriggered: {
             findDialog.open()
-            findField.text = conv.editDemo.substring(5)
+            findField.text = conv.editDemo.startsWith("find:") ? conv.editDemo.substring(5) : conv.editDemo.replace(/^findstop:\d+:/, "")
             findDialog.search()
         }
     }
@@ -5022,8 +5877,12 @@ ApplicationWindow {
             var k = 0
             for (var i = 0; i < window.paragraphs.length; i++)
                 if (window.paragraphs[i].lines > window.paragraphs[k].lines) k = i
+            if (window.flowDemo)
+                for (i = 0; i < window.paragraphs.length; i++)
+                    if (window.paragraphs[i].lines >= 3) { k = i; break }
             window.openEditor(k)
             paraField.insert(paraField.length, " " + conv.editDemo.substring(5))
+            if (window.flowDemo) flowBox.checked = true
             editor.schedulePreview()
         }
     }
@@ -5042,7 +5901,7 @@ ApplicationWindow {
     }
     Timer {
         running: conv.screenshotPath.length > 0
-        interval: conv.editDemo.startsWith("comment:") ? 15000 : conv.editDemo === "history" ? 11500 : conv.editDemo === "access" ? 13000 : conv.editDemo.length > 0 ? 10500 : 6000
+        interval: conv.editDemo.startsWith("scanedit:") ? 22000 : conv.editDemo.startsWith("comment:") || conv.editDemo.startsWith("searchable:") ? 15000 : conv.editDemo === "history" ? 11500 : conv.editDemo === "access" ? 13000 : conv.editDemo === "pdfua" ? 18000 : conv.editDemo === "fields" ? 15500 : conv.editDemo.length > 0 ? 10500 : 6000
         onTriggered: conv.autoConvert ? conv.convert() : window.screenshot()
     }
     Connections {

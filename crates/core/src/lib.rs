@@ -19,9 +19,11 @@
 #![allow(clippy::needless_range_loop)]
 
 pub mod annots;
+pub mod batch;
 pub mod docx;
 pub mod edit;
 pub mod embed;
+pub mod export;
 pub mod extract;
 pub mod fonts;
 pub mod layout;
@@ -32,8 +34,10 @@ pub mod model;
 pub mod ocr;
 pub mod pages;
 pub mod reflow;
+pub mod robustness;
 pub mod scan;
 pub mod structure;
+pub mod truetype;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -122,6 +126,9 @@ pub struct ConvertOptions {
     pub threads: Option<usize>,
     /// Explicit path to the PDFium library (file or directory).
     pub pdfium_path: Option<PathBuf>,
+    /// The kind of file to write (None = from the output's extension, Word
+    /// when it names none of the others).
+    pub format: Option<export::OutputFormat>,
 }
 
 impl Default for ConvertOptions {
@@ -148,6 +155,7 @@ impl Default for ConvertOptions {
             picture_text: true,
             threads: None,
             pdfium_path: None,
+            format: None,
         }
     }
 }
@@ -177,6 +185,8 @@ pub struct ConvertReport {
     pub embedded_fonts: Vec<String>,
     /// Language used for OCR, if any page was recognised.
     pub ocr_language: Option<String>,
+    /// How headers/footers with running titles (chapter, section) were written.
+    pub running_heads: Option<String>,
 }
 
 /// Cooperative cancellation flag.
@@ -230,13 +240,13 @@ pub fn load_pdfium(explicit: Option<&Path>) -> anyhow::Result<Pdfium> {
             continue;
         }
         match Pdfium::bind_to_library(c) {
-            Ok(b) => return Ok(Pdfium::new(b)),
+            Ok(b) => return Ok(new_pdfium(b)),
             Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => return Ok(Pdfium::default()),
             Err(e) => errors.push(format!("{}: {e}", c.display())),
         }
     }
     match Pdfium::bind_to_system_library() {
-        Ok(b) => Ok(Pdfium::new(b)),
+        Ok(b) => Ok(new_pdfium(b)),
         Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => Ok(Pdfium::default()),
         Err(e) => {
             errors.push(format!("system library: {e}"));
@@ -246,6 +256,35 @@ pub fn load_pdfium(explicit: Option<&Path>) -> anyhow::Result<Pdfium> {
                 errors.join("; ")
             ))
         }
+    }
+}
+
+/// Seconds since 1970 (UTC): the time written into edited PDFs (comment and
+/// modification dates, `{date}` in headers) and kept with each version.
+/// `SOURCE_DATE_EPOCH` fixes it, so the output of tests and builds can be
+/// reproduced.
+pub(crate) fn unix_now() -> u64 {
+    if let Some(t) = std::env::var("SOURCE_DATE_EPOCH").ok().and_then(|v| v.trim().parse().ok()) {
+        return t;
+    }
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Starts PDFium. With `PDF2WORD_FONT_DIRS` set (folders separated like
+/// PATH), PDFium looks for the fonts a PDF does not embed in those folders
+/// only, as the installed-font search does, so pages render the same on
+/// every machine with those folders.
+fn new_pdfium(bindings: Box<dyn PdfiumLibraryBindings>) -> Pdfium {
+    let dirs: Vec<String> = std::env::var_os("PDF2WORD_FONT_DIRS")
+        .map(|v| std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    if dirs.is_empty() {
+        return Pdfium::new(bindings);
+    }
+    let paths: Vec<&str> = dirs.iter().map(String::as_str).collect();
+    match PdfiumLibraryConfig::new().set_user_font_paths(&paths) {
+        Ok(config) => Pdfium::new_with_config(bindings, config),
+        Err(_) => Pdfium::new(bindings),
     }
 }
 
@@ -318,6 +357,7 @@ pub fn convert(
         })?;
     let total = document.pages().len() as usize;
     progress(Progress::Opened { pages: total });
+    let extract_opts = with_annotation_details(&opts.extract, input, opts.password.as_deref());
 
     let selection: Vec<usize> = match &opts.pages {
         Some(spec) => parse_page_range(spec, total)?,
@@ -382,8 +422,8 @@ pub fn convert(
                 bail!("conversion cancelled");
             }
             progress(Progress::PageStarted { page: index + 1, done, total: selection.len() });
-            let page = document.pages().get(index as PdfPageIndex)?;
-            let (mut raw, stats) = extract::extract_page(&document, &page, index, &opts.extract).with_context(|| format!("page {}", index + 1))?;
+            let page = extract::read_only(document.pages().get(index as PdfPageIndex)?);
+            let (mut raw, stats) = extract::extract_page(&document, &page, index, &extract_opts).with_context(|| format!("page {}", index + 1))?;
 
             // A scanned page with an invisible OCR text layer: drop the scan image, keep the text.
             if stats.invisible_chars > stats.visible_chars && stats.invisible_chars > 0 {
@@ -409,7 +449,7 @@ pub fn convert(
                         let rx = job_rx.clone();
                         let tx = done_tx.clone();
                         let settings = ocr_settings.clone();
-                        let (dpi, eopts, straighten) = (opts.ocr_dpi, &opts.extract, opts.straighten_scans);
+                        let (dpi, eopts, straighten) = (opts.ocr_dpi, &extract_opts, opts.straighten_scans);
                         scope.spawn(move || {
                             let mut engine: Option<Result<ocr::OcrEngine, String>> = None;
                             loop {
@@ -479,13 +519,11 @@ pub fn convert(
     let mut structure = model::DocStructure::default();
     // Page counts are only meaningful when the whole document is converted.
     let total_pages = if selection.len() == total { total } else { 0 };
-    let mut hf_layouts: Vec<(usize, f32, f32)> = Vec::new(); // (which, margin_left, margin_right)
     let mut number_offset = 0i64;
     if opts.headers_footers {
         let hf = structure::extract_headers_footers(&mut raws);
         number_offset = hf.number_offset;
-        let mut build = |(raw, src): (model::RawPage, usize), which: usize| {
-            let footer = which % 2 == 1;
+        let build = |(raw, src): (model::RawPage, usize), footer: bool| {
             let l = layout::analyse_page(&raw, &opts.layout);
             let mut blocks = l.blocks;
             let printed = (src as i64 + 1 + hf.number_offset).max(1) as usize;
@@ -496,13 +534,31 @@ pub fn convert(
             structure::unwrap_single_cell_tables(&mut blocks);
             let height = (content_bottom - content_top).max(0.0).max(structure::blocks_height(&blocks));
             let distance = if footer { (raw.height - content_bottom).max(0.0) } else { l.margin_top };
-            hf_layouts.push((which, l.margin_left, l.margin_right));
-            model::HeaderFooter { blocks, distance, height }
+            model::HeaderFooter { blocks, distance, height, margins: (l.margin_left, l.margin_right) }
         };
-        structure.header = hf.header.map(|h| build(h, 0));
-        structure.footer = hf.footer.map(|f| build(f, 1));
-        structure.header_even = hf.header_even.map(|h| build(h, 2));
-        structure.footer_even = hf.footer_even.map(|f| build(f, 3));
+        // Running titles: the header/footer of the page's side with the page's title.
+        for (footer, titles) in [(false, &hf.running_header), (true, &hf.running_footer)] {
+            let (main, even_template) = if footer { (&hf.footer, &hf.footer_even) } else { (&hf.header, &hf.header_even) };
+            let heads = if footer { &mut structure.running_footer } else { &mut structure.running_header };
+            let mut seen: std::collections::HashMap<(bool, String), usize> = Default::default();
+            for t in titles {
+                let even = t.even && even_template.is_some();
+                let Some((template, src)) = (if even { even_template } else { main }) else { continue };
+                let variant = *seen.entry((even, t.text.clone())).or_insert_with(|| {
+                    let mut raw = template.clone();
+                    let base = raw.styles.len();
+                    raw.styles.extend(t.raw.styles.iter().cloned());
+                    raw.glyphs.extend(t.raw.glyphs.iter().map(|g| model::Glyph { style: g.style + base, link: None, ..g.clone() }));
+                    heads.variants.push(build((raw, *src), footer));
+                    heads.variants.len() - 1
+                });
+                heads.pages.insert(t.page, model::RunningPage { variant, text: t.text.clone(), even });
+            }
+        }
+        structure.header = hf.header.map(|h| build(h, false));
+        structure.footer = hf.footer.map(|f| build(f, true));
+        structure.header_even = hf.header_even.map(|h| build(h, false));
+        structure.footer_even = hf.footer_even.map(|f| build(f, true));
         structure.pages_without_header = hf.pages_without_header.clone();
         structure.page_numbers = hf.page_numbers.clone();
         structure.pages_without_footer = hf.pages_without_footer.clone();
@@ -533,16 +589,9 @@ pub fn convert(
         };
         let ml = median(layouts.iter().map(|l| l.margin_left).collect());
         let mr = median(layouts.iter().map(|l| l.margin_right).collect());
-        for (which, l, r) in hf_layouts {
-            let target = match which {
-                0 => structure.header.as_mut(),
-                1 => structure.footer.as_mut(),
-                2 => structure.header_even.as_mut(),
-                _ => structure.footer_even.as_mut(),
-            };
-            if let Some(hf) = target {
-                structure::shift_blocks(&mut hf.blocks, l - ml, r - mr);
-            }
+        for hf in structure.headers_footers_mut() {
+            let (l, r) = hf.margins;
+            structure::shift_blocks(&mut hf.blocks, l - ml, r - mr);
         }
     }
 
@@ -557,6 +606,13 @@ pub fn convert(
         }
     }
     structure::mark_header_rows(&mut layouts);
+    report.running_heads = structure::running_title_fields(&layouts, &mut structure, opts.layout_mode != LayoutMode::Continuous);
+    if report.running_heads.is_none() && opts.layout_mode != LayoutMode::Continuous {
+        let n = structure.running_header.variants.len() + structure.running_footer.variants.len();
+        if n > 0 {
+            report.running_heads = Some(format!("running titles kept page by page ({n} header/footer variants)"));
+        }
+    }
     navigate::insert_controls(&mut layouts, &fields);
     if opts.annotations {
         navigate::attach_comments(&mut layouts, comments, &mut structure);
@@ -589,10 +645,12 @@ pub fn convert(
         structure.styles = structure::assign_styles(&mut layouts, &mut structure.footnotes);
         structure.styles.extend(toc_styles);
     }
+    let format = opts.format.unwrap_or_else(|| export::OutputFormat::from_path(output));
     let mut embedded = Vec::new();
-    if opts.embed_fonts {
+    // Only Word files carry the PDF's fonts.
+    if opts.embed_fonts && format == export::OutputFormat::Docx {
         match embed::read_pdf_fonts(input, opts.password.as_deref()) {
-            Ok(programs) => embedded = embed::select(&layouts, &programs),
+            Ok(programs) => embedded = embed::select(&mut layouts, &mut structure, &programs),
             Err(e) => log::debug!("font embedding skipped: {e}"),
         }
     }
@@ -604,7 +662,7 @@ pub fn convert(
             }
         }
         metrics::compensate(&mut layouts, &library);
-        for hf in [structure.header.as_mut(), structure.footer.as_mut(), structure.header_even.as_mut(), structure.footer_even.as_mut()].into_iter().flatten() {
+        for hf in structure.headers_footers_mut() {
             metrics::compensate_blocks(&mut hf.blocks, &library);
         }
         for f in &mut structure.footnotes {
@@ -619,15 +677,19 @@ pub fn convert(
     meta.fonts = embedded;
     meta.structure = structure;
     meta.first_page_number = (selection.first().map(|p| *p as i64 + 1).unwrap_or(1) + number_offset).max(1) as usize;
-    let tmp = output.with_extension("docx.part");
-    {
-        let file = std::fs::File::create(&tmp).with_context(|| format!("cannot create {}", tmp.display()))?;
-        let mut buf = std::io::BufWriter::new(file);
-        docx::write_docx(&mut buf, &layouts, &meta, opts.layout_mode)?;
-        use std::io::Write;
-        buf.flush()?;
+    if format == export::OutputFormat::Docx {
+        let tmp = output.with_extension("docx.part");
+        {
+            let file = std::fs::File::create(&tmp).with_context(|| format!("cannot create {}", tmp.display()))?;
+            let mut buf = std::io::BufWriter::new(file);
+            docx::write_docx(&mut buf, &layouts, &meta, opts.layout_mode)?;
+            use std::io::Write;
+            buf.flush()?;
+        }
+        std::fs::rename(&tmp, output).with_context(|| format!("cannot write {}", output.display()))?;
+    } else {
+        export::write(format, output, &layouts, &meta)?;
     }
-    std::fs::rename(&tmp, output).with_context(|| format!("cannot write {}", output.display()))?;
     report.pages = layouts.len();
     progress(Progress::Finished { output: output.to_path_buf() });
     Ok(report)
@@ -671,7 +733,7 @@ fn default_language(installed: &[String]) -> String {
 
 /// OCR language for `auto`: from the document's own text, or from a quick
 /// recognition of the first scanned page, limited to installed languages.
-fn choose_language(document: &PdfDocument, selection: &[usize], first_scan: &image::DynamicImage, opts: &ConvertOptions, warn: &mut dyn FnMut(String)) -> String {
+pub(crate) fn choose_language(document: &PdfDocument, selection: &[usize], first_scan: &image::DynamicImage, opts: &ConvertOptions, warn: &mut dyn FnMut(String)) -> String {
     let installed = scan::available_languages(opts.ocr.tessdata.as_deref());
     let fallback = default_language(&installed);
     // Text layers of the converted pages.
@@ -786,13 +848,23 @@ pub struct StructureBox {
     pub label: String,
 }
 
+/// Extraction options with the annotations' colours and styles read from
+/// the file (once for all pages).
+fn with_annotation_details(opts: &extract::ExtractOptions, input: &Path, password: Option<&str>) -> extract::ExtractOptions {
+    let mut o = opts.clone();
+    if o.annotations.is_none() {
+        o.annotations = annots::read_details(input, password).map(std::sync::Arc::new);
+    }
+    o
+}
+
 /// The structure the converter finds on one page (without OCR), for previews.
 pub fn page_structure(input: &Path, password: Option<&str>, page: usize, pdfium_path: Option<&Path>) -> anyhow::Result<Vec<StructureBox>> {
     let pdfium = load_pdfium(pdfium_path)?;
     let document = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
-    let p = document.pages().get(page as PdfPageIndex)?;
+    let p = extract::read_only(document.pages().get(page as PdfPageIndex)?);
     let opts = ConvertOptions::default();
-    let (raw, _) = extract::extract_page(&document, &p, page, &opts.extract)?;
+    let (raw, _) = extract::extract_page(&document, &p, page, &with_annotation_details(&opts.extract, input, password))?;
     let mut layouts = vec![layout::analyse_page(&raw, &opts.layout)];
     layout::detect_headings(&mut layouts);
     structure::detect_lists(&mut layouts);
@@ -808,11 +880,17 @@ pub fn page_structure(input: &Path, password: Option<&str>, page: usize, pdfium_
         for b in blocks {
             match b {
                 model::Block::Paragraph(p) => {
-                    let math = p.inlines.iter().any(|i| matches!(i, model::Inline::Math(_))) && p.plain_text().trim().len() < 3;
+                    // Maths with at most punctuation around it.
+                    let math = p.inlines.iter().any(|i| matches!(i, model::Inline::Math(_)))
+                        && p.inlines.iter().all(|i| match i {
+                            model::Inline::Math(_) => true,
+                            model::Inline::Text { text, .. } => text.trim().chars().count() < 3,
+                            _ => false,
+                        });
                     let (kind, label) = match (p.heading, p.list, math) {
                         (Some(h), _, _) => ("heading", format!("Heading {h}")),
                         (_, Some(l), _) => ("list", format!("List item (level {})", l.level + 1)),
-                        (_, _, true) => ("equation", "Equation".to_string()),
+                        (_, _, true) => ("equation", p.inlines.iter().find_map(|i| if let model::Inline::Math(m) = i { Some(math::describe(m)) } else { None }).unwrap_or_default()),
                         _ => ("paragraph", format!("Paragraph, {} line{}", p.n_lines, if p.n_lines == 1 { "" } else { "s" })),
                     };
                     push(kind, p.bbox, label);
@@ -851,7 +929,8 @@ pub fn page_structure(input: &Path, password: Option<&str>, page: usize, pdfium_
     }
     for tb in &l.text_boxes {
         let (w, h) = if (tb.rotation.rem_euclid(180.0) - 90.0).abs() < 2.0 { (tb.height, tb.width) } else { (tb.width, tb.height) };
-        push("textbox", model::Rect::new(tb.cx - w / 2.0, tb.cy - h / 2.0, tb.cx + w / 2.0, tb.cy + h / 2.0), "Text box".into());
+        let label = if tb.annotation { "Text box (a free-text annotation)" } else { "Text box" };
+        push("textbox", model::Rect::new(tb.cx - w / 2.0, tb.cy - h / 2.0, tb.cx + w / 2.0, tb.cy + h / 2.0), label.into());
     }
     for c in &raw.comments {
         push("comment", c.bbox, format!("Comment: {}", c.text.chars().take(60).collect::<String>()));

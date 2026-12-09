@@ -70,7 +70,8 @@ fn is_list_marker(s: &str) -> bool {
         return false;
     }
     let numeric = inner.chars().all(|c| c.is_ascii_digit() || c == '.');
-    let alpha = inner.chars().count() == 1 && inner.chars().all(|c| c.is_ascii_alphabetic());
+    // A letter of any alphabet (a), א., أ.), as drawn or in presentation form.
+    let alpha = inner.chars().count() == 1 && inner.chars().all(|c| c.is_alphabetic());
     let roman = inner.chars().all(|c| "ivxlcIVXLC".contains(c)) && inner.len() <= 4;
     numeric || alpha || roman
 }
@@ -89,6 +90,19 @@ fn same_line(a_box: &Rect, a_base: f32, a_size: f32, b_box: &Rect, b_base: f32, 
 
 fn seg_text(raw: &RawPage, seg: &Seg) -> String {
     seg.glyphs.iter().map(|&i| raw.glyphs[i].ch).collect()
+}
+
+/// The segment is mostly right-to-left letters.
+fn seg_rtl(raw: &RawPage, seg: &Seg) -> bool {
+    let (mut r, mut l) = (0, 0);
+    for &i in &seg.glyphs {
+        match char_dir(raw.glyphs[i].ch) {
+            Dir::R => r += 1,
+            Dir::L => l += 1,
+            _ => {}
+        }
+    }
+    r > l
 }
 
 fn build_segments(raw: &RawPage) -> Vec<Seg> {
@@ -140,7 +154,9 @@ fn build_segments(raw: &RawPage) -> Vec<Seg> {
                 if same_line(&a.bbox, a.baseline, a.size, &b.bbox, b.baseline, b.size) {
                     let (l, r) = if a.bbox.x0 <= b.bbox.x0 { (a, b) } else { (b, a) };
                     let gap = r.bbox.x0 - l.bbox.x1;
-                    let marker_join = is_list_marker(&seg_text(raw, l)) && gap <= 4.0 * size && gap > 0.0;
+                    let marker_join = (is_list_marker(&seg_text(raw, l)) || (is_list_marker(&logical_marker(&seg_text(raw, r))) && seg_rtl(raw, l)))
+                        && gap <= 4.0 * size
+                        && gap > 0.0;
                     if gap <= SPLIT_GAP * size || marker_join {
                         let b = segs.remove(j);
                         let a = &mut segs[i];
@@ -892,9 +908,16 @@ struct Line {
     /// Height of the line's main-size text (without super/subscripts).
     main_height: f32,
     all_bold: bool,
-    /// x position where the text after a list marker starts.
+    /// x position where the text after a list marker starts (in mirrored
+    /// coordinates for right-to-left lines).
     marker_text_x: Option<f32>,
     starts_with_marker: bool,
+    /// Visual x where the gap after (left-to-right) or before (right-to-left)
+    /// a list marker ends: a tab goes there.
+    marker_gap_x: Option<f32>,
+    /// A right-to-left list marker at the line's right end: where the text
+    /// before it ends and where the marker starts (visual x).
+    rtl_marker: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -957,6 +980,8 @@ impl Emitter<'_> {
                     all_bold: false,
                     marker_text_x: None,
                     starts_with_marker: false,
+                    marker_gap_x: None,
+                    rtl_marker: None,
                 }),
             }
         }
@@ -994,7 +1019,36 @@ impl Emitter<'_> {
                     l.starts_with_marker = true;
                     if nx - end_x > 0.4 * l.size {
                         l.marker_text_x = Some(nx);
+                        l.marker_gap_x = Some(nx);
                     }
+                }
+            }
+            // Right-to-left list marker: the last "word" of the line, after a gap
+            // (used when the line turns out to be right-to-left).
+            let last_seg = &segs[*l.segs.last().unwrap()];
+            let mut word = String::new();
+            let mut start_x = last_seg.bbox.x1;
+            let mut text_end = None;
+            for k in (0..last_seg.glyphs.len()).rev() {
+                let g = &raw.glyphs[last_seg.glyphs[k]];
+                if let Some(&ni) = last_seg.glyphs.get(k + 1) {
+                    // By the gap alone: the whitespace flags follow the logical
+                    // order the text was extracted in, not this visual one.
+                    let next = &raw.glyphs[ni];
+                    if next.bbox.x0 - g.bbox.x1 > 0.25 * gsize(raw, next) {
+                        text_end = Some(g.bbox.x1);
+                        break;
+                    }
+                }
+                word.insert(0, g.ch);
+                start_x = g.bbox.x0;
+            }
+            if text_end.is_none() && l.segs.len() > 1 {
+                text_end = Some(segs[l.segs[l.segs.len() - 2]].bbox.x1);
+            }
+            if let Some(te) = text_end {
+                if start_x - te > 0.4 * l.size && is_list_marker(&logical_marker(&word)) {
+                    l.rtl_marker = Some((te, start_x));
                 }
             }
         }
@@ -1118,10 +1172,13 @@ impl Emitter<'_> {
             let seg = &segs[s];
             if si > 0 {
                 let gap = seg.bbox.x0 - prev_x1.unwrap_or(seg.bbox.x0);
-                let is_marker_gap = si == 1 && line.marker_text_x.is_some_and(|x| (x - seg.bbox.x0).abs() < 1.0);
+                let is_marker_gap = line.marker_gap_x.is_some_and(|x| (x - seg.bbox.x0).abs() < 1.0);
                 if (allow_tabs && gap > SPLIT_GAP * line_size) || is_marker_gap {
                     out.push(Atom::Tab);
-                    tabs.push(TabStop { pos: seg.bbox.x0 - frame.x0, kind: TabKind::Left, leader: false });
+                    // (A right-to-left marker's tab needs no stop: the list indent serves.)
+                    if line.rtl_marker.is_none() || !is_marker_gap {
+                        tabs.push(TabStop { pos: seg.bbox.x0 - frame.x0, kind: TabKind::Left, leader: false });
+                    }
                 } else {
                     out.push(Atom::Space);
                 }
@@ -1133,12 +1190,26 @@ impl Emitter<'_> {
                 let size = base_style.size;
                 if let Some(lx) = last_x1 {
                     let gap = g.bbox.x0 - lx;
-                    let marker_gap = line.marker_text_x.is_some_and(|x| si == 0 && (x - g.bbox.x0).abs() < 0.5);
+                    let marker_gap = line.marker_gap_x.is_some_and(|x| (x - g.bbox.x0).abs() < 0.5);
                     if marker_gap {
                         out.push(Atom::Tab);
-                        tabs.push(TabStop { pos: g.bbox.x0 - frame.x0, kind: TabKind::Left, leader: false });
+                        if line.rtl_marker.is_none() {
+                            tabs.push(TabStop { pos: g.bbox.x0 - frame.x0, kind: TabKind::Left, leader: false });
+                        }
                     } else if (g.space_before && gap > 0.06 * size) || gap > 0.22 * size.min(line_size) {
                         out.push(Atom::Space);
+                    }
+                }
+                // The two letters of the Arabic lam-alef ligature (one glyph)
+                // share its box: they stay one atom, in the order they were
+                // extracted, which is their reading order.
+                if let Some(Atom::Char { text, glyph: pg, .. }) = out.last_mut() {
+                    let p = &raw.glyphs[*pg];
+                    let alef = |c: char| matches!(c, '\u{627}' | '\u{622}' | '\u{623}' | '\u{625}');
+                    let pair = (p.ch == '\u{644}' && alef(g.ch)) || (alef(p.ch) && g.ch == '\u{644}');
+                    if pair && p.bbox.width() > 0.0 && (p.bbox.x0 - g.bbox.x0).abs() < 0.01 && (p.bbox.x1 - g.bbox.x1).abs() < 0.01 && p.baseline == g.baseline {
+                        text.push_str(&normalize_presentation_form(&expand_ligature(g.ch)));
+                        continue;
                     }
                 }
                 last_x1 = Some(g.bbox.x1);
@@ -2108,9 +2179,27 @@ fn mirror_rect(r: Rect, frame: Frame) -> Rect {
 
 fn mirror_line(l: &mut Line, frame: Frame) {
     l.bbox = mirror_rect(l.bbox, frame);
-    // List markers are not reconstructed for right-to-left text.
-    l.marker_text_x = None;
-    l.starts_with_marker = false;
+    // The list marker is the one at the right end, and the text after it
+    // starts (in reading order) where its text ends on the left.
+    let m = frame.x0 + frame.x1;
+    l.starts_with_marker = l.rtl_marker.is_some();
+    l.marker_text_x = l.rtl_marker.map(|(text_end, _)| m - text_end);
+    l.marker_gap_x = l.rtl_marker.map(|(_, marker_x)| marker_x);
+}
+
+/// The logical text of a list marker drawn right to left (".1" for "1.",
+/// ".א" for "א.", "(1)" for "(1)"): digit runs keep their order, other
+/// characters are reversed and mirrored.
+fn logical_marker(visual: &str) -> String {
+    let mut pieces: Vec<String> = Vec::new();
+    for c in visual.trim().chars() {
+        match pieces.last_mut() {
+            Some(p) if c.is_ascii_digit() && p.chars().all(|d| d.is_ascii_digit()) => p.push(c),
+            _ => pieces.push(c.to_string()),
+        }
+    }
+    pieces.reverse();
+    pieces.into_iter().map(|p| if p.chars().all(|d| d.is_ascii_digit()) { p } else { p.chars().map(mirror_char).collect() }).collect()
 }
 
 /// Turns a left-to-right ordered table into a right-to-left (bidiVisual) one.
@@ -2207,7 +2296,19 @@ fn atoms_to_inlines(atoms: Vec<Atom>) -> Vec<Inline> {
             }
             Atom::Char { text, style, link, width, tracking, .. } => {
                 if pending_space {
-                    let st = prev_style.clone().unwrap_or_else(|| style.clone());
+                    let mut st = prev_style.clone().unwrap_or_else(|| style.clone());
+                    // Highlights, underlines and strike-outs end with the word.
+                    if style.highlight.is_none() {
+                        st.highlight = None;
+                    }
+                    if !style.underline {
+                        st.underline = false;
+                        st.underline_color = None;
+                        st.underline_wavy = false;
+                    }
+                    if !style.strike {
+                        st.strike = false;
+                    }
                     push(&mut out, " ", &st, None, 0.0, 0.0);
                     pending_space = false;
                 }
@@ -2341,6 +2442,7 @@ fn rotated_text_boxes(raw: &RawPage) -> Vec<TextBox> {
             height: 1.3 * size,
             rotation: (360.0 - a).rem_euclid(360.0),
             vertical: false,
+            ..Default::default()
         });
     }
     boxes
@@ -2392,6 +2494,7 @@ fn vertical_text_boxes(raw: &mut RawPage) -> Vec<TextBox> {
             height: bbox.height() * 1.04 + 2.0,
             rotation: 0.0,
             vertical: true,
+            ..Default::default()
         });
         for i in chain {
             used[i] = true;
@@ -2414,6 +2517,7 @@ pub fn analyse_page(raw_in: &RawPage, opts: &LayoutOptions) -> PageLayout {
     apply_decorations(&mut raw);
     let mut text_boxes = rotated_text_boxes(&raw);
     text_boxes.extend(vertical_text_boxes(&mut raw));
+    text_boxes.append(&mut raw.annotation_boxes);
     let segs = build_segments(&raw);
 
     let mut char_sizes: Vec<f32> = raw.glyphs.iter().map(|g| raw.styles[g.style].size).collect();

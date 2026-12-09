@@ -26,6 +26,11 @@ struct FLine {
     left: f64,
     top: f64,
     bottom: f64,
+    width: f64,
+    /// Top of the line (or of the line of the paragraph it replaces) before
+    /// the edit: a picture between two lines then is not part of the space
+    /// kept between them once the first has moved past it.
+    orig_top: f64,
     /// Where it was (display points: left, top).
     from: (f64, f64),
     /// The paragraph it belongs to (lines of one paragraph are kept together
@@ -144,6 +149,100 @@ fn next_column(a: &Analysis, body: &[usize], right: f64, width: f64) -> Option<f
     body.iter().map(|l| line_box(a, *l)).filter(|b| b[0] >= right - 1.0 && b[2] - b[0] >= 0.25 * width).map(|b| b[0]).reduce(f64::min)
 }
 
+/// What text flowing down a column goes around and leaves where it is
+/// (display points: left, top, right, bottom): pictures, and drawings that
+/// touch each other taken together (a table's grid with its shading, a frame,
+/// a chart). A drawing over two or more lines of text keeps them in place
+/// (the lines of a table or a framed note do not flow); one over a single line
+/// (a highlight, an underline) does not count, nor does what lies behind the
+/// boxes in `clear` (the edited paragraph's background) or covers most of the
+/// page.
+fn fixed_blocks(a: &Analysis, body: &[usize], clear: &[[f64; 4]]) -> Vec<[f64; 4]> {
+    let (w, h) = (a.tf.width() as f64, a.tf.height() as f64);
+    let mut boxes: Vec<[f64; 4]> = a
+        .po
+        .obstacles
+        .iter()
+        .map(|r| {
+            let p = a.tf.point(r[0] as f32, r[1] as f32);
+            let q = a.tf.point(r[2] as f32, r[3] as f32);
+            [p.0.min(q.0) as f64, p.1.min(q.1) as f64, p.0.max(q.0) as f64, p.1.max(q.1) as f64]
+        })
+        .filter(|o| o[3] - o[1] < 0.9 * h)
+        .collect();
+    // Drawings that touch become one block.
+    if boxes.len() <= 4000 {
+        let touch = |x: &[f64; 4], y: &[f64; 4]| x[0] <= y[2] + 1.0 && y[0] <= x[2] + 1.0 && x[1] <= y[3] + 1.0 && y[1] <= x[3] + 1.0;
+        let mut merged = true;
+        while merged {
+            merged = false;
+            let mut out: Vec<[f64; 4]> = Vec::with_capacity(boxes.len());
+            for b in boxes {
+                match out.iter_mut().find(|o| touch(o, &b)) {
+                    Some(o) => {
+                        *o = [o[0].min(b[0]), o[1].min(b[1]), o[2].max(b[2]), o[3].max(b[3])];
+                        merged = true;
+                    }
+                    None => out.push(b),
+                }
+            }
+            boxes = out;
+        }
+    }
+    let lines: Vec<[f64; 4]> = body.iter().map(|l| line_box(a, *l)).collect();
+    let overlap = |x: &[f64; 4], y: &[f64; 4]| x[0] < y[2] && x[2] > y[0] && x[1] < y[3] && x[3] > y[1];
+    let inside = |b: &[f64; 4], l: &[f64; 4]| {
+        let (cx, cy) = (0.5 * (l[0] + l[2]), 0.5 * (l[1] + l[3]));
+        cx > b[0] && cx < b[2] && cy > b[1] && cy < b[3]
+    };
+    boxes
+        .into_iter()
+        .filter(|b| b[3] - b[1] >= 3.0 && b[2] - b[0] >= 3.0 && (b[3] - b[1]) * (b[2] - b[0]) < 0.5 * w * h)
+        .filter(|b| !clear.iter().any(|c| overlap(b, c)))
+        .filter(|b| {
+            let over = lines.iter().filter(|l| overlap(b, l)).count();
+            over == 0 || lines.iter().filter(|l| inside(b, l)).count() >= 2
+        })
+        .collect()
+}
+
+/// A line that stays where it is (inside a table, frame or chart).
+fn fixed_line(a: &Analysis, l: usize, blocks: &[[f64; 4]]) -> bool {
+    let b = line_box(a, l);
+    let (cx, cy) = (0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3]));
+    blocks.iter().any(|o| cx > o[0] && cx < o[2] && cy > o[1] && cy < o[3])
+}
+
+/// Moves lines down past the pictures in their way, each line keeping its
+/// space to the line before (less a picture that stood between them).
+fn pack(lines: &mut [FLine], obstacles: &[[f64; 4]], gap: f64) {
+    let across = |l: &FLine, o: &[f64; 4]| (l.left + l.width).min(o[2]) - l.left.max(o[0]) > 0.2 * l.width.min(o[2] - o[0]).max(1.0);
+    // (original top, proposed bottom, new bottom) of the line before.
+    let mut prev: Option<(f64, f64, f64)> = None;
+    for l in lines.iter_mut() {
+        let h = l.bottom - l.top;
+        let mut top = l.top;
+        if let Some((porig, pbottom, nbottom)) = prev {
+            let mut space = l.top - pbottom;
+            for o in obstacles.iter().filter(|o| across(l, o)) {
+                let c = 0.5 * (o[1] + o[3]);
+                if c > porig && c < l.orig_top && o[3] <= nbottom {
+                    space -= o[3] - o[1];
+                }
+            }
+            top = top.max(nbottom + space.max(gap.min(l.top - pbottom).max(0.0)));
+        }
+        for _ in 0..obstacles.len() {
+            let Some(o) = obstacles.iter().filter(|o| across(l, o) && o[1] < top + h - 0.5 && o[3] > top + 0.5).map(|o| o[3]).reduce(f64::max) else { break };
+            top = o + gap.max(0.5 * h);
+        }
+        prev = Some((l.orig_top, l.bottom, top + h));
+        let d = top - l.top;
+        l.top += d;
+        l.bottom += d;
+    }
+}
+
 impl Session<'_, '_> {
     fn untouched(a: &Analysis, l: usize, touched: &HashSet<ObjPath>) -> bool {
         a.lines[l].runs.iter().all(|r| a.run_paths(*r).iter().all(|p| !touched.contains(p)))
@@ -161,22 +260,24 @@ impl Session<'_, '_> {
         let mut start: Vec<FLine> = (0..w.lines.len())
             .map(|i| {
                 let top = b0[1] + i as f64 * step;
-                FLine { src: LineSrc::Wrapped(i), left: col_left, top, bottom: top + h0, from: (col_left, top), group: Some(WRAPPED) }
+                FLine { src: LineSrc::Wrapped(i), left: col_left, top, bottom: top + h0, width: col_width, orig_top: b0[1] + i.min(w.old_lines.saturating_sub(1)) as f64 * step, from: (col_left, top), group: Some(WRAPPED) }
             })
             .collect();
         let grown = (w.lines.len() as f64 - w.old_lines as f64) * step;
         let own: HashSet<usize> = para.lines.iter().copied().collect();
+        let clear: Vec<[f64; 4]> = para.lines.iter().map(|l| line_box(a, *l)).collect();
+        let blocks = fixed_blocks(a, &body, &clear);
         for l in column_lines(a, &body, col_left, col_width) {
             let b = line_box(a, l);
-            if own.contains(&l) || b[1] < para.bottom - 1.0 || !Self::untouched(a, l, touched) {
+            if own.contains(&l) || b[1] < para.bottom - 1.0 || !Self::untouched(a, l, touched) || fixed_line(a, l, &blocks) {
                 continue;
             }
-            start.push(FLine { src: LineSrc::Runs(a.lines[l].runs.clone()), left: b[0], top: b[1] + grown, bottom: b[3] + grown, from: (b[0], b[1]), group: para_group(a, l) });
+            start.push(FLine { src: LineSrc::Runs(a.lines[l].runs.clone()), left: b[0], top: b[1] + grown, bottom: b[3] + grown, width: b[2] - b[0], orig_top: b[1], from: (b[0], b[1]), group: para_group(a, l) });
         }
         let col_top = column_lines(a, &body, col_left, col_width).first().map(|l| line_box(a, *l)[1]).unwrap_or(b0[1]);
         let gap = (step - h0).max(0.0);
         let mut carry = Carry { col_left, col_top, col_width, body_bottom, gap, lines: Vec::new() };
-        self.run_flow(plan, a, &body, start, &mut carry, touched, Some(w))?;
+        self.run_flow_with(plan, a, &body, &blocks, start, &mut carry, touched, Some(w), &[])?;
         self.add_carry(carry, plan.page);
         Ok(())
     }
@@ -205,41 +306,39 @@ impl Session<'_, '_> {
         let col = column_lines(a, &body, left, carry.col_width);
         let top = col.first().map(|l| line_box(a, *l)[1]).unwrap_or(carry.col_top).min(carry.col_top.max(BAND * a.tf.height() as f64));
         let body_bottom = body.iter().map(|l| line_box(a, *l)[3]).fold(carry.body_bottom, f64::max);
+        let blocks = fixed_blocks(a, &body, &[]);
         let mut start: Vec<FLine> = carry
             .lines
             .iter()
             .enumerate()
-            .map(|(i, l)| FLine { src: LineSrc::Carried(i), left: left + l.dx, top: top + l.dy, bottom: top + l.dy + l.height, from: (left + l.dx, top + l.dy), group: Some(CARRIED) })
+            .map(|(i, l)| FLine { src: LineSrc::Carried(i), left: left + l.dx, top: top + l.dy, bottom: top + l.dy + l.height, width: (carry.col_width - l.dx).max(1.0), orig_top: top + l.dy, from: (left + l.dx, top + l.dy), group: Some(CARRIED) })
             .collect();
         let shift = start.last().map(|l| l.bottom + carry.gap - top).unwrap_or(0.0).max(0.0);
         for l in col {
-            if !Self::untouched(a, l, touched) {
+            if !Self::untouched(a, l, touched) || fixed_line(a, l, &blocks) {
                 continue;
             }
             let b = line_box(a, l);
-            start.push(FLine { src: LineSrc::Runs(a.lines[l].runs.clone()), left: b[0], top: b[1] + shift, bottom: b[3] + shift, from: (b[0], b[1]), group: para_group(a, l) });
+            start.push(FLine { src: LineSrc::Runs(a.lines[l].runs.clone()), left: b[0], top: b[1] + shift, bottom: b[3] + shift, width: b[2] - b[0], orig_top: b[1], from: (b[0], b[1]), group: para_group(a, l) });
         }
         let mut next = Carry { col_left: left, col_top: top, col_width: carry.col_width, body_bottom, gap: carry.gap, lines: Vec::new() };
         let incoming = carry.lines;
-        self.run_flow_with(plan, a, &body, start, &mut next, touched, None, &incoming)?;
+        self.run_flow_with(plan, a, &body, &blocks, start, &mut next, touched, None, &incoming)?;
         self.add_carry(next, plan.page);
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_flow(&mut self, plan: &mut PagePlan, a: &Analysis, body: &[usize], start: Vec<FLine>, carry: &mut Carry, touched: &mut HashSet<ObjPath>, w: Option<&mut Wrapped>) -> anyhow::Result<()> {
-        self.run_flow_with(plan, a, body, start, carry, touched, w, &[])
-    }
-
     /// Places column lines, moving what passes the bottom of the body text
-    /// into the next column; what is left over goes into `carry` (whose
-    /// column fields describe the starting column).
+    /// into the next column and past the `blocks` in the way; what is left
+    /// over goes into `carry` (whose column fields describe the starting
+    /// column).
     #[allow(clippy::too_many_arguments)]
     fn run_flow_with(
         &mut self,
         plan: &mut PagePlan,
         a: &Analysis,
         body: &[usize],
+        blocks: &[[f64; 4]],
         mut pending: Vec<FLine>,
         carry: &mut Carry,
         touched: &mut HashSet<ObjPath>,
@@ -253,6 +352,7 @@ impl Session<'_, '_> {
         let mut used: HashSet<usize> = pending.iter().filter_map(|l| if let LineSrc::Runs(r) = &l.src { r.first().copied() } else { None }).collect();
         let mut fresh = true;
         loop {
+            pack(&mut pending, blocks, carry.gap);
             let mut cut = pending.iter().position(|l| l.bottom > body_bottom + 0.5).unwrap_or(pending.len());
             if cut == 0 && fresh {
                 // A line taller than the column still has to go somewhere.
@@ -266,7 +366,7 @@ impl Session<'_, '_> {
             let Some(next) = next_column(a, body, col_left + width, width) else { break };
             let lines: Vec<usize> = column_lines(a, body, next, width)
                 .into_iter()
-                .filter(|l| Self::untouched(a, *l, touched) && !a.lines[*l].runs.first().is_some_and(|r| used.contains(r)))
+                .filter(|l| Self::untouched(a, *l, touched) && !fixed_line(a, *l, blocks) && !a.lines[*l].runs.first().is_some_and(|r| used.contains(r)))
                 .collect();
             let top = lines.first().map(|l| line_box(a, *l)[1]).unwrap_or(carry.col_top);
             let (dx, dy) = (next - col_left, top - pending[0].top);
@@ -279,7 +379,7 @@ impl Session<'_, '_> {
             for l in lines {
                 let b = line_box(a, l);
                 used.extend(a.lines[l].runs.first().copied());
-                pending.push(FLine { src: LineSrc::Runs(a.lines[l].runs.clone()), left: b[0], top: b[1] + shift, bottom: b[3] + shift, from: (b[0], b[1]), group: para_group(a, l) });
+                pending.push(FLine { src: LineSrc::Runs(a.lines[l].runs.clone()), left: b[0], top: b[1] + shift, bottom: b[3] + shift, width: b[2] - b[0], orig_top: b[1], from: (b[0], b[1]), group: para_group(a, l) });
             }
             col_left = next;
             fresh = false;
@@ -500,7 +600,7 @@ mod tests {
     use super::*;
 
     fn lines(groups: &[Option<usize>]) -> Vec<FLine> {
-        groups.iter().map(|g| FLine { src: LineSrc::Wrapped(0), left: 0.0, top: 0.0, bottom: 0.0, from: (0.0, 0.0), group: *g }).collect()
+        groups.iter().map(|g| FLine { src: LineSrc::Wrapped(0), left: 0.0, top: 0.0, bottom: 0.0, width: 0.0, orig_top: 0.0, from: (0.0, 0.0), group: *g }).collect()
     }
 
     #[test]

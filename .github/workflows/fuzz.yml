@@ -1,0 +1,46 @@
+name: Fuzz
+
+# A longer run of the fuzzer than the test suite's fixed cases (see
+# crates/core/examples/fuzz.rs): every week, or by hand from the Actions tab.
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "How long to run"
+        default: "30"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Tesseract
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libtesseract-dev libleptonica-dev tesseract-ocr-eng
+      - name: Install Rust (the release in rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Fetch PDFium
+        run: tools/fetch-pdfium.sh "$PWD/pdfium"
+      - name: Build
+        run: cargo build --release -p pdf2word-core --example fuzz
+      - name: Fuzz (quick, then thorough)
+        env:
+          PDFIUM_DYNAMIC_LIB_PATH: ${{ github.workspace }}/pdfium
+          MINUTES: ${{ github.event.inputs.minutes || '30' }}
+        run: |
+          half=$(( MINUTES * 30 ))
+          seed=$(date +%s)
+          ./target/release/examples/fuzz --seconds "$half" --seed "$seed" --out target/fuzz/quick
+          ./target/release/examples/fuzz --seconds "$half" --seed "$seed" --thorough --out target/fuzz/thorough
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-failures
+          path: target/fuzz/*/failures

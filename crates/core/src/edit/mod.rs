@@ -17,11 +17,13 @@
 //! rewrites a file without its earlier revisions.
 
 mod access;
+mod pdfua;
 mod annots;
 mod comments;
 mod compare;
 mod compose;
 mod conform;
+mod fields;
 mod content;
 mod flow;
 mod fontmatch;
@@ -33,11 +35,14 @@ mod quality;
 mod trials;
 mod tables;
 mod search;
+mod scans;
+mod shrink;
+mod sign;
 mod tags;
 mod typeset;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context};
 use lopdf::{Dictionary, Object, ObjectId, Stream};
@@ -48,6 +53,7 @@ use fonts::{deref, encode_in_font, fallback_pieces, fallback_text, installed_var
 use objects::{group_lines, group_lines_of, group_paragraphs, group_runs, page_objects, run_geom, run_text, Line, PObj, PageObjects, Para, RunGeom, Src};
 
 pub use access::{accessibility, apply_access, auto_tag, AccessChange, AccessInfo, AccessIssue, AutoTagReport, Severity, StructElem, ROLES};
+pub use pdfua::{check_pdfua, mark_pdfua, pdfua_report, UaIssue, UaReport, STANDARD_TYPES};
 pub use objects::{Align, ObjPath};
 pub use annots::{annotation_texts, AnnotItem, AnnotKind};
 pub use comments::{comment_summary, page_comments, CommentChange, CommentItem, CommentKind, MarkupKind, ReviewState};
@@ -57,6 +63,10 @@ pub use history::{History, Step};
 pub use links::{page_links, LinkChange, LinkItem, LinkTarget};
 pub use quality::{check_edits, EditQuality, PageQuality};
 pub use trials::{edit_trials, EditTrial};
+pub use scans::{make_searchable, scan_replace, scanned_text, HiddenWord, ScanBox, ScanWord, SearchableOptions, SearchableReport};
+pub use fields::{add_form_fields, FieldKind, NewField};
+pub use shrink::{shrink_pdf, ShrinkOptions, ShrinkReport};
+pub use sign::{sign_pdf, verify_signatures, CertInfo, SignOptions, SignatureCheck};
 pub use search::{dictionaries, personal_words_path, spell_check, Misspelling, SpellCheck, Speller, StyleFilter};
 pub use tables::{TableCell, TableInfo};
 
@@ -65,6 +75,45 @@ use crate::extract::PageTransform;
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+
+/// Splits text into columns of vertical writing of at most `per` letters
+/// (a `\n` starts a new column). A closing mark, a small kana or a
+/// prolonged-sound mark does not start a column: it hangs at the end of the
+/// one before; an opening bracket does not end a column: it moves on to the
+/// next.
+pub fn vertical_columns(text: &str, per: usize) -> Vec<String> {
+    let no_start = |c: char| "、。，．,.・：；？！?!ー）〕］｝〉》」』】〙〗ゝゞぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶ々…‥".contains(c);
+    let no_end = |c: char| "（〔［｛〈《「『【〘〖".contains(c);
+    let mut out = Vec::new();
+    for para in text.split('\n') {
+        let chars: Vec<char> = para.chars().collect();
+        let mut i = 0;
+        if chars.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        while i < chars.len() {
+            let mut end = (i + per.max(1)).min(chars.len());
+            // Hang closing marks on this column (at most two).
+            let mut hang = 0;
+            while end < chars.len() && no_start(chars[end]) && hang < 2 {
+                end += 1;
+                hang += 1;
+            }
+            // An opening bracket at the end goes on to the next column.
+            while end < chars.len() && end > i + 1 && no_end(chars[end - 1]) {
+                end -= 1;
+            }
+            out.push(chars[i..end].iter().collect());
+            i = end;
+        }
+    }
+    // Columns left empty at the end (a trailing new line) are dropped.
+    while out.last().is_some_and(|c: &String| c.is_empty()) {
+        out.pop();
+    }
+    out
+}
 
 /// A run of text on a page (same font, one line) that can be edited as a whole.
 #[derive(Clone, Debug)]
@@ -88,12 +137,20 @@ pub struct TextItem {
     pub invisible: bool,
     /// Right-to-left text.
     pub rtl: bool,
+    /// A column of vertical writing (CJK text written down the page): its
+    /// text reads top to bottom, and the columns of its paragraph go from
+    /// right to left.
+    pub vertical: bool,
     /// Index of the paragraph (in [`PageText::paragraphs`]).
     pub paragraph: usize,
     /// Baseline of the first line (fraction of the displayed page height).
     pub baseline: f32,
-    /// Letters drawn as vector outlines, recognised with OCR (see [`outlined_text`]).
+    /// Letters drawn as vector outlines or scanned, recognised with OCR (see
+    /// [`outlined_text`] and [`scanned_text`]).
     pub outlined: bool,
+    /// A line of a scan ([`scanned_text`]): its exact box. Edit it with
+    /// [`TextEdit::ScanText`].
+    pub scan: Option<ScanBox>,
 }
 
 /// A paragraph: runs on consecutive lines of one column.
@@ -130,6 +187,10 @@ pub struct PageText {
     pub shapes: Vec<ShapeItem>,
     /// Data tables, with their cells ([`TextEdit::Cell`] edits a cell).
     pub tables: Vec<TableInfo>,
+    /// The page is a scan: a picture over most of it, and no text but
+    /// invisible text (or less visible text than invisible: lines rewritten
+    /// over an OCR layer). [`scanned_text`] recognises its lines.
+    pub scanned: bool,
 }
 
 /// A picture on a page.
@@ -418,6 +479,15 @@ pub enum TextEdit {
     /// the cell's box (fractions of the displayed page). With `fit` the text
     /// is made smaller when it would not fit the cell. A `\n` starts a new line.
     Cell { page: usize, x: f32, y: f32, w: f32, h: f32, objects: Vec<ObjPath>, text: String, fit: bool },
+    /// Rewrites a line of a scan ([`scanned_text`]; empty `text` removes it):
+    /// the ink of its letters is taken out of the picture (the paper stays as
+    /// scanned) and `text` is written along its baseline in an installed
+    /// font. With `fit`, longer text is condensed to the line's width.
+    /// Invisible text over the line (an OCR layer) is removed with it.
+    ScanText { page: usize, at: ScanBox, text: String, size: f32, color: [u8; 3], style: NewTextStyle, fit: bool },
+    /// Adds invisible text (an OCR text layer, see [`make_searchable`]):
+    /// each word stretched to its width, drawn over the page.
+    HiddenText { page: usize, words: Vec<HiddenWord> },
     /// New text flowing through linked boxes: it wraps in the first, and
     /// what does not fit goes on in the next (on any page), like threaded
     /// text frames. Text left over after the last box is reported.
@@ -529,7 +599,7 @@ pub fn page_mark_edits(page_count: usize, marks: &PageMarks) -> Vec<TextEdit> {
 
 /// Today's date (year-month-day, UTC), without a date library.
 fn chrono_free_date() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let secs = crate::unix_now();
     let days = (secs / 86_400) as i64;
     // Days since 1970-01-01 to a civil date (H. Hinnant's algorithm).
     let z = days + 719_468;
@@ -574,7 +644,9 @@ impl TextEdit {
             | TextEdit::InsertShape { page, .. }
             | TextEdit::Link { page, .. }
             | TextEdit::Comment { page, .. }
-            | TextEdit::Stamp { page, .. } => *page,
+            | TextEdit::Stamp { page, .. }
+            | TextEdit::HiddenText { page, .. }
+            | TextEdit::ScanText { page, .. } => *page,
             TextEdit::Story { frames, .. } => frames.first().map(|f| f.page).unwrap_or(0),
         }
     }
@@ -626,8 +698,19 @@ pub fn page_text(input: &Path, password: Option<&str>, page: usize, pdfium_path:
     }
     let mut pt = a.page_text();
     pt.tables = tables::find_tables(&document, &p, page, &a, &pt);
+    // A scan whose lines were rewritten (visible text over it now) is
+    // marked so by the edit.
+    if !pt.scanned && pt.images.iter().any(|i| i.w * i.h > 0.5) {
+        pt.scanned = std::fs::read(input).ok().and_then(|b| load_lopdf(&b, password).ok()).is_some_and(|d| {
+            d.get_pages().get(&(page as u32 + 1)).and_then(|id| d.get_dictionary(*id).ok()).is_some_and(|dict| dict.get(SCAN_MARK).ok().and_then(|o| o.as_bool().ok()) == Some(true))
+        });
+    }
     Ok(pt)
 }
+
+/// A key of the page dictionary set on scans whose lines were rewritten
+/// ([`TextEdit::ScanText`]): they stay scans for [`page_text`].
+const SCAN_MARK: &[u8] = b"PDF2WordScan";
 
 /// Letters drawn as vector outlines on a page (0-based), recognised with
 /// OCR (`language`: Tesseract languages such as "eng+deu", or "auto").
@@ -712,9 +795,11 @@ pub fn outlined_text(input: &Path, password: Option<&str>, page: usize, language
             color: [style.color.0, style.color.1, style.color.2],
             invisible: false,
             rtl: objects::first_strong_rtl(&ws.iter().map(|w| w.text.as_str()).collect::<String>()),
+            vertical: false,
             paragraph: usize::MAX,
             baseline: baseline / ph as f32,
             outlined: true,
+            scan: None,
         });
     }
     Ok(items)
@@ -1018,6 +1103,23 @@ pub fn find_text(input: &Path, password: Option<&str>, query: &str, opts: FindOp
 /// Finds `query` in text that looks like `style` (font, bold, italic, size,
 /// colour). With an empty query, finds all text of that look.
 pub fn find_text_with(input: &Path, password: Option<&str>, query: &str, opts: FindOptions, style: &StyleFilter, pdfium_path: Option<&Path>) -> anyhow::Result<Vec<Match>> {
+    find_text_progress(input, password, query, opts, style, pdfium_path, None, &mut |_, _, _| {})
+}
+
+/// Like [`find_text_with`], for long documents: `progress` is told after each
+/// page how many pages are done, of how many, and the matches so far; when
+/// `cancel` is set the search stops and returns the matches found until then.
+#[allow(clippy::too_many_arguments)]
+pub fn find_text_progress(
+    input: &Path,
+    password: Option<&str>,
+    query: &str,
+    opts: FindOptions,
+    style: &StyleFilter,
+    pdfium_path: Option<&Path>,
+    cancel: Option<&crate::CancelToken>,
+    progress: &mut dyn FnMut(usize, usize, &[Match]),
+) -> anyhow::Result<Vec<Match>> {
     if query.is_empty() && style.is_empty() {
         return Ok(Vec::new());
     }
@@ -1025,7 +1127,19 @@ pub fn find_text_with(input: &Path, password: Option<&str>, query: &str, opts: F
     let pdfium = crate::load_pdfium(pdfium_path)?;
     let document = pdfium.load_pdf_from_file(input, password).map_err(|e| anyhow!("could not open {}: {e}", input.display()))?;
     let mut out = Vec::new();
+    let total = document.pages().len() as usize;
     for (page, p) in document.pages().iter().enumerate() {
+        if page > 0 {
+            progress(page, total, &out);
+        }
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Ok(out);
+        }
+        // The page's plain text first: most pages of a long document are
+        // ruled out without analysing them.
+        if !p.text().map(|t| finder.may_match(&t.all())).unwrap_or(true) {
+            continue;
+        }
         let a = analyse(&p)?;
         for (pi, para) in a.paras.iter().enumerate() {
             let styles = (!style.is_empty()).then(|| search::char_styles(&a, &para.src, style));
@@ -1055,6 +1169,7 @@ pub fn find_text_with(input: &Path, password: Option<&str>, query: &str, opts: F
             }
         }
     }
+    progress(total, total, &out);
     Ok(out)
 }
 
@@ -1103,6 +1218,13 @@ pub fn match_edits(input: &Path, password: Option<&str>, matches: &[Match], repl
     for (page, ms) in pages {
         let p = document.pages().get(page as PdfPageIndex)?;
         let a = analyse(&p)?;
+        // Matches in the OCR layer of a scan: the words are rewritten in the
+        // picture (changing the invisible text alone would show nothing).
+        if a.page_text().scanned {
+            let wanted: Vec<(String, String)> = ms.iter().map(|m| (m.found.clone(), search::expand(replacement, &m.captures))).collect();
+            edits.extend(scans::scan_match_edits(input, password, page, &wanted, pdfium_path)?);
+            continue;
+        }
         // Per run: characters removed, and text inserted before a character.
         let mut removed: HashMap<usize, HashSet<usize>> = HashMap::new();
         let mut inserted: HashMap<usize, BTreeMap<usize, String>> = HashMap::new();
@@ -1282,6 +1404,40 @@ fn find_in(text: &str, query: &str, opts: FindOptions) -> Vec<(usize, usize)> {
     out
 }
 
+/// The last file parsed by [`shared_lopdf`], with what identifies its
+/// contents.
+struct ParsedFile {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    password: Option<String>,
+    doc: std::sync::Arc<lopdf::Document>,
+}
+
+static PARSED: std::sync::Mutex<Option<ParsedFile>> = std::sync::Mutex::new(None);
+
+/// The parsed file for reading only, kept for the next call while the file
+/// is unchanged: showing one page after another of a long document (its
+/// annotations, links, comments and status) parses it once, not four times
+/// a page.
+pub(crate) fn shared_lopdf(input: &Path, password: Option<&str>) -> anyhow::Result<std::sync::Arc<lopdf::Document>> {
+    let meta = std::fs::metadata(input).with_context(|| format!("could not read {}", input.display()))?;
+    let path = input.canonicalize().unwrap_or_else(|_| input.to_path_buf());
+    let (len, modified) = (meta.len(), meta.modified().ok());
+    let password = password.filter(|p| !p.is_empty()).map(str::to_string);
+    let same = |c: &ParsedFile| c.path == path && c.len == len && c.modified == modified && c.password == password && modified.is_some();
+    if let Some(c) = PARSED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|c| same(c)) {
+        return Ok(c.doc.clone());
+    }
+    let bytes = std::fs::read(input).with_context(|| format!("could not read {}", input.display()))?;
+    let doc = std::sync::Arc::new(load_lopdf(&bytes, password.as_deref())?);
+    // Changed while it was read: not kept.
+    if std::fs::metadata(input).ok().and_then(|m| m.modified().ok()) == modified && bytes.len() as u64 == len {
+        *PARSED.lock().unwrap_or_else(|e| e.into_inner()) = Some(ParsedFile { path, len, modified, password, doc: doc.clone() });
+    }
+    Ok(doc)
+}
+
 pub(crate) fn load_lopdf(bytes: &[u8], password: Option<&str>) -> anyhow::Result<lopdf::Document> {
     let opts = match password {
         Some(pw) if !pw.is_empty() => lopdf::LoadOptions::with_password(pw),
@@ -1300,9 +1456,16 @@ pub(crate) fn save_incremental(bytes: Vec<u8>, prev: lopdf::Document, mut doc: l
         .map(|(id, o)| (*id, o.clone()))
         .collect();
     let max_id = doc.max_id;
+    // The document information (made new, e.g. by setting a title on a file
+    // that had none) is a trailer entry: the update's trailer starts as the
+    // old one.
+    let info = doc.trailer.get(b"Info").ok().filter(|i| prev.trailer.get(b"Info").ok() != Some(*i)).cloned();
     let mut inc = lopdf::IncrementalDocument::create_from(bytes, prev);
     for (id, o) in changed {
         inc.new_document.set_object(id, o);
+    }
+    if let Some(info) = info {
+        inc.new_document.trailer.set("Info", info);
     }
     inc.new_document.max_id = inc.new_document.max_id.max(max_id);
     if inc.save(output).is_ok() {
@@ -1438,9 +1601,11 @@ impl Analysis {
                 color: first.color,
                 invisible: first.invisible,
                 rtl: text.chars().find(|c| c.is_alphabetic()).is_some_and(is_rtl),
+                vertical: geo.vertical,
                 paragraph: self.para_of_run(r).unwrap_or(0),
                 baseline: (geo.baseline / ph) as f32,
                 outlined: false,
+                scan: None,
             });
         }
         let paragraphs = self
@@ -1458,7 +1623,7 @@ impl Analysis {
                 role: p.role.clone(),
             })
             .collect();
-        let images = self
+        let images: Vec<ImageItem> = self
             .po
             .images
             .iter()
@@ -1476,7 +1641,11 @@ impl Analysis {
                 ShapeItem { path: sh.path.clone(), x: (r.0 / pw) as f32, y: (r.1 / ph) as f32, w: ((r.2 - r.0) / pw) as f32, h: ((r.3 - r.1) / ph) as f32, fill: sh.fill, stroke: sh.stroke, line_width: sh.width }
             })
             .collect();
-        PageText { width: pw as f32, height: ph as f32, items, paragraphs, outlined_shapes: self.outline_shapes().len(), images, shapes, tables: Vec::new() }
+        // A picture over most of the page and no more visible text than an
+        // OCR layer's (lines of a scan already rewritten are visible).
+        let chars = |inv: bool| items.iter().filter(|i| i.invisible == inv).map(|i| i.text.chars().count()).sum::<usize>();
+        let scanned = chars(false) <= chars(true) && images.iter().any(|i| i.w * i.h > 0.5);
+        PageText { width: pw as f32, height: ph as f32, items, paragraphs, outlined_shapes: self.outline_shapes().len(), images, shapes, tables: Vec::new(), scanned }
     }
 
     /// Letter-like outline shapes away from real text (display points: left, top, right, bottom).
@@ -1690,6 +1859,27 @@ struct Session<'a, 'b> {
     pdfa1: bool,
     /// Annotation appearances to draw once fonts are embedded.
     pending_aps: Vec<annots::PendingAp>,
+    /// Changes to the scanned pictures under edited scan lines.
+    erase: Vec<ScanOp>,
+}
+
+/// A change to the scanned pictures under an edited scan line: a quad
+/// (page space) and the size of the letters in it.
+#[derive(Clone, Debug)]
+enum ScanOp {
+    /// The ink inside taken out.
+    Erase { quad: [(f64, f64); 4], size: f64 },
+    /// The ink inside moved by `by` (page space): the words after a shorter
+    /// replacement close up.
+    Shift { quad: [(f64, f64); 4], size: f64, by: (f64, f64) },
+}
+
+impl ScanOp {
+    fn quad(&self) -> &[(f64, f64); 4] {
+        match self {
+            ScanOp::Erase { quad, .. } | ScanOp::Shift { quad, .. } => quad,
+        }
+    }
 }
 
 /// The page's resource dictionary (inherited ones included).
@@ -1706,6 +1896,44 @@ fn page_resources(doc: &lopdf::Document, page_id: ObjectId) -> Dictionary {
         }
     }
     Dictionary::new()
+}
+
+/// Whether a page draws with font `key`: its resources, or those of the
+/// forms it draws (to a few levels), name the font.
+fn uses_font(doc: &lopdf::Document, page_id: ObjectId, key: &fonts::FontKey) -> bool {
+    fn in_resources(doc: &lopdf::Document, res: &Dictionary, owner: ObjectId, key: &fonts::FontKey, depth: usize, seen: &mut HashSet<ObjectId>) -> bool {
+        if let Ok(fonts) = res.get(b"Font").map(|f| deref(doc, f)).and_then(|f| f.as_dict()) {
+            let found = fonts.iter().any(|(name, v)| match v {
+                Object::Reference(id) => key.1.is_empty() && *id == key.0,
+                _ => key.0 == owner && *name == key.1,
+            });
+            if found {
+                return true;
+            }
+        }
+        if depth == 0 {
+            return false;
+        }
+        let Ok(x) = res.get(b"XObject").map(|o| deref(doc, o)).and_then(|o| o.as_dict()) else { return false };
+        for v in x.iter().filter_map(|(_, v)| v.as_reference().ok()) {
+            if !seen.insert(v) {
+                continue;
+            }
+            let Ok(stream) = doc.get_object(v).and_then(|o| o.as_stream()) else { continue };
+            if stream.dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) != Some(b"Form".as_slice()) {
+                continue;
+            }
+            let inner = match stream.dict.get(b"Resources") {
+                Ok(r) => deref(doc, r).as_dict().cloned().unwrap_or_default(),
+                Err(_) => res.clone(),
+            };
+            if in_resources(doc, &inner, v, key, depth - 1, seen) {
+                return true;
+            }
+        }
+        false
+    }
+    in_resources(doc, &page_resources(doc, page_id), page_id, key, 4, &mut HashSet::new())
 }
 
 /// Names of the XObjects of a subtype ("Form", "Image") in a resource dictionary.
@@ -1737,7 +1965,7 @@ impl<'a, 'b> Session<'a, 'b> {
         if page_ids.len() != pdoc.pages().len() as usize {
             bail!("this PDF cannot be edited (its page tree is damaged)");
         }
-        Ok(Session { pdoc, doc, page_ids, ctx: Ctx::new(), plans: Vec::new(), learning: false, carry: None, pdfa1: false, pending_aps: Vec::new() })
+        Ok(Session { pdoc, doc, page_ids, ctx: Ctx::new(), plans: Vec::new(), learning: false, carry: None, pdfa1: false, pending_aps: Vec::new(), erase: Vec::new() })
     }
 
     /// Builds (or finds) the plan for content stream `path` of a page.
@@ -1840,12 +2068,17 @@ impl<'a, 'b> Session<'a, 'b> {
     }
 
     /// Learns from other pages until `meta`'s font is known to have all of `text`.
+    /// Only pages that use the font are read (a long document is not read
+    /// page by page for a font found on a few of them).
     fn learn_for(&mut self, meta_key: &fonts::FontKey, text: &str) {
         let chars: HashSet<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+        let missing = |s: &Self| chars.iter().any(|c| !s.ctx.learned.get(meta_key).is_some_and(|l| l.codes.contains_key(c)));
         for page in 0..self.page_ids.len() {
-            let missing = chars.iter().any(|c| !self.ctx.learned.get(meta_key).is_some_and(|l| l.codes.contains_key(c)));
-            if !missing {
+            if !missing(self) {
                 break;
+            }
+            if self.ctx.learned_pages.contains(&page) || !uses_font(&self.doc, self.page_ids[page], meta_key) {
+                continue;
             }
             self.learn_page(page);
         }
@@ -1868,7 +2101,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 | TextEdit::Paragraph { objects, .. }
                 | TextEdit::StyledRun { objects, .. }
                 | TextEdit::Cell { objects, .. } => objects,
-                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } | TextEdit::Story { .. } | TextEdit::Shape { .. } | TextEdit::InsertShape { .. } | TextEdit::Link { .. } | TextEdit::Comment { .. } | TextEdit::Stamp { .. } => &[],
+                TextEdit::Insert { .. } | TextEdit::Outlined { .. } | TextEdit::Redact { .. } | TextEdit::Image { .. } | TextEdit::InsertImage { .. } | TextEdit::AnnotationText { .. } | TextEdit::Story { .. } | TextEdit::Shape { .. } | TextEdit::InsertShape { .. } | TextEdit::Link { .. } | TextEdit::Comment { .. } | TextEdit::Stamp { .. } | TextEdit::HiddenText { .. } | TextEdit::ScanText { .. } => &[],
             };
             for o in objects {
                 if !touched.insert(o.clone()) {
@@ -1922,10 +2155,15 @@ impl<'a, 'b> Session<'a, 'b> {
                 TextEdit::Outlined { x, y, w, h, baseline, text, size, color, style, fit, .. } => {
                     self.outlined(&mut plan, &a, [*x, *y, *w, *h], *baseline, text, *size, *color, style, *fit)?
                 }
+                TextEdit::HiddenText { words, .. } => self.hidden_text(&mut plan, &a, words)?,
+                TextEdit::ScanText { at, text, size, color, style, fit, .. } => self.scan_text(&mut plan, &a, &at.clone(), text, *size, *color, style, *fit)?,
             }
         }
         if let Some(carry) = incoming {
             self.flow_in(&mut plan, &a, carry, &mut touched)?;
+        }
+        if !self.erase.is_empty() {
+            self.erase_scan_ink(&mut plan, &a)?;
         }
         self.plans.push(plan);
         Ok(())
@@ -2345,6 +2583,478 @@ impl<'a, 'b> Session<'a, 'b> {
         }
         plan.containers[c].appended.push(Out::Block(Segment { prefix: String::new(), reset: false, runs, resume: String::new(), moved: false }));
         Ok(())
+    }
+
+    /// Invisible words, each on its baseline and stretched to its width.
+    fn hidden_text(&mut self, plan: &mut PagePlan, a: &Analysis, words: &[HiddenWord]) -> anyhow::Result<()> {
+        let style = NewTextStyle::default();
+        let mut runs = Vec::new();
+        for w in words {
+            if w.text.trim().is_empty() || !(w.size > 0.0 && w.width > 0.0) || !(w.x.is_finite() && w.y.is_finite() && w.angle.is_finite()) {
+                continue;
+            }
+            let at = (w.x as f64 * a.tf.width() as f64, w.y as f64 * a.tf.height() as f64);
+            let mut more = self.turned_runs(plan.page, a, at, w.angle as f64, w.text.trim_start(), w.size as f64, None, &style, Fit::Exactly(w.width as f64))?;
+            if runs.is_empty() {
+                // Render mode 3: neither filled nor stroked.
+                if let Some(r) = more.first_mut() {
+                    r.render = Some(3);
+                }
+            }
+            runs.extend(more);
+        }
+        if runs.is_empty() {
+            return Ok(());
+        }
+        let c = self.container(plan, &a.po, &[])?;
+        plan.containers[c].appended.push(Out::Block(Segment { prefix: String::new(), reset: true, runs, resume: String::new(), moved: false }));
+        Ok(())
+    }
+
+    /// Runs drawing `text` from `at` (displayed page, points) along a
+    /// baseline turned `angle` degrees counter-clockwise, in installed fonts.
+    /// The width is the text's own, or exactly `Fit::Exactly`; spaces at
+    /// the end of the text do not count.
+    #[allow(clippy::too_many_arguments)]
+    fn turned_runs(&mut self, page: usize, a: &Analysis, at: (f64, f64), angle: f64, text: &str, size: f64, color: Option<[u8; 3]>, style: &NewTextStyle, fit: Fit) -> anyhow::Result<Vec<SegRun>> {
+        if text.trim().is_empty() || size <= 0.0 {
+            return Ok(Vec::new());
+        }
+        let natural: f64 = self.new_text_parts(page, style, size, text.trim_end())?.iter().map(|p| p.2).sum();
+        if natural <= 0.0 {
+            return Ok(Vec::new());
+        }
+        let tz = match fit {
+            Fit::Natural => None,
+            Fit::Exactly(w) => Some((w / natural).clamp(0.05, 20.0)),
+        };
+        let parts = self.new_text_parts(page, style, size, text)?;
+        let user = |x: f64, y: f64| {
+            let p = a.tf.to_user(x as f32, y as f32);
+            (p.0 as f64, p.1 as f64)
+        };
+        let th = angle.to_radians();
+        let (u, v) = ((th.cos(), -th.sin()), (-th.sin(), -th.cos()));
+        let o = user(at.0, at.1);
+        let r = user(at.0 + u.0, at.1 + u.1);
+        let up = user(at.0 + v.0, at.1 + v.1);
+        let m: Mat = [r.0 - o.0, r.1 - o.1, up.0 - o.0, up.1 - o.1, o.0, o.1];
+        let shown = natural * tz.unwrap_or(1.0);
+        let mut deco = Vec::new();
+        if let Some(color) = color {
+            if style.underline {
+                deco.push(Deco { x0: 0.0, x1: shown, y: -0.12 * size, thick: 0.055 * size, color });
+            }
+            if style.strike {
+                deco.push(Deco { x0: 0.0, x1: shown, y: 0.28 * size, thick: 0.05 * size, color });
+            }
+        }
+        let mut runs = Vec::new();
+        let mut x = 0.0;
+        for (k, (fb, pieces, adv, sz)) in parts.into_iter().enumerate() {
+            let mut mk = m;
+            mk[4] = o.0 + m[0] * x;
+            mk[5] = o.1 + m[1] * x;
+            x += adv * tz.unwrap_or(1.0);
+            let deco = if k == 0 { std::mem::take(&mut deco) } else { Vec::new() };
+            runs.push(SegRun { font: Some(RunFont::Fallback(fb)), size: sz, color, tz, tm: Some(mk), items: pieces.into_iter().map(Item::Piece).collect(), deco, ..Default::default() });
+        }
+        Ok(runs)
+    }
+
+    /// A line of a scan rewritten. Only the words that change are: their ink
+    /// is taken out of the pictures (once the page's edits are known),
+    /// invisible text over them removed, and the new words written in their
+    /// place along the line, each in the style of the word it replaces; the
+    /// words before and after stay as scanned. The words after move as
+    /// pixels: up to shorter new words, on (into the free space at the
+    /// line's end, and closer together) from longer ones. Only when that is
+    /// not enough is the rest of the line rewritten too.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_text(&mut self, plan: &mut PagePlan, a: &Analysis, at: &ScanBox, text: &str, size: f32, color: [u8; 3], style: &NewTextStyle, fit: bool) -> anyhow::Result<()> {
+        let (pw, ph) = (a.tf.width(), a.tf.height());
+        let size = size.max(1.0);
+        let old = &at.words;
+        let new: Vec<&str> = text.split_whitespace().collect();
+        let (n, m) = (old.len(), new.len());
+        // Unchanged words at the start (p) and the end (q).
+        let mut p = 0;
+        while p < n && p < m && old[p].text == new[p] {
+            p += 1;
+        }
+        let mut q = 0;
+        while q < n - p && q < m - p && old[n - 1 - q].text == new[m - 1 - q] {
+            q += 1;
+        }
+        if n > 0 && p == n && m == n {
+            return Ok(());
+        }
+        // The words kept as they were, before the line may be rewritten
+        // further: written again, they keep their own style.
+        let (p_keep, q_keep) = (p, q);
+        // The usual gap between words.
+        let mut gaps: Vec<f32> = old.windows(2).map(|w| w[1].start - w[0].end).filter(|g| *g > 0.0).collect();
+        gaps.sort_by(f32::total_cmp);
+        let gap = gaps.get(gaps.len() / 2).copied().unwrap_or(0.28 * size);
+        // Words added at the very start move the line: it is rewritten.
+        if n == 0 || (p == 0 && p == n - q) {
+            p = 0;
+            q = 0;
+        }
+        // The style of each new word: a kept word's own, and for new words
+        // most of those they replace (or the word before them).
+        type WordStyle = (bool, bool, Option<[u8; 3]>);
+        let own = |w: &ScanWord| -> WordStyle { (w.bold, w.italic, w.color) };
+        let middle: WordStyle = {
+            let src: &[ScanWord] = if p_keep < n - q_keep {
+                &old[p_keep..n - q_keep]
+            } else if p_keep > 0 {
+                &old[p_keep - 1..p_keep]
+            } else {
+                &old[n - q_keep..(n - q_keep + 1).min(n)]
+            };
+            if src.is_empty() {
+                (style.bold, style.italic, None)
+            } else {
+                let bold = src.iter().filter(|w| w.bold).count() * 2 > src.len();
+                let italic = src.iter().filter(|w| w.italic).count() * 2 > src.len();
+                let color = src.first().and_then(|w| w.color).filter(|c| src.iter().all(|w| w.color == Some(*c)));
+                (bold, italic, color)
+            }
+        };
+        let style_of = |k: usize| -> WordStyle {
+            if k < p_keep {
+                own(&old[k])
+            } else if k + q_keep >= m {
+                own(&old[n - (m - k)])
+            } else if n - q_keep - p_keep == m - q_keep - p_keep {
+                // Word for word: each takes the style of the one it replaces.
+                own(&old[k])
+            } else {
+                middle
+            }
+        };
+        let styled = |ws: WordStyle| NewTextStyle { bold: ws.0, italic: ws.1, ..style.clone() };
+        // The new words in pieces of one style each, measured as drawn.
+        let pieces_of = |p: usize, q: usize| -> Vec<(String, WordStyle)> {
+            let mut pieces: Vec<(String, WordStyle)> = Vec::new();
+            for k in p..m - q {
+                match pieces.last_mut() {
+                    Some((t, ws)) if *ws == style_of(k) => {
+                        t.push(' ');
+                        t.push_str(new[k]);
+                    }
+                    _ => pieces.push((new[k].to_string(), style_of(k))),
+                }
+            }
+            pieces
+        };
+        let measure = |s: &mut Self, pieces: &[(String, WordStyle)]| -> anyhow::Result<Vec<f64>> {
+            let mut widths = Vec::new();
+            for (t, ws) in pieces {
+                widths.push(s.new_text_parts(plan.page, &styled(*ws), size as f64, t)?.iter().map(|p| p.2).sum::<f64>());
+            }
+            Ok(widths)
+        };
+        let natural_of = |widths: &[f64]| widths.iter().sum::<f64>() + gap as f64 * widths.len().saturating_sub(1) as f64;
+        let start_of = |p: usize, q: usize| if p < n - q { old.get(p).map(|w| w.start).unwrap_or(0.0) } else if p > 0 { old[p - 1].end + gap } else { 0.0 };
+        let mut pieces = pieces_of(p, q);
+        let mut widths = measure(self, &pieces)?;
+        // How far each unchanged word after the new ones moves right.
+        let mut push: Vec<f32> = Vec::new();
+        if q > 0 {
+            let room = old[n - q].start - gap - start_of(p, q);
+            let w = natural_of(&widths) as f32;
+            if w > room {
+                // A longer replacement moves the words after it: into the
+                // free space at the line's end, and a little closer
+                // together; what is still missing is condensed, a little.
+                let free = (at.width - old[n - 1].end).max(0.0) + at.room;
+                // (Only gaps of the usual width: a wider one may hold ink
+                // OCR did not read, a formula's part, which must not be
+                // covered.)
+                let tight: Vec<f32> = (n - q..n - 1)
+                    .map(|k| old[k + 1].start - old[k].end)
+                    .map(|g| if g <= 1.6 * gap { (g - 0.7 * gap).max(0.0) } else { 0.0 })
+                    .collect();
+                let most = free + tight.iter().sum::<f32>();
+                let s = (w - room).min(most);
+                if w <= room + s + 0.01 || (fit && w * 0.85 <= room + s) {
+                    let mut d = s;
+                    push.push(d);
+                    for t in &tight {
+                        d = (d - t).max(0.0);
+                        push.push(d);
+                    }
+                } else {
+                    q = 0;
+                    pieces = pieces_of(p, q);
+                    widths = measure(self, &pieces)?;
+                }
+            }
+        }
+        let start = start_of(p, q);
+        let pushed = push.first().copied().unwrap_or(0.0);
+        let limit = if q > 0 { old[n - q].start + pushed - gap } else { at.width.max(start) };
+        let user = |x: f64, y: f64| {
+            let p = a.tf.to_user(x as f32, y as f32);
+            (p.0 as f64, p.1 as f64)
+        };
+        // Pads: a little more along the line, for the marks a scan's
+        // compression leaves beside letters.
+        let (hpad, vpad) = ((0.12 * size as f64).max(0.5), (0.06 * size as f64).max(0.5));
+        // The old words' ink (all the line's, when its words are not known).
+        if p < n - q || n == 0 {
+            let end = if n == 0 { at.width } else { old[n - q - 1].end };
+            let corners = at.part(start, end, pw, ph).corners(pw as f64, ph as f64, hpad, vpad);
+            self.erase.push(ScanOp::Erase { quad: corners.map(|(x, y)| user(x, y)), size: size as f64 });
+            // An OCR text layer over them goes with them, and text an
+            // earlier edit wrote there.
+            let hidden = text_inside(a, &corners, true);
+            if !hidden.is_empty() {
+                self.delete(plan, a, &hidden)?;
+            }
+        }
+        // The unchanged words after the new ones move: up to a shorter
+        // replacement (together), or on from a longer one (each by its own
+        // amount); their text layer moves with them.
+        let natural = natural_of(&widths);
+        let mut moves: Vec<(usize, usize, f32)> = Vec::new();
+        if q > 0 && push.is_empty() {
+            let w = natural.min((limit - start) as f64) as f32;
+            let target = if pieces.is_empty() { start } else { start + w + gap };
+            let delta = target - old[n - q].start;
+            if delta < -0.3 * gap {
+                moves.push((n - q, n, delta));
+            }
+        }
+        // Words moving by the same amount move together.
+        for (i, d) in push.iter().enumerate() {
+            if *d <= 0.05 * size {
+                break;
+            }
+            match moves.last_mut() {
+                Some((_, to, by)) if (*by - d).abs() < 0.01 => *to += 1,
+                _ => moves.push((n - q + i, n - q + i + 1, *d)),
+            }
+        }
+        for &(from, to, delta) in &moves {
+            // With the gap after them (ink OCR did not read there goes
+            // along), short of the next word.
+            let end = if to == n { at.width.max(old[n - 1].end) } else { (old[to].start - hpad as f32 - 0.3).max(old[to - 1].end) };
+            let corners = at.part(old[from].start, end, pw, ph).corners(pw as f64, ph as f64, hpad, vpad);
+            let th = (at.angle as f64).to_radians();
+            let d = (delta as f64 * th.cos(), -(delta as f64) * th.sin());
+            let (o, t) = (user(corners[0].0, corners[0].1), user(corners[0].0 + d.0, corners[0].1 + d.1));
+            self.erase.push(ScanOp::Shift { quad: corners.map(|(x, y)| user(x, y)), size: size as f64, by: (t.0 - o.0, t.1 - o.1) });
+            let hidden = text_inside(a, &corners, false);
+            if !hidden.is_empty() {
+                self.delete(plan, a, &hidden)?;
+                let words: Vec<HiddenWord> = (from..to)
+                    .map(|k| {
+                        let wd = &old[k];
+                        let b = at.part(wd.start + delta, wd.end + delta, pw, ph);
+                        HiddenWord { text: if k + 1 < n { format!("{} ", wd.text) } else { wd.text.clone() }, x: b.x, y: b.y, width: wd.end - wd.start, size, angle: at.angle }
+                    })
+                    .collect();
+                self.hidden_text(plan, a, &words)?;
+            }
+        }
+        if let Ok(page) = self.doc.get_object_mut(plan.page_id).and_then(|o| o.as_dict_mut()) {
+            page.set(SCAN_MARK, true);
+        }
+        // The new words, the scan's gap between words, condensed together
+        // when they must fit.
+        let room = (limit - start) as f64;
+        let squeeze = if (q > 0 || fit) && natural > room && natural > 0.0 { (room / natural).max(0.5) } else { 1.0 };
+        let mut runs = Vec::new();
+        let mut along = start as f64;
+        for ((t, ws), wd) in pieces.iter().zip(&widths) {
+            let place = at.part(along as f32, limit, pw, ph);
+            let fit = if squeeze < 1.0 { Fit::Exactly(wd * squeeze) } else { Fit::Natural };
+            runs.extend(self.turned_runs(plan.page, a, (place.x as f64 * pw as f64, place.y as f64 * ph as f64), at.angle as f64, t, size as f64, Some(ws.2.unwrap_or(color)), &styled(*ws), fit)?);
+            along += (wd + gap as f64) * squeeze;
+        }
+        if !runs.is_empty() {
+            let c = self.container(plan, &a.po, &[])?;
+            plan.containers[c].appended.push(Out::Block(Segment { prefix: String::new(), reset: true, runs, resume: String::new(), moved: false }));
+        }
+        Ok(())
+    }
+
+    /// Takes the ink of the scan lines edited on this page out of the
+    /// pictures under them: each picture is replaced by a copy (stored as
+    /// the picture was: JPEG, grey or black-and-white).
+    fn erase_scan_ink(&mut self, plan: &mut PagePlan, a: &Analysis) -> anyhow::Result<()> {
+        let lines = std::mem::take(&mut self.erase);
+        let bbox = |q: &[(f64, f64); 4]| {
+            let xs = q.map(|p| p.0);
+            let ys = q.map(|p| p.1);
+            [xs.iter().copied().fold(f64::MAX, f64::min), ys.iter().copied().fold(f64::MAX, f64::min), xs.iter().copied().fold(f64::MIN, f64::max), ys.iter().copied().fold(f64::MIN, f64::max)]
+        };
+        let containers: Vec<(ObjPath, Vec<usize>)> = a.po.containers.iter().map(|c| (c.path.clone(), c.images.clone())).collect();
+        let mut done = 0;
+        for (path, image_objs) in containers {
+            for (k, idx) in image_objs.iter().enumerate() {
+                let mut ipath = path.clone();
+                ipath.push(*idx);
+                let Some(img) = a.po.images.iter().find(|i| i.path == ipath) else { continue };
+                let mine: Vec<&ScanOp> = lines.iter().filter(|op| inside_share(bbox(op.quad()), img.rect) > 0.0).collect();
+                if mine.is_empty() {
+                    continue;
+                }
+                let c = self.container(plan, &a.po, &path)?;
+                let cp = &plan.containers[c];
+                let Some(&op_index) = cp.scan.image_ops.get(k) else { continue };
+                let op = cp.scan.ops[op_index].clone();
+                let Some(content::Arg::Name(raw)) = op.args.first().filter(|_| op.name != b"BI") else { continue };
+                let name = content::decode_name(raw);
+                let Some(xid) = cp
+                    .resources
+                    .get(b"XObject")
+                    .ok()
+                    .map(|o| deref(&self.doc, o))
+                    .and_then(|o| o.as_dict().ok())
+                    .and_then(|d| d.get(&name).ok())
+                    .and_then(|o| o.as_reference().ok())
+                else {
+                    continue;
+                };
+                let new_id = self.erase_image_ink(plan.page, &ipath, xid, &mul(&img.matrix, &img.to_page), &mine)?;
+                let cp = &mut plan.containers[c];
+                let new_name = cp.resource_name(&self.doc, b"XObject", new_id);
+                cp.splices.push((op.start, op.end, Out::Parts(vec![Part::Raw(format!("{} Do", write_name(&new_name)))])));
+                done += 1;
+            }
+        }
+        if done == 0 {
+            self.ctx.note(format!("Page {}: no scanned picture under the edited text; the old letters were not taken out.", plan.page + 1));
+        }
+        Ok(())
+    }
+
+    /// A copy of picture `xid` with the ink inside `lines` (page space)
+    /// taken out.
+    fn erase_image_ink(&mut self, page: usize, path: &[usize], xid: ObjectId, unit_to_page: &Mat, lines: &[&ScanOp]) -> anyhow::Result<ObjectId> {
+        let old = self.doc.get_object(xid)?.as_stream()?.clone();
+        let get = |k: &[u8]| old.dict.get(k).ok().map(|o| deref(&self.doc, o).clone());
+        if get(b"ImageMask").and_then(|o| o.as_bool().ok()) == Some(true) {
+            bail!("the scan is stored as a stencil mask, which cannot be edited yet");
+        }
+        let bits = get(b"BitsPerComponent").and_then(|o| o.as_i64().ok()).unwrap_or(8);
+        let filter = get(b"Filter").map(|f| format!("{f:?}")).unwrap_or_default();
+        let space = get(b"ColorSpace").map(|f| format!("{f:?}")).unwrap_or_default();
+        // Pictures with their own decoding are read as PDFium draws them.
+        let mut decoded = if bits == 1 || get(b"Decode").is_some() || space.contains("Indexed") || space.contains("Separation") || space.contains("DeviceN") {
+            self.processed_image(page, path)?
+        } else {
+            self.decoded_image(page, path)?
+        };
+        // PDFium draws a picture the size it has on the page, which can be
+        // a pixel or two off its own: written back, every pixel would move.
+        // Then the picture as stored is read, at its own size, the way up
+        // PDFium draws it (a 1-bit picture's black may be stored as 1).
+        let native = (get(b"Width").and_then(|o| o.as_i64().ok()).unwrap_or(0), get(b"Height").and_then(|o| o.as_i64().ok()).unwrap_or(0));
+        if (decoded.width() as i64, decoded.height() as i64) != native {
+            if let Ok(raw) = self.decoded_image(page, path) {
+                if (raw.width() as i64, raw.height() as i64) == native {
+                    let mean = |im: &image::DynamicImage| {
+                        let g = im.to_luma8();
+                        g.pixels().map(|p| p.0[0] as f64).sum::<f64>() / (g.len().max(1)) as f64
+                    };
+                    let (drawn, stored) = (mean(&decoded), mean(&raw));
+                    let mut raw = raw;
+                    if (drawn - (255.0 - stored)).abs() < (drawn - stored).abs() {
+                        raw.invert();
+                    }
+                    decoded = raw;
+                }
+            }
+        }
+        let gray = bits == 1 || space.contains("Gray") || matches!(decoded.color(), image::ColorType::L8 | image::ColorType::L16 | image::ColorType::La8 | image::ColorType::La16);
+        let mut rgb = decoded.to_rgb8();
+        let (w, h) = (rgb.width() as f64, rgb.height() as f64);
+        let inv = invert(unit_to_page).ok_or_else(|| anyhow!("degenerate picture"))?;
+        // Pixels per point, for the size of the letters in pixels.
+        let corner = |u: f64, v: f64| apply(unit_to_page, u, v);
+        let (o, r) = (corner(0.0, 0.0), corner(1.0, 0.0));
+        let per_pt = w / ((r.0 - o.0).hypot(r.1 - o.1)).max(1e-6);
+        let to_px = |(x, y): (f64, f64)| {
+            let (u, v) = apply(&inv, x, y);
+            (u * w, (1.0 - v) * h)
+        };
+        // Words taken out first, then the words that move up into the room
+        // they left.
+        for op in lines {
+            if let ScanOp::Erase { quad, size } = op {
+                erase_ink(&mut rgb, &quad.map(to_px), (0.35 * size * per_pt).max(2.0));
+            }
+        }
+        // All the moving words are lifted before any is put down: a word
+        // moved on lands where the next one was.
+        let mut lifted = Vec::new();
+        for op in lines {
+            if let ScanOp::Shift { quad, size, by } = op {
+                let (o, t) = (to_px(quad[0]), to_px((quad[0].0 + by.0, quad[0].1 + by.1)));
+                let (dx, dy) = ((t.0 - o.0).round() as i64, (t.1 - o.1).round() as i64);
+                lifted.push((dx, dy, erase_ink(&mut rgb, &quad.map(to_px), (0.35 * size * per_pt).max(2.0))));
+            }
+        }
+        for (dx, dy, moved) in lifted {
+            for (x, y, c) in moved {
+                let (tx, ty) = (x as i64 + dx, y as i64 + dy);
+                if tx < 0 || ty < 0 || tx >= rgb.width() as i64 || ty >= rgb.height() as i64 {
+                    continue;
+                }
+                // Darker wins: the ink and its soft edges over the paper.
+                let here = rgb.get_pixel(tx as u32, ty as u32);
+                if luma(&c) < luma(&here.0) {
+                    rgb.put_pixel(tx as u32, ty as u32, image::Rgb(c));
+                }
+            }
+        }
+        let mut dict = Dictionary::new();
+        for key in [&b"Interpolate"[..], b"SMask", b"Intent"] {
+            if let Ok(v) = old.dict.get(key) {
+                dict.set(key.to_vec(), v.clone());
+            }
+        }
+        let stream = if bits == 1 {
+            bilevel_stream(dict, &image::DynamicImage::ImageRgb8(rgb).to_luma8())
+        } else if gray {
+            image_stream(dict, &image::DynamicImage::ImageLuma8(image::DynamicImage::ImageRgb8(rgb).to_luma8()), filter.contains("DCTDecode"))?
+        } else {
+            image_stream(dict, &image::DynamicImage::ImageRgb8(rgb), filter.contains("DCTDecode"))?
+        };
+        Ok(self.doc.add_object(stream))
+    }
+
+    /// The PDFium image object at `path` on a page, drawn as PDFium draws it
+    /// (its decoding and colours applied), at its own size.
+    fn processed_image(&self, page: usize, path: &[usize]) -> anyhow::Result<image::DynamicImage> {
+        fn find(doc: &PdfDocument, obj: &PdfPageObject, rest: &[usize]) -> anyhow::Result<image::DynamicImage> {
+            match rest.split_first() {
+                None => Ok(obj.as_image_object().ok_or_else(|| anyhow!("not a picture"))?.get_processed_image(doc)?),
+                Some((k, rest)) => {
+                    let child = obj.as_x_object_form_object().ok_or_else(|| anyhow!("picture not found"))?.get(*k as PdfPageObjectIndex)?;
+                    find(doc, &child, rest)
+                }
+            }
+        }
+        let p = crate::extract::read_only(self.pdoc.pages().get(page as PdfPageIndex)?);
+        let obj = p.objects().get(path[0] as PdfPageObjectIndex)?;
+        let img = find(self.pdoc, &obj, &path[1..])?;
+        // Transparent pixels are paper.
+        if img.color().has_alpha() {
+            let mut rgb = image::RgbImage::new(img.width(), img.height());
+            for (x, y, p) in img.to_rgba8().enumerate_pixels() {
+                let a = p.0[3] as u32;
+                let mix = |c: u8| ((c as u32 * a + 255 * (255 - a)) / 255) as u8;
+                rgb.put_pixel(x, y, image::Rgb([mix(p.0[0]), mix(p.0[1]), mix(p.0[2])]));
+            }
+            return Ok(image::DynamicImage::ImageRgb8(rgb));
+        }
+        Ok(img)
     }
 
     /// A header, footer or watermark: one line, placed, turned and faded.
@@ -3197,6 +3907,112 @@ impl<'a, 'b> Session<'a, 'b> {
         (vp, (d1.1 - d0.1) as f64)
     }
 
+    /// Rewrites a paragraph of vertical writing: the text is set down
+    /// columns as long as the paragraph's longest, from its first column
+    /// leftwards at the paragraph's column pitch, breaking where Japanese
+    /// and Chinese typesetting allow (a closing mark or small kana does not
+    /// start a column, an opening bracket does not end one). A `\n` starts a
+    /// new column. With `fit` the text is set smaller when it would need more
+    /// columns than the paragraph has.
+    fn paragraph_vertical(&mut self, plan: &mut PagePlan, a: &Analysis, para: &objects::Para, text: &str, opt: &Wrap, touched: &mut HashSet<ObjPath>) -> anyhow::Result<()> {
+        if !opt.spans.is_empty() || opt.format != ParagraphFormat::default() || opt.frame.is_some() {
+            bail!("vertical text has one look per paragraph: change its size and colour (Restyle), not parts of it or its layout");
+        }
+        let page = plan.page;
+        // The columns, right to left: their objects and first operators.
+        let mut columns: Vec<Vec<ObjPath>> = Vec::new();
+        for l in &para.lines {
+            columns.push(a.lines[*l].runs.iter().flat_map(|r| a.run_paths(*r)).collect());
+        }
+        let all: Vec<ObjPath> = columns.iter().flatten().cloned().collect();
+        let (c, shows) = self.shows_of(plan, a, &all)?;
+        let mut heads = Vec::new();
+        for col in &columns {
+            let (_, s) = self.shows_of(plan, a, col)?;
+            heads.push(plan.containers[c].scan.shows[s[0]].clone());
+        }
+        let first = heads[0].clone();
+        if heads.iter().any(|h| h.ctm.iter().zip(&first.ctm).any(|(x, y)| (x - y).abs() > 1e-6) || !h.vertical) {
+            bail!("the columns of this paragraph are not drawn alike; edit them one by one");
+        }
+        for p in &all {
+            touched.insert(p.clone());
+        }
+        let o = a.po.find(&objects_path(&plan.containers[c], shows[0])).cloned().ok_or_else(|| anyhow!("text object not found"))?;
+        let meta = plan.containers[c].fonts.get(&content::decode_name(&first.font)).cloned();
+        let body: String = text.chars().filter(|c| *c != '\n').collect();
+        if let Some(m) = meta.as_ref().filter(|m| m.embedded) {
+            self.learn_for(&m.key.clone(), &body);
+        }
+        let vadv = meta.as_ref().map(|m| m.vadvance).unwrap_or(1.0);
+        // The paragraph's own font when it has every letter, else an installed one set vertically.
+        let own = meta.as_ref().is_some_and(|m| encode_in_font(&mut self.ctx, &self.doc, m, &body).is_some());
+        let (fb, adv) = if own {
+            (None, vadv)
+        } else {
+            let (family, base, bold, italic) = meta.as_ref().map(|m| (m.family.clone(), m.base.clone(), m.bold, m.italic)).unwrap_or_else(|| ("MS Gothic".into(), String::new(), o.bold_flag, o.italic_flag));
+            let probe: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+            let (used, font) = fonts::fallback_font(&family, &base, bold, italic, o.serif, o.mono, &probe, None).ok_or_else(|| anyhow!("no installed font can show “{text}”"))?;
+            self.ctx.note_substitution(page, if base.is_empty() { &family } else { &base }, &used);
+            (Some(self.ctx.fallback_in(&used, font, true)), 1.0)
+        };
+        // Column geometry in the text space of the first column: its length
+        // (the longest column's), the step to the next column, and where the
+        // columns after the first start (level with the second column, as a
+        // first column may be indented).
+        let inv = invert(&first.tm()).ok_or_else(|| anyhow!("the text cannot be measured"))?;
+        let at = |h: &content::Show| {
+            let t = h.tm();
+            apply(&inv, t[4], t[5])
+        };
+        let cell = vadv * first.size + first.tc;
+        let longest = columns
+            .iter()
+            .map(|col| col.iter().filter_map(|p| a.po.find(p)).map(|o| o.text().chars().filter(|c| !c.is_whitespace()).count()).sum::<usize>())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let length = longest as f64 * cell;
+        let (step, top) = if heads.len() >= 2 {
+            let p = at(&heads[1]);
+            (p.0, p.1)
+        } else {
+            (-1.6 * first.size, 0.0)
+        };
+        let lay = |size: f64| -> Vec<String> {
+            let per = ((length + 1e-6) / (adv * size + first.tc * size / first.size)).floor().max(1.0) as usize;
+            vertical_columns(text, per)
+        };
+        let mut size = first.size;
+        let mut cols = lay(size);
+        if opt.fit && cols.len() > columns.len() {
+            // Smaller letters, and columns closer together, until they fit.
+            while cols.len() > columns.len() && size > 0.3 * first.size {
+                size *= 0.97;
+                cols = lay(size);
+            }
+        } else if cols.len() > columns.len() {
+            self.ctx.note(format!("Page {}: the vertical paragraph now takes {} columns instead of {} and may overlap what is to its left.", page + 1, cols.len(), columns.len()));
+        }
+        let k = size / first.size;
+        let font = fb.map(RunFont::Fallback).or_else(|| ((size - first.size).abs() > 1e-9).then(|| RunFont::Res(first.font.clone())));
+        let mut runs = Vec::new();
+        for (i, col) in cols.iter().enumerate() {
+            let pieces = match (fb, meta.as_ref()) {
+                (None, Some(m)) => encode_in_font(&mut self.ctx, &self.doc, m, col).ok_or_else(|| anyhow!("the font cannot show “{col}”"))?,
+                (Some(f), _) => fonts::fallback_pieces(&mut self.ctx, f, col),
+                (None, None) => bail!("the paragraph's font is not known"),
+            };
+            let (u, v) = if i == 0 { (0.0, 0.0) } else { (step * k * i as f64, top) };
+            let tm = mul(&translate(u, v), &first.tm());
+            runs.push(SegRun { font: if i == 0 { font.clone() } else { None }, size, tm: Some(tm), items: pieces.into_iter().map(Item::Piece).collect(), base_rise: first.rise, ..Default::default() });
+        }
+        if runs.is_empty() {
+            return self.delete(plan, a, &all);
+        }
+        self.place_segment(plan, c, &shows, Segment { prefix: quote_prefix(&first, false), reset: false, runs, resume: resume(&first), moved: false })
+    }
+
     fn paragraph(&mut self, plan: &mut PagePlan, a: &Analysis, objects: &[ObjPath], text: &str, opt: Wrap, touched: &mut HashSet<ObjPath>) -> anyhow::Result<()> {
         if objects.is_empty() {
             bail!("no text objects given");
@@ -3204,7 +4020,7 @@ impl<'a, 'b> Session<'a, 'b> {
         let para = &a.para_of_objects(objects)?;
         if let Ok((c, shows)) = self.shows_of(plan, a, objects) {
             if shows.iter().any(|k| plan.containers[c].scan.shows[*k].vertical) {
-                bail!("vertical text is edited by column (replace the text of each column)");
+                return self.paragraph_vertical(plan, a, para, text, &opt, touched);
             }
         }
         // A one-line paragraph (a heading) that gets longer wraps at the
@@ -3254,6 +4070,19 @@ impl<'a, 'b> Session<'a, 'b> {
                     self.flow(plan, a, para, &mut w, touched)?;
                 }
                 None => self.ctx.note(format!("Page {}: the paragraph is now longer and may overlap what follows it.", page + 1)),
+            }
+        } else if (opt.push_down || opt.flow) && w.grown < -0.3 * w.pitch.abs() {
+            // Fewer lines: the text below in the column moves up to close
+            // the gap (as far as the next picture or a wide gap).
+            let (vp, _) = Self::wrapped_shift(a, &w, -w.grown);
+            let pitch_d = Self::wrapped_shift(a, &w, -w.pitch).1.abs();
+            for r in self.text_below(a, para, &w.runs, 0.0, pitch_d.max(1.0)).unwrap_or_default() {
+                let paths = a.run_paths(r);
+                if paths.iter().any(|p| touched.contains(p)) {
+                    continue;
+                }
+                touched.extend(paths.iter().cloned());
+                self.move_objects(plan, a, &paths, vp)?;
             }
         }
         self.place_wrapped(plan, &w)
@@ -3744,6 +4573,253 @@ fn rect_map(m: &Mat, from: [f64; 4], to: [f64; 4]) -> Mat {
     let sy = (to[3] - to[1]) / (from[3] - from[1]).max(1e-9);
     let a: Mat = [sx, 0.0, 0.0, sy, to[0] - from[0] * sx, to[1] - from[1] * sy];
     mul(m, &a)
+}
+
+/// How wide new text is drawn ([`Session::turned_runs`]).
+#[derive(Clone, Copy, Debug)]
+enum Fit {
+    Natural,
+    Exactly(f64),
+}
+
+/// Whether `p` is inside the convex quadrilateral `q` (corners in order).
+fn in_quad(q: &[(f64, f64); 4], p: (f64, f64)) -> bool {
+    let mut sign = 0.0f64;
+    for i in 0..4 {
+        let (a, b) = (q[i], q[(i + 1) % 4]);
+        let cross = (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0);
+        if cross.abs() < 1e-12 {
+            continue;
+        }
+        if sign == 0.0 {
+            sign = cross.signum();
+        } else if cross.signum() != sign {
+            return false;
+        }
+    }
+    true
+}
+
+/// Takes the ink inside the quadrilateral `quad` (pixels) out of a scan:
+/// pixels clearly darker than the paper around it (a band `ring` pixels
+/// wide), and the pixel next to each, become the paper's colour. The paper
+/// inside, and everything outside, stays as it was. Returns the pixels
+/// taken out, with their colours as they were.
+pub(crate) fn erase_ink(img: &mut image::RgbImage, quad: &[(f64, f64); 4], ring: f64) -> Vec<(u32, u32, [u8; 3])> {
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    let mut taken = Vec::new();
+    if w == 0 || h == 0 {
+        return taken;
+    }
+    let lum = |p: &image::Rgb<u8>| (0.299 * p.0[0] as f64 + 0.587 * p.0[1] as f64 + 0.114 * p.0[2] as f64) as u8;
+    let xs = quad.map(|p| p.0);
+    let ys = quad.map(|p| p.1);
+    let (qx0, qx1) = (xs.iter().copied().fold(f64::MAX, f64::min), xs.iter().copied().fold(f64::MIN, f64::max));
+    let (qy0, qy1) = (ys.iter().copied().fold(f64::MAX, f64::min), ys.iter().copied().fold(f64::MIN, f64::max));
+    let clamp_x = |v: f64| (v.floor() as i64).clamp(0, w);
+    let clamp_y = |v: f64| (v.floor() as i64).clamp(0, h);
+    let (x0, x1, y0, y1) = (clamp_x(qx0), clamp_x(qx1.ceil()), clamp_y(qy0), clamp_y(qy1.ceil()));
+    if x0 >= x1 || y0 >= y1 {
+        return taken;
+    }
+    let (rx0, rx1, ry0, ry1) = (clamp_x(qx0 - ring), clamp_x((qx1 + ring).ceil()), clamp_y(qy0 - ring), clamp_y((qy1 + ring).ceil()));
+    let inside = |x: i64, y: i64| in_quad(quad, (x as f64 + 0.5, y as f64 + 0.5));
+    // The paper: the lighter part of the band round the line.
+    let mut band: Vec<(u8, [u8; 3])> = Vec::new();
+    for y in ry0..ry1 {
+        for x in rx0..rx1 {
+            if !inside(x, y) {
+                let p = img.get_pixel(x as u32, y as u32);
+                band.push((lum(p), p.0));
+            }
+        }
+    }
+    let mut lums: Vec<u8> = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| inside(x, y)).map(|(x, y)| lum(img.get_pixel(x as u32, y as u32))).collect();
+    if lums.is_empty() {
+        return taken;
+    }
+    if band.is_empty() {
+        band = lums.iter().map(|&l| (l, [l, l, l])).collect();
+    }
+    band.sort_by_key(|b| b.0);
+    let paper_lum = band[band.len() * 3 / 4].0 as f64;
+    let light: Vec<&(u8, [u8; 3])> = band.iter().filter(|b| b.0 as f64 >= paper_lum - 12.0).collect();
+    let mut paper = [0u8; 3];
+    for (c, out) in paper.iter_mut().enumerate() {
+        let mut v: Vec<u8> = light.iter().map(|b| b.1[c]).collect();
+        v.sort_unstable();
+        *out = v[v.len() / 2];
+    }
+    lums.sort_unstable();
+    let ink_lum = lums[lums.len() / 20] as f64;
+    if paper_lum - ink_lum < 30.0 {
+        return taken;
+    }
+    // Ink, with its soft edges, and the pixel round each.
+    let limit = paper_lum - (0.12 * (paper_lum - ink_lum)).max(8.0);
+    // The faint marks reach a JPEG block past the letters, also outside the
+    // line's box: the box looked at grows by that much.
+    // Up and down also by `ring`, for the parts of letters that reach out
+    // of the box (a superscript, an accent).
+    let reach = ring.ceil() as i64;
+    let (x0, x1, y0, y1) = ((x0 - 8).max(0), (x1 + 8).min(w), (y0 - 8 - reach).max(0), (y1 + 8 + reach).min(h));
+    let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    let mut ink = vec![false; bw * bh];
+    // Pixels outside the box that count as in it: ink joined to the ink
+    // inside, over or under it (not beside it: an underline or a letter of
+    // the next word stays).
+    let mut joined = vec![false; bw * bh];
+    let mut todo = Vec::new();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if inside(x, y) && (lum(img.get_pixel(x as u32, y as u32)) as f64) < limit {
+                ink[(y - y0) as usize * bw + (x - x0) as usize] = true;
+                todo.push((x, y));
+            }
+        }
+    }
+    while let Some((x, y)) = todo.pop() {
+        for (dx, dy) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+            let (nx, ny) = (x + dx, y + dy);
+            if nx < x0 || ny < y0 || nx >= x1 || ny >= y1 || (nx as f64) < qx0 || (nx as f64) >= qx1 {
+                continue;
+            }
+            let i = (ny - y0) as usize * bw + (nx - x0) as usize;
+            if ink[i] || inside(nx, ny) || (lum(img.get_pixel(nx as u32, ny as u32)) as f64) >= limit {
+                continue;
+            }
+            ink[i] = true;
+            joined[i] = true;
+            todo.push((nx, ny));
+        }
+    }
+    // Also the faint marks a scan's compression leaves round letters:
+    // pixels a little darker than the paper close to the ink, and, in the
+    // JPEG block of a letter (8 pixels), any shade darker than the paper.
+    let paper_min = paper_lum - 6.0;
+    let mut ink_sum = vec![0u32; (bw + 1) * (bh + 1)];
+    for y in 0..bh {
+        let mut row = 0;
+        for x in 0..bw {
+            row += ink[y * bw + x] as u32;
+            ink_sum[(y + 1) * (bw + 1) + x + 1] = ink_sum[y * (bw + 1) + x + 1] + row;
+        }
+    }
+    let near = |x: usize, y: usize, d: usize| {
+        let (xa, xb, ya, yb) = (x.saturating_sub(d), (x + d + 1).min(bw), y.saturating_sub(d), (y + d + 1).min(bh));
+        ink_sum[yb * (bw + 1) + xb] + ink_sum[ya * (bw + 1) + xa] > ink_sum[ya * (bw + 1) + xb] + ink_sum[yb * (bw + 1) + xa]
+    };
+    let mut erase = vec![false; bw * bh];
+    for y in 0..bh {
+        for x in 0..bw {
+            let (px, py) = (x as i64 + x0, y as i64 + y0);
+            let l = lum(img.get_pixel(px as u32, py as u32)) as f64;
+            erase[y * bw + x] = if inside(px, py) || joined[y * bw + x] {
+                near(x, y, 1) || (l < paper_min && near(x, y, 3)) || (l < paper_lum - 1.5 && near(x, y, 8))
+            } else {
+                // Outside: only shades too light to be ink.
+                l >= limit && l < paper_lum - 1.5 && near(x, y, 8)
+            };
+        }
+    }
+    // Each erased pixel takes the colour of the paper near it (the pixels
+    // round it that are not erased and not ink): the paper's grain, shading
+    // and the scanner's noise go on under the old letters. Sums over a
+    // window, from running totals.
+    let r = (ring / 2.0).clamp(3.0, 12.0) as i64;
+    let (ex0, ex1, ey0, ey1) = ((x0 - r).max(0), (x1 + r).min(w), (y0 - r).max(0), (y1 + r).min(h));
+    let (ew, eh) = ((ex1 - ex0) as usize, (ey1 - ey0) as usize);
+    let mut sums = vec![[0u64; 4]; (ew + 1) * (eh + 1)];
+    for y in 0..eh {
+        let mut row = [0u64; 4];
+        for x in 0..ew {
+            let (px, py) = (x as i64 + ex0, y as i64 + ey0);
+            let in_box = px >= x0 && px < x1 && py >= y0 && py < y1;
+            let skip = in_box && {
+                let k = (py - y0) as usize * bw + (px - x0) as usize;
+                erase[k] || ink[k]
+            };
+            let p = img.get_pixel(px as u32, py as u32);
+            if !skip && (lum(p) as f64) >= paper_min {
+                row[0] += p.0[0] as u64;
+                row[1] += p.0[1] as u64;
+                row[2] += p.0[2] as u64;
+                row[3] += 1;
+            }
+            let above = sums[y * (ew + 1) + x + 1];
+            sums[(y + 1) * (ew + 1) + x + 1] = [above[0] + row[0], above[1] + row[1], above[2] + row[2], above[3] + row[3]];
+        }
+    }
+    let total = |xa: i64, ya: i64, xb: i64, yb: i64| {
+        let (xa, xb) = ((xa.max(ex0) - ex0) as usize, (xb.min(ex1) - ex0) as usize);
+        let (ya, yb) = ((ya.max(ey0) - ey0) as usize, (yb.min(ey1) - ey0) as usize);
+        let at = |x: usize, y: usize| sums[y * (ew + 1) + x];
+        let (a, b, c, d) = (at(xb, yb), at(xa, yb), at(xb, ya), at(xa, ya));
+        [0, 1, 2, 3].map(|i| a[i] + d[i] - b[i] - c[i])
+    };
+    for y in 0..bh {
+        for x in 0..bw {
+            if !erase[y * bw + x] {
+                continue;
+            }
+            let (px, py) = (x as i64 + x0, y as i64 + y0);
+            let mut colour = paper;
+            // The nearest window with enough paper in it.
+            for k in [r, 2 * r, 4 * r] {
+                let t = total(px - k, py - k, px + k + 1, py + k + 1);
+                if t[3] >= 6 {
+                    colour = [0, 1, 2].map(|i| (t[i] / t[3]) as u8);
+                    break;
+                }
+            }
+            taken.push((px as u32, py as u32, img.get_pixel(px as u32, py as u32).0));
+            img.put_pixel(px as u32, py as u32, image::Rgb(colour));
+        }
+    }
+    taken
+}
+
+/// A colour's luminance.
+fn luma(c: &[u8; 3]) -> f64 {
+    0.299 * c[0] as f64 + 0.587 * c[1] as f64 + 0.114 * c[2] as f64
+}
+
+/// The invisible text (an OCR layer), and the visible text too if
+/// `visible`, whose letters are mostly inside `quad` (displayed page,
+/// points).
+fn text_inside(a: &Analysis, quad: &[(f64, f64); 4], visible: bool) -> Vec<ObjPath> {
+    a.po.objs
+        .iter()
+        .filter(|o| (o.invisible || visible) && !o.boxes.is_empty())
+        .filter(|o| {
+            let (k, inside) = o.boxes.iter().fold((0, 0), |(k, i), b| {
+                let c = a.tf.point(((b[0] + b[2]) / 2.0) as f32, ((b[1] + b[3]) / 2.0) as f32);
+                (k + 1, i + in_quad(quad, (c.0 as f64, c.1 as f64)) as usize)
+            });
+            inside * 2 > k
+        })
+        .map(|o| o.path.clone())
+        .collect()
+}
+
+/// A black-and-white picture (1 bit per pixel, 0 black), compressed.
+fn bilevel_stream(mut dict: Dictionary, img: &image::GrayImage) -> Stream {
+    dict.set("Type", Object::Name(b"XObject".to_vec()));
+    dict.set("Subtype", Object::Name(b"Image".to_vec()));
+    dict.set("Width", img.width() as i64);
+    dict.set("Height", img.height() as i64);
+    dict.set("BitsPerComponent", 1i64);
+    dict.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
+    let row = (img.width() as usize).div_ceil(8);
+    let mut bits = vec![0u8; row * img.height() as usize];
+    for (x, y, p) in img.enumerate_pixels() {
+        if p.0[0] >= 128 {
+            bits[y as usize * row + x as usize / 8] |= 0x80 >> (x % 8);
+        }
+    }
+    let mut s = Stream::new(dict, bits);
+    let _ = s.compress();
+    s
 }
 
 /// An image XObject for `img` (JPEG or Flate-compressed samples, alpha as a soft mask).

@@ -1,0 +1,47 @@
+{
+ "book": {
+  "file": "geotopo-book.pdf",
+  "repeat": 1,
+  "pages": 117,
+  "bytes": 5321132,
+  "peak_mb": 157,
+  "steps": {
+   "inspect": 0.0347,
+   "render a page": 0.034,
+   "open a page for editing": 0.0506,
+   "turn to the next page": 0.0247,
+   "edit a line": 0.0548,
+   "edit the last page": 0.0618,
+   "compact after an edit": 0.0282,
+   "find a word": 0.2326,
+   "find a common word": 0.3374,
+   "convert (flow)": 2.9034,
+   "convert: reading the pages": 2.7812,
+   "convert: building and writing": 0.1222,
+   "convert (continuous)": 3.1907,
+   "convert (exact)": 3.4576,
+   "convert to Markdown": 3.3536
+  }
+ },
+ "ten books": {
+  "file": "geotopo-book.pdf",
+  "repeat": 10,
+  "pages": 1170,
+  "bytes": 54792405,
+  "peak_mb": 911,
+  "steps": {
+   "inspect": 0.0294,
+   "render a page": 0.0494,
+   "open a page for editing": 0.1586,
+   "turn to the next page": 0.0218,
+   "edit a line": 0.2991,
+   "edit the last page": 0.312,
+   "compact after an edit": 0.3039,
+   "find a word": 3.1369,
+   "find a common word": 5.2924,
+   "convert (flow)": 30.9329,
+   "convert: reading the pages": 29.4376,
+   "convert: building and writing": 1.4953
+  }
+ }
+}

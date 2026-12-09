@@ -4,7 +4,6 @@
 
 use std::path::Path;
 
-use anyhow::Context;
 use lopdf::{Object, Stream};
 
 use super::fonts::deref;
@@ -22,8 +21,7 @@ pub struct DocumentStatus {
 
 /// Reads the status of a PDF.
 pub fn document_status(input: &Path, password: Option<&str>) -> anyhow::Result<DocumentStatus> {
-    let bytes = std::fs::read(input).with_context(|| format!("could not read {}", input.display()))?;
-    let doc = super::load_lopdf(&bytes, password)?;
+    let doc = super::shared_lopdf(input, password)?;
     Ok(status_of(&doc))
 }
 
@@ -108,7 +106,7 @@ fn civil(days: i64) -> (i64, u32, u32) {
 
 /// Now, as a PDF date and as an XMP date (UTC).
 pub(crate) fn now() -> (String, String) {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let secs = crate::unix_now() as i64;
     let (y, m, d) = civil(secs.div_euclid(86_400));
     let t = secs.rem_euclid(86_400);
     let (hh, mm, ss) = (t / 3600, t / 60 % 60, t % 60);

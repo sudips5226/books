@@ -623,13 +623,45 @@ pub struct ScanReport {
     pub quarter_turns: u8,
     /// Skew correction applied, in degrees.
     pub deskew: f32,
+    /// The part of `deskew` applied before the quarter turns (the rest
+    /// after them).
+    pub deskew_before_turn: f32,
+    /// Ink OCR read as words that are not print (a signature, handwriting,
+    /// a stamp's scrawl), in points on the straightened image: left out of
+    /// the words, kept as pictures.
+    pub marks: Vec<Rect>,
 }
 
-/// OCR of a rendered page: straightens the scan (orientation, skew), then
-/// recognises it and replaces the page content by the recognised text, the
-/// table rulings and the pictures found in the image. Runs without PDFium,
-/// so it can run on worker threads.
-pub fn process_scan(engine: &mut OcrEngine, raw: &mut RawPage, img: DynamicImage, dpi: f32, opts: &crate::extract::ExtractOptions, straighten: bool) -> anyhow::Result<ScanReport> {
+impl ScanReport {
+    /// Where a point of the straightened image (points from its top left)
+    /// lies in the image as it was (`w`, `h`: its size in points).
+    pub fn to_original(&self, x: f32, y: f32, w: f32, h: f32) -> (f32, f32) {
+        // A turn by `deg` (rotate) samples its source here.
+        let back = |x: f32, y: f32, deg: f32, w: f32, h: f32| {
+            if deg == 0.0 {
+                return (x, y);
+            }
+            let (s, c) = deg.to_radians().sin_cos();
+            let (dx, dy) = (x - w / 2.0, y - h / 2.0);
+            (dx * c - dy * s + w / 2.0, dx * s + dy * c + h / 2.0)
+        };
+        let q = self.quarter_turns % 4;
+        let (tw, th) = if q % 2 == 1 { (h, w) } else { (w, h) };
+        let (x, y) = back(x, y, self.deskew - self.deskew_before_turn, tw, th);
+        // Quarter turns counter-clockwise (image rotate270, 180, 90).
+        let (x, y) = match q {
+            1 => (w - y, x),
+            2 => (w - x, h - y),
+            3 => (y, h - x),
+            _ => (x, y),
+        };
+        back(x, y, self.deskew_before_turn, w, h)
+    }
+}
+
+/// Straightens a scan (skew, and a page on its side or upside down) and
+/// recognises it: the image as recognised, its words and what was done.
+pub fn recognize_upright(engine: &mut OcrEngine, img: DynamicImage, dpi: f32, straighten: bool) -> anyhow::Result<(DynamicImage, Vec<OcrWord>, ScanReport)> {
     let mut img = img;
     let mut report = ScanReport::default();
     if straighten {
@@ -637,6 +669,7 @@ pub fn process_scan(engine: &mut OcrEngine, raw: &mut RawPage, img: DynamicImage
         if skew != 0.0 {
             img = crate::scan::rotate(&img, -skew);
             report.deskew = -skew;
+            report.deskew_before_turn = -skew;
         }
     }
     let mut words = engine.recognize(&img, dpi)?;
@@ -663,18 +696,111 @@ pub fn process_scan(engine: &mut OcrEngine, raw: &mut RawPage, img: DynamicImage
                     img = crate::scan::rotate(&img, -skew);
                     report.deskew -= skew;
                 }
-                if best % 2 == 1 {
-                    std::mem::swap(&mut raw.width, &mut raw.height);
-                }
-                // Content placed in the old orientation no longer fits.
-                raw.images.clear();
-                raw.rules.clear();
-                raw.boxes.clear();
-                raw.glyphs.clear();
-                raw.rotated.clear();
                 words = engine.recognize(&img, dpi)?;
             }
         }
+    }
+    let (words, marks) = split_marks(words);
+    report.marks = marks;
+    Ok((img, words, report))
+}
+
+/// Separates the words OCR made of ink that is not print: a signature,
+/// handwriting, the scrawl of a stamp. Such a "word" is read with very low
+/// confidence and stands apart from the printed text: far taller than it,
+/// or not joined, word gap by word gap along its row, to a better read
+/// word. A
+/// poorly read printed word among confident ones stays. Returns the words
+/// kept and the boxes of the marks (near ones joined, with a margin).
+pub fn split_marks(words: Vec<OcrWord>) -> (Vec<OcrWord>, Vec<Rect>) {
+    const DOUBT: f32 = 40.0;
+    const SURE: f32 = 60.0;
+    let median = |mut v: Vec<f32>| {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v.get(v.len() / 2).copied()
+    };
+    let typical = median(words.iter().filter(|w| w.confidence >= SURE).map(|w| w.bbox.height()).collect())
+        .or_else(|| median(words.iter().map(|w| w.bbox.height()).collect()))
+        .unwrap_or(10.0)
+        .max(1.0);
+    let same_row = |a: &Rect, b: &Rect| a.y1.min(b.y1) - a.y0.max(b.y0) > 0.5 * a.height().min(b.height());
+    // Words in a row a word gap apart go together: a doubtful word joined
+    // to a better read one is print read poorly (a line OCR read with a
+    // scrawl at its end loses confidence too).
+    let n = words.len();
+    let mut group: Vec<usize> = (0..n).collect();
+    fn root(g: &mut [usize], mut i: usize) -> usize {
+        while g[i] != i {
+            g[i] = g[g[i]];
+            i = g[i];
+        }
+        i
+    }
+    for i in 0..n {
+        for j in i + 1..n {
+            let (a, b) = (&words[i].bbox, &words[j].bbox);
+            if same_row(a, b) && (b.x0 - a.x1).max(a.x0 - b.x1) <= 3.0 * typical {
+                let (ri, rj) = (root(&mut group, i), root(&mut group, j));
+                group[ri] = rj;
+            }
+        }
+    }
+    let mut anchored = vec![false; n];
+    for i in 0..n {
+        if words[i].confidence >= DOUBT {
+            let r = root(&mut group, i);
+            anchored[r] = true;
+        }
+    }
+    let mark: Vec<bool> = (0..n)
+        .map(|i| {
+            let w = &words[i];
+            // (Much taller: a stroke across the line; a formula's sub- and
+            // superscripts make a word only a little taller.)
+            w.confidence < DOUBT && (w.bbox.height() > 2.5 * typical || !anchored[root(&mut group, i)])
+        })
+        .collect();
+    if !mark.contains(&true) {
+        return (words, Vec::new());
+    }
+    // Marks close together are one: a signature read as several words.
+    let mut boxes: Vec<Rect> = words.iter().zip(&mark).filter(|(_, m)| **m).map(|(w, _)| w.bbox.expand(0.3 * typical)).collect();
+    loop {
+        let mut merged = false;
+        'outer: for i in 0..boxes.len() {
+            for j in i + 1..boxes.len() {
+                if boxes[i].expand(0.5 * typical).intersects(&boxes[j]) {
+                    let b = boxes.remove(j);
+                    boxes[i] = boxes[i].union(&b);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+        if !merged {
+            break;
+        }
+    }
+    let kept = words.into_iter().zip(mark).filter(|(_, m)| !m).map(|(w, _)| w).collect();
+    (kept, boxes)
+}
+
+/// OCR of a rendered page: straightens the scan (orientation, skew), then
+/// recognises it and replaces the page content by the recognised text, the
+/// table rulings and the pictures found in the image. Runs without PDFium,
+/// so it can run on worker threads.
+pub fn process_scan(engine: &mut OcrEngine, raw: &mut RawPage, img: DynamicImage, dpi: f32, opts: &crate::extract::ExtractOptions, straighten: bool) -> anyhow::Result<ScanReport> {
+    let (img, words, report) = recognize_upright(engine, img, dpi, straighten)?;
+    if report.quarter_turns != 0 {
+        if report.quarter_turns % 2 == 1 {
+            std::mem::swap(&mut raw.width, &mut raw.height);
+        }
+        // Content placed in the old orientation no longer fits.
+        raw.images.clear();
+        raw.rules.clear();
+        raw.boxes.clear();
+        raw.glyphs.clear();
+        raw.rotated.clear();
     }
     let settings = engine.settings().clone();
     words_to_glyphs(raw, &words, &img, &settings);
@@ -683,6 +809,8 @@ pub fn process_scan(engine: &mut OcrEngine, raw: &mut RawPage, img: DynamicImage
     let scanned = raw.rules.is_empty();
     if scanned {
         raw.rules = detect_rules(&img, dpi, &words);
+        // A signature's strokes are not rulings: they stay in its picture.
+        raw.rules.retain(|r| !report.marks.iter().any(|m| m.expand(2.0).contains(&r.bbox)));
     }
     // The scan itself is replaced by the recognised text.
     let area = raw.width * raw.height;
@@ -690,7 +818,13 @@ pub fn process_scan(engine: &mut OcrEngine, raw: &mut RawPage, img: DynamicImage
     // Pictures inside the scan are cropped out of the rendering.
     if opts.extract_images && scanned {
         let (iw, ih) = (img.width() as f32, img.height() as f32);
-        for r in detect_figures(&img, dpi, &words, &raw.rules) {
+        // Signatures, handwriting and stamps OCR misread (with all the ink
+        // round them, a flourish OCR left out), then the pictures found in
+        // the rest of the ink.
+        let figures = detect_figures(&img, dpi, &words, &raw.rules);
+        let marks: Vec<Rect> = report.marks.iter().map(|m| figures.iter().filter(|f| f.intersects(m)).fold(*m, |a, f| a.union(f))).collect();
+        let others = figures.into_iter().filter(|f| !marks.iter().any(|m| m.intersects(f)));
+        for r in marks.iter().copied().chain(others) {
             if raw.images.iter().any(|im| im.bbox.intersects(&r)) {
                 continue;
             }
@@ -734,6 +868,15 @@ pub fn picture_text(engine: &mut OcrEngine, data: &ImageData) -> Option<String> 
     }
     let text = lines.join("\n");
     Some(text.chars().take(2000).collect())
+}
+
+/// A line's first word that is a bullet read as a letter or sign ("e",
+/// "o", "«"…): one small character well before the next word (`size`: the
+/// line's font size).
+pub(crate) fn misread_bullet(w: &OcrWord, next: &OcrWord, size: f32) -> bool {
+    let mut chars = w.text.trim().chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else { return false };
+    "eo°«»*©@¢•·".contains(c) && next.bbox.x0 - w.bbox.x1 > 0.6 * size && w.bbox.height() < 0.75 * size
 }
 
 pub fn words_to_glyphs(raw: &mut RawPage, words: &[OcrWord], img: &DynamicImage, settings: &OcrSettings) {
@@ -912,12 +1055,8 @@ pub fn words_to_glyphs(raw: &mut RawPage, words: &[OcrWord], img: &DynamicImage,
             });
             // Bullets are frequently recognised as "e", "o", "«", "*"...
             let mut text = w.text.clone();
-            if k == 0 && order.len() > 1 && text.chars().count() == 1 {
-                let next = &words[order[1]];
-                let c = text.chars().next().unwrap();
-                if "eo°«»*©@¢•·".contains(c) && next.bbox.x0 - w.bbox.x1 > 0.6 * size && w.bbox.height() < 0.75 * size {
-                    text = "•".into();
-                }
+            if k == 0 && order.len() > 1 && misread_bullet(w, &words[order[1]], size) {
+                text = "•".into();
             }
             // Character boxes: Tesseract's symbols when they line up with the text, else even split.
             let chars: Vec<char> = text.chars().collect();
@@ -1168,6 +1307,32 @@ pub fn detect_figures(img: &DynamicImage, dpi: f32, words: &[OcrWord], rules: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marks_are_split_from_print() {
+        let word = |text: &str, x0: f32, y0: f32, x1: f32, y1: f32, confidence: f32| OcrWord { text: text.into(), bbox: Rect::new(x0, y0, x1, y1), confidence, line_key: (0, 0, 1), symbols: vec![], baseline: None };
+        let words = vec![
+            word("Bristol", 72.0, 100.0, 110.0, 110.0, 93.0),
+            // Read poorly, but print: a word gap from the line.
+            word("BS1", 113.0, 100.0, 128.0, 110.0, 34.0),
+            word("4QA", 131.0, 100.0, 154.0, 110.0, 34.0),
+            // A scrawl at the far end of the same row.
+            word("avavavay", 400.0, 101.0, 496.0, 112.0, 6.0),
+            // A signature: a row of its own, taller than the text.
+            word("vay", 78.0, 300.0, 114.0, 326.0, 0.0),
+            word("avavayaya", 118.0, 300.0, 192.0, 326.0, 0.0),
+            word("Yours", 72.0, 280.0, 100.0, 290.0, 96.0),
+        ];
+        let (kept, marks) = split_marks(words);
+        let kept: Vec<&str> = kept.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(kept, ["Bristol", "BS1", "4QA", "Yours"]);
+        // The signature's two words are one mark.
+        assert_eq!(marks.len(), 2, "{marks:?}");
+        assert!(marks.iter().any(|m| m.x0 < 78.0 && m.x1 > 192.0 && m.y0 < 300.0), "{marks:?}");
+        // Nothing doubtful: nothing taken.
+        let (kept, marks) = split_marks(vec![word("Hello", 0.0, 0.0, 30.0, 10.0, 90.0)]);
+        assert_eq!((kept.len(), marks.len()), (1, 0));
+    }
 
     #[test]
     fn tsv_parsing() {
