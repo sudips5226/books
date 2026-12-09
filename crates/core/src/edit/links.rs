@@ -46,7 +46,7 @@ pub enum LinkChange {
 
 /// The links of a page (from 0).
 pub fn page_links(input: &Path, password: Option<&str>, page: usize) -> anyhow::Result<Vec<LinkItem>> {
-    let doc = super::shared_lopdf(input, password)?;
+    let doc = super::shared_lopdf(input, password, super::Scope::Page(page))?;
     let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
     let page_id = *pages.get(page).ok_or_else(|| anyhow!("page {} does not exist", page + 1))?;
     Ok(links_of(&doc, &pages, page_id))

@@ -1575,6 +1575,7 @@ dependencies = [
  "image",
  "log",
  "lopdf",
+ "memchr",
  "p12-keystore",
  "p256",
  "p384",

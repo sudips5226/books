@@ -162,7 +162,7 @@ fn color_of(doc: &lopdf::Document, d: &Dictionary) -> Option<[u8; 3]> {
 
 /// The comments of a page (from 0), or of every page.
 pub fn page_comments(input: &Path, password: Option<&str>, page: Option<usize>) -> anyhow::Result<Vec<CommentItem>> {
-    let doc = super::shared_lopdf(input, password)?;
+    let doc = super::shared_lopdf(input, password, page.map_or(super::Scope::All, super::Scope::Page))?;
     let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
     if let Some(p) = page {
         if p >= pages.len() {

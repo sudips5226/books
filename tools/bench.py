@@ -16,6 +16,13 @@ that grew much faster than in the baseline (a page that reads the whole
 document again, a search that reads every page twice) fails the check. The
 times are shown next to the baseline's and only reported when they are
 several times slower, since machines differ.
+
+Memory is checked too: each step records the most memory it allocated at
+once beyond what was already held (the Rust side: lopdf's objects, layouts,
+the document written; PDFium's own memory is only in the process's peak).
+Unlike times this does not depend on the machine, so a step on the ten books
+that needs much more than in the baseline fails the check: editing a page
+must not read the whole document into memory again.
 """
 import argparse
 import json
@@ -41,6 +48,10 @@ FLOOR = 0.25
 GROWTH_TOLERANCE = 1.6
 # Times this many times the baseline's are reported (not failed).
 SLOWER = 3.0
+# A step may need this many times the baseline's memory, plus MEMORY_SLACK
+# megabytes, before it fails.
+MEMORY_TOLERANCE = 1.5
+MEMORY_SLACK = 20
 
 
 def run(args):
@@ -80,6 +91,16 @@ def table(new, base):
             bg = growth(base, s)
             line += f"{fmt(bb):>11}{(f'{bg:.1f}×' if bg else ''):>8}"
         print(line)
+    mem = new["ten books"].get("memory_mb") or {}
+    if mem:
+        base_mem = (base or {}).get("ten books", {}).get("memory_mb") or {}
+        print(f"\n{'memory a step allocates (MB)':<36}{'book':>9}{'ten books':>11}" + (f"{'baseline':>11}" if base else ""))
+        for s, b in mem.items():
+            a = (new["book"].get("memory_mb") or {}).get(s)
+            line = f"{s:<36}{fmt_mb(a):>9}{fmt_mb(b):>11}"
+            if base:
+                line += f"{fmt_mb(base_mem.get(s)):>11}"
+            print(line)
     for name in ("book", "ten books"):
         mb = new[name].get("peak_mb")
         if mb:
@@ -88,6 +109,10 @@ def table(new, base):
 
 def fmt(v):
     return "" if v is None else f"{v:.3f}"
+
+
+def fmt_mb(v):
+    return "" if v is None else f"{v:.0f}"
 
 
 def compare(args):
@@ -104,16 +129,21 @@ def compare(args):
         bb = base["ten books"]["steps"].get(s)
         if bb and b > bb * SLOWER:
             slower.append(f"{s}: {b:.2f} s (baseline {bb:.2f} s)")
+    base_mem = base["ten books"].get("memory_mb") or {}
+    for s, mb in (new["ten books"].get("memory_mb") or {}).items():
+        bm = base_mem.get(s)
+        if bm is not None and mb > bm * MEMORY_TOLERANCE + MEMORY_SLACK:
+            failed.append(f"{s}: needs {mb:.0f} MB on the ten books (baseline {bm:.0f} MB)")
     if slower:
         print("\nSlower than the baseline (other machines differ, so this is not a failure):")
         for s in slower:
             print("  " + s)
     if failed:
-        print("\nGrows faster with the length of the document than in the baseline:")
+        print("\nGrows faster with the length of the document, or needs more memory, than in the baseline:")
         for f in failed:
             print("  " + f)
         sys.exit(1)
-    print("\nNo step grows faster with the document's length than in the baseline.")
+    print("\nNo step grows faster with the document's length, or needs more memory, than in the baseline.")
 
 
 def main():

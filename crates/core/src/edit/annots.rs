@@ -353,7 +353,7 @@ pub(crate) fn items_of(doc: &lopdf::Document, page: usize, page_id: ObjectId) ->
 /// The text of the annotations and form fields of a page (0-based), or of
 /// every page.
 pub fn annotation_texts(input: &Path, password: Option<&str>, page: Option<usize>) -> anyhow::Result<Vec<AnnotItem>> {
-    let doc = super::shared_lopdf(input, password)?;
+    let doc = super::shared_lopdf(input, password, page.map_or(super::Scope::All, super::Scope::Page))?;
     let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
     let mut out = Vec::new();
     for (i, id) in pages.iter().enumerate() {

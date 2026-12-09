@@ -97,7 +97,7 @@ are left out:
 * `crates/cli`: `pdf2word` command-line front-end
 * `crates/gui`: Qt Quick application (`src/converter.rs` QObject bridge + `qml/Main.qml`)
 * `tools/`: `fetch-pdfium.sh` (prebuilt PDFium download), `make_test_pdfs.py` and `math-fixture.tex`
-  (sample documents), `eval.py` (quality harness), `bench.py` (speed on large files, with `crates/core/examples/bench.rs`), `gen_metrics.py` (built-in font metrics), `make_icons.py` (application icon)
+  (sample documents), `eval.py` (quality harness), `bench.py` (speed and memory on large files, with `crates/core/examples/bench.rs`), `gen_metrics.py` (built-in font metrics), `make_icons.py` (application icon)
 * `packaging/`: icons, Windows resource and Inno Setup script, macOS `Info.plist`, Linux `.desktop`
 
 ## Downloads
@@ -901,6 +901,9 @@ pages, two chapters, running heads on the outer side) come from `make_test_pdfs.
   tables, LaTeX equations and picture files; the e-book's chapters, contents and notes with links
   both ways; the OpenDocument file's styles, lists, Hebrew numbering, tables, pictures, notes and
   formula objects; the workbook's sheets, header rows and numbers, and no workbook without tables;
+* reading on demand (`crates/core/tests/lazy.rs`): every object of every fixture, and of six
+  damaged copies of each, read from the file as lopdf loads it (or the file loaded whole), and the
+  edit trials on eight fixtures giving the same objects read on demand or whole;
 * OCR: table rulings from pixels, bold/italic/font class, a sideways and skewed scan
   turned upright, parallel OCR with automatic language, and a signed letter
   (`signed.pdf`) whose signature, margin note and stamp stay pictures;
@@ -1083,22 +1086,27 @@ python3 tools/bench.py compare eval/report/bench.json eval/bench-baseline.json
 
 `bench.py run` times the steps of `crates/core/examples/bench.rs` on
 geotopo-book (117 pages, 5 MB, from the corpus) and on the same book joined
-ten times (1,170 pages, 55 MB). The times below are from one Linux machine
-(4 cores):
+ten times (1,170 pages, 55 MB), and counts the memory each step allocates
+beyond what is already held (the Rust side: lopdf's objects, layouts, the
+document written; PDFium's own memory only shows in the peak). The figures
+below are from one Linux machine (4 cores):
 
-| step | book | ten books |
-|---|---|---|
-| open a page for editing (text, notes, links, comments, status) | 0.05 s | 0.16 s |
-| turn to the next page | 0.03 s | 0.02 s |
-| edit a line and save | 0.06 s | 0.30 s |
-| find a word | 0.23 s | 3.1 s |
-| find a common word ("die") | 0.34 s | 5.3 s |
-| convert (flow) | 2.9 s | 31 s |
-| peak memory | 157 MB | 911 MB |
+| step | book | ten books | memory (ten books) |
+|---|---|---|---|
+| open a page for editing (text, notes, links, comments, status) | 0.04 s | 0.13 s | 54 MB |
+| turn to the next page | 0.02 s | 0.02 s | 22 MB |
+| edit a line and save | 0.03 s | 0.13 s | 106 MB |
+| find a word | 0.19 s | 2.0 s | 1 MB |
+| find a common word ("die") | 0.28 s | 3.1 s | 2 MB |
+| convert (flow) | 2.5 s | 24 s | 476 MB |
+| peak memory of the process | 151 MB | 791 MB | |
 
 Machines differ, so the check does not judge the times: it fails when a step
 grows from the book to the ten books more than 1.6 times as much as in
 `eval/bench-baseline.json` (a page that reads the whole document again, say).
+The memory a step allocates does not depend on the machine: the check fails
+when a step on the ten books needs more than 1.5 times the baseline's, plus
+20 MB.
 Measuring found what made long documents slow, each now fixed:
 
 * Every page the editor opened read the whole file again with lopdf for its
@@ -1120,6 +1128,55 @@ Conversion now takes time in proportion to the pages (it took 119 s for the
 ten books before). Of the peak memory about a quarter is PDFium's own
 caches and the rest the pages read and their layouts, which are all kept
 until the document is written.
+
+#### Reading on demand
+
+Editing used to load the whole file with lopdf before changing a page: on
+the ten books that is 145 MB of objects for 55 MB of file, and an edit
+held three copies at once (the document edited, the document as it was, for
+the incremental save, and the file's bytes): 346 MB allocated for one line,
+533 MB for the process. Now the objects are read from the file as they are
+needed, by their offsets in the cross-reference table (`crates/core/src/edit/lazy.rs`):
+
+* When a file is first opened, lopdf goes through it once with every object
+  dropped as soon as it is parsed: this finds where each object is and
+  checks that the file reads cleanly, and keeps only the cross-reference
+  table and trailer. Showing a page, editing it or saving then reads the
+  catalog, the page tree, and the pages concerned with everything they use
+  (contents, resources, fonts, annotations); nothing else is kept.
+* Learning a font's character codes from other pages looks at their
+  resources only (without what they draw) to find the pages that use the
+  font, and reads just those. A page read only to learn from is dropped
+  again, except its fonts, which the next page usually shares.
+* Bytes are read 64 KB at a time, so the objects of a page, which usually
+  lie together, cost one read; up to 64 object streams are kept unpacked.
+* The edit is saved as an update appended to the file, as before: the
+  objects as they were are needed only for what was read.
+
+Editing a line of the ten books now allocates 106 MB (of which 55 MB is the
+file's bytes, which lopdf's incremental save writes out first), and takes
+0.13 s instead of 0.30 s, since less is parsed. Opening a page for editing
+allocates 54 MB instead of 202 MB.
+
+What is read must be exactly what lopdf would load, or an edit could come
+out differently. The reader parses objects the way lopdf does (numbers,
+strings, names, nesting limits, streams whose length is wrong or given in
+another object, object streams), and anything it is not sure of is loaded
+whole instead: encrypted files and files opened with a password, files
+whose cross-reference table lopdf repairs or that has objects where the
+table does not put them, and files whose page tree lopdf would rebuild.
+`crates/core/tests/lazy.rs` checks every object of every fixture, and of
+damaged copies of them, against lopdf's whole load, and that the edit
+trials come out the same either way (dates and annotation names made from
+the time aside). Setting `PDF2WORD_FULL_LOAD=1` loads every file whole, as
+before.
+
+Text edits, page details (text, notes, links, comments of one page) and the
+document's status read on demand. Work on the whole document still loads it
+whole: converting, compacting and shrinking, page operations (joining,
+splitting, rotating), signing and checking signatures, form fields, tagging
+for accessibility and the PDF/UA check, and lists over every page (all
+notes, all comments).
 
 ## Limitations
 

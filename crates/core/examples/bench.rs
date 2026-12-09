@@ -7,16 +7,79 @@
 //! 117-page book becomes 1,170 pages with 10), to see how the times grow
 //! with the length of the document. `--convert` chooses the conversions
 //! timed (all four by default). `--json` prints one JSON object (step →
-//! seconds, and the peak memory) for `tools/bench.py`.
+//! seconds, step → memory it needed, and the peak memory) for
+//! `tools/bench.py`.
+//!
+//! A step's memory is the most it allocated at once beyond what was held
+//! when it started, counted by this program's allocator: what the Rust code
+//! (lopdf's objects, layouts, the DOCX) holds, not PDFium's own memory. It
+//! does not depend on the machine. The peak memory is the whole process's
+//! (Linux only).
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use pdf2word_core::edit::{self, FindOptions, StyleFilter, TextEdit};
 use pdf2word_core::{ConvertOptions, LayoutMode, OcrMode, Progress};
 
+/// The system allocator, counting what is held.
+struct Counting;
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn held(more: usize) {
+    let now = LIVE.fetch_add(more, Ordering::Relaxed) + more;
+    PEAK.fetch_max(now, Ordering::Relaxed);
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let p = System.alloc(layout);
+        if !p.is_null() {
+            held(layout.size());
+        }
+        p
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let p = System.alloc_zeroed(layout);
+        if !p.is_null() {
+            held(layout.size());
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        System.dealloc(ptr, layout);
+        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let p = System.realloc(ptr, layout, new_size);
+        if !p.is_null() {
+            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+            held(new_size);
+        }
+        p
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// Starts measuring a step's memory: returns what is held now.
+fn step_start() -> usize {
+    let now = LIVE.load(Ordering::Relaxed);
+    PEAK.store(now, Ordering::Relaxed);
+    now
+}
+
 struct Timings {
     steps: Vec<(String, f64)>,
+    memory: Vec<(String, f64)>,
     json: bool,
 }
 
@@ -28,11 +91,21 @@ impl Timings {
         self.steps.push((name.to_string(), seconds));
     }
 
+    /// Records the memory step `name` needed, from `before` (see [`step_start`]).
+    fn record_memory(&mut self, name: &str, before: usize) {
+        let mb = PEAK.load(Ordering::Relaxed).saturating_sub(before) as f64 / (1 << 20) as f64;
+        if !self.json {
+            eprintln!("{:<36} {mb:>9.0} MB allocated", "");
+        }
+        self.memory.push((name.to_string(), mb));
+    }
+
     /// Runs `f` (the fastest of `runs` runs counts, so that a busy machine
     /// disturbs the figures less) and records its time.
     fn time<T>(&mut self, name: &str, runs: usize, mut f: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<T> {
         let mut best = f64::MAX;
         let mut out = None;
+        let before = step_start();
         for _ in 0..runs.max(1) {
             let start = Instant::now();
             let r = f()?;
@@ -40,6 +113,7 @@ impl Timings {
             out = Some(r);
         }
         self.record(name, best);
+        self.record_memory(name, before);
         Ok(out.unwrap())
     }
 }
@@ -69,7 +143,7 @@ fn main() -> anyhow::Result<()> {
     let file = file.ok_or_else(|| anyhow::anyhow!("usage: bench FILE.pdf [--repeat N] [--convert flow,continuous,exact,md|none] [--json]"))?;
     let dir = std::env::temp_dir().join(format!("pdf2word-bench-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
-    let mut t = Timings { steps: Vec::new(), json };
+    let mut t = Timings { steps: Vec::new(), memory: Vec::new(), json };
 
     let input = if repeat > 1 {
         let long = dir.join("long.pdf");
@@ -141,6 +215,7 @@ fn main() -> anyhow::Result<()> {
         let out = dir.join(out);
         // When the pages have been read and the document is put together.
         let mut read = None;
+        let before = step_start();
         let start = Instant::now();
         pdf2word_core::convert(&input, &out, &opts, None, &mut |p| {
             if matches!(p, Progress::Writing) {
@@ -150,6 +225,7 @@ fn main() -> anyhow::Result<()> {
         let total = start.elapsed().as_secs_f64();
         let name = if kind == "md" { "convert to Markdown".to_string() } else { format!("convert ({kind})") };
         t.record(&name, total);
+        t.record_memory(&name, before);
         if let Some(r) = read.filter(|_| kind == "flow") {
             t.record("convert: reading the pages", r);
             t.record("convert: building and writing", total - r);
@@ -165,8 +241,9 @@ fn main() -> anyhow::Result<()> {
 
     if json {
         let steps: Vec<String> = t.steps.iter().map(|(n, s)| format!("{:?}: {:.4}", n, s)).collect();
+        let memory: Vec<String> = t.memory.iter().map(|(n, m)| format!("{:?}: {:.0}", n, m)).collect();
         let peak = peak.map(|m| format!("{m:.0}")).unwrap_or_else(|| "null".into());
-        println!("{{\"file\": {:?}, \"repeat\": {repeat}, \"pages\": {pages}, \"bytes\": {size}, \"peak_mb\": {peak}, \"steps\": {{{}}}}}", file_name(&file), steps.join(", "));
+        println!("{{\"file\": {:?}, \"repeat\": {repeat}, \"pages\": {pages}, \"bytes\": {size}, \"peak_mb\": {peak}, \"steps\": {{{}}}, \"memory_mb\": {{{}}}}}", file_name(&file), steps.join(", "), memory.join(", "));
     }
     Ok(())
 }
