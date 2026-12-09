@@ -130,14 +130,36 @@ pub struct AnnotDetail {
 /// order PDFium lists them in).
 pub fn read_details(path: &std::path::Path, password: Option<&str>) -> Option<Vec<Vec<AnnotDetail>>> {
     use lopdf::{Document, Object};
-    let bytes = std::fs::read(path).ok()?;
-    let doc = match password {
-        Some(p) => Document::load_mem_with_options(&bytes, lopdf::LoadOptions::with_password(p)).ok()?,
-        None => Document::load_mem(&bytes).ok()?,
+    // Objects are read as they are asked for when the file allows it (not
+    // the whole file: only pages and their annotations are looked at).
+    enum Source {
+        Heads(Box<crate::edit::lazy::Heads>),
+        Whole(Box<Document>),
+    }
+    let mut source = match crate::edit::lazy::Heads::open(path, password) {
+        Some(h) => Source::Heads(Box::new(h)),
+        None => {
+            let bytes = std::fs::read(path).ok()?;
+            Source::Whole(Box::new(match password {
+                Some(p) => Document::load_mem_with_options(&bytes, lopdf::LoadOptions::with_password(p)).ok()?,
+                None => Document::load_mem(&bytes).ok()?,
+            }))
+        }
+    };
+    let pages: Vec<lopdf::ObjectId> = match &source {
+        Source::Heads(h) => h.pages().to_vec(),
+        Source::Whole(doc) => doc.get_pages().into_values().collect(),
+    };
+    let source = std::cell::RefCell::new(&mut source);
+    let get = |id: lopdf::ObjectId| -> Option<Object> {
+        match &mut **source.borrow_mut() {
+            Source::Heads(h) => h.get(id),
+            Source::Whole(doc) => doc.get_object(id).ok().cloned(),
+        }
     };
     let deref = |o: &'_ Object| -> Option<Object> {
         match o {
-            Object::Reference(id) => doc.get_object(*id).ok().cloned(),
+            Object::Reference(id) => get(*id),
             o => Some(o.clone()),
         }
     };
@@ -152,9 +174,9 @@ pub fn read_details(path: &std::path::Path, password: Option<&str>) -> Option<Ve
         }
     };
     let mut out = Vec::new();
-    for (_, page_id) in doc.get_pages() {
+    for page_id in pages {
         let mut list = Vec::new();
-        let annots = doc.get_dictionary(page_id).ok().and_then(|p| p.get(b"Annots").ok()).and_then(&deref);
+        let annots = get(page_id).and_then(|p| p.as_dict().ok().and_then(|p| p.get(b"Annots").ok()).and_then(&deref));
         for a in annots.as_ref().and_then(|a| a.as_array().ok()).into_iter().flatten() {
             let Some(Object::Dictionary(d)) = deref(a) else {
                 list.push(AnnotDetail::default());

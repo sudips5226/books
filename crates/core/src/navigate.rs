@@ -2,7 +2,7 @@
 //! and bookmarks, internal links, the table of contents, comments and form
 //! controls.
 
-use std::collections::HashMap;
+use crate::HashMap;
 
 use crate::annots::{parse_dest_link, OutlineEntry};
 use crate::model::*;
@@ -130,7 +130,7 @@ pub fn resolve_internal_links(pages: &mut [PageLayout], st: &mut DocStructure) {
     if targets.is_empty() {
         return;
     }
-    let mut names: HashMap<String, Option<String>> = HashMap::new();
+    let mut names: HashMap<String, Option<String>> = HashMap::default();
     let mut counter = 0;
     for t in targets {
         let Some((page, x, y)) = parse_dest_link(&t) else {
@@ -279,7 +279,7 @@ fn toc_entry(text: &str) -> Option<(String, String, bool)> {
 /// Returns the TOC paragraph styles to add.
 pub fn detect_toc(pages: &mut [PageLayout], field: bool) -> Vec<StyleDef> {
     // Headings by normalised text, with their bookmark (created on demand).
-    let mut headings: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut headings: HashMap<String, (usize, usize)> = HashMap::default();
     for (pi, page) in pages.iter_mut().enumerate() {
         for (i, (_, text, h)) in paragraph_boxes(page).into_iter().enumerate() {
             if h.is_some() {

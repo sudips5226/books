@@ -872,3 +872,31 @@ fn parallel_ocr_with_automatic_language() {
     assert!(t.find("Executive Summary").unwrap() < t.find("Outlook").unwrap());
     let _ = std::fs::remove_file(&out);
 }
+
+/// The same PDF gives the same document byte for byte, however often it is
+/// converted: ties between equally common styles and sizes used to go the
+/// way a randomly seeded hash map listed them.
+#[test]
+fn conversions_are_reproducible() {
+    if !pdfium_available() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pdf2word-reproducible-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["fonts.pdf", "report.pdf", "book.pdf", "tables.pdf"] {
+        for (mode, ext) in [(LayoutMode::Flow, "docx"), (LayoutMode::Exact, "docx"), (LayoutMode::Flow, "html")] {
+            let opts = ConvertOptions { layout_mode: mode, ocr_mode: OcrMode::Never, ..Default::default() };
+            let mut first: Option<Vec<u8>> = None;
+            for i in 0..4 {
+                let out = dir.join(format!("{name}.{i}.{ext}"));
+                convert(&fixture(name), &out, &opts, None, &mut |_| {}).unwrap();
+                let bytes = std::fs::read(&out).unwrap();
+                match &first {
+                    None => first = Some(bytes),
+                    Some(f) => assert!(*f == bytes, "{name} ({mode:?}, {ext}): conversion {i} differs from the first"),
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

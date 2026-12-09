@@ -1,7 +1,7 @@
 //! Extraction of positioned glyphs, images, ruling lines and filled boxes from a
 //! PDF page using PDFium.
 
-use std::collections::HashMap;
+use crate::HashMap;
 use std::io::Cursor;
 
 use image::{DynamicImage, GenericImageView, ImageFormat};
@@ -316,7 +316,7 @@ pub fn extract_page(
     {
         let text = page.text()?;
         let mut pending_space = false;
-        let mut style_cache: HashMap<(String, u32, u8, Rgb), usize> = HashMap::new();
+        let mut style_cache: HashMap<(String, u32, u8, Rgb), usize> = HashMap::default();
         // Horizontal text on a rotated page is rotated in user space; accept either direction.
         let expected_angles = [tf.rotation_degrees() % 360.0, (360.0 - tf.rotation_degrees()) % 360.0];
 
@@ -683,7 +683,7 @@ pub fn encode_image(img: &DynamicImage, max_px: u32) -> Option<ImageData> {
         img.write_to(&mut buf, ImageFormat::Png).ok()?;
         "png"
     };
-    Some(ImageData { bytes: buf.into_inner(), ext, px_width: w, px_height: h })
+    Some(ImageData { bytes: buf.into_inner().into(), ext, px_width: w, px_height: h })
 }
 
 /// Text drawn twice with a tiny offset ("fake bold") is collapsed into a single bold glyph.
@@ -691,7 +691,7 @@ fn dedupe_fake_bold(raw: &mut RawPage) {
     if raw.glyphs.len() < 2 {
         return;
     }
-    let mut buckets: HashMap<(char, i32), Vec<usize>> = HashMap::new();
+    let mut buckets: HashMap<(char, i32), Vec<usize>> = HashMap::default();
     let mut remove = vec![false; raw.glyphs.len()];
     let mut make_bold: Vec<usize> = Vec::new();
     for i in 0..raw.glyphs.len() {
@@ -844,7 +844,7 @@ fn cluster_graphics(raw: &RawPage, hints: &[Rect]) -> Vec<Rect> {
             }
         }
     }
-    let mut groups: HashMap<usize, (Rect, usize, usize)> = HashMap::new();
+    let mut groups: HashMap<usize, (Rect, usize, usize)> = HashMap::default();
     for i in 0..items.len() {
         let r = find(&mut parent, i);
         let e = groups.entry(r).or_insert((items[i], 0, 0));
@@ -1074,7 +1074,7 @@ fn render_overlays(page: &PdfPage, tf: &PageTransform, raw: &mut RawPage, rects:
         image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
         raw.images.push(RawImage {
             bbox: Rect::new(x as f32 / sx, y as f32 / sy, (x + w) as f32 / sx, (y + h) as f32 / sy),
-            data: ImageData { bytes: png, ext: "png", px_width: w, px_height: h },
+            data: ImageData { bytes: png.into(), ext: "png", px_width: w, px_height: h },
             behind_text: false,
             overlay: true,
             vector: None,

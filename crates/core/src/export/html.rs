@@ -646,8 +646,8 @@ pub fn write_epub<W: Write + Seek>(out: W, layouts: &[PageLayout], meta: &DocMet
 }
 
 /// The `id`s a page defines.
-fn ids_of(page: &str) -> std::collections::HashSet<&str> {
-    let mut ids = std::collections::HashSet::new();
+fn ids_of(page: &str) -> crate::HashSet<&str> {
+    let mut ids = crate::HashSet::default();
     let mut rest = page;
     while let Some(k) = rest.find(" id=\"") {
         rest = &rest[k + 5..];
@@ -663,7 +663,7 @@ fn ids_of(page: &str) -> std::collections::HashSet<&str> {
 /// name that chapter's page.
 fn link_chapters(files: &mut [(String, Vec<u8>)]) {
     let pages: Vec<(String, String)> = files.iter().map(|(n, b)| (n.trim_start_matches("OEBPS/").to_string(), String::from_utf8_lossy(b).into_owned())).collect();
-    let owner: std::collections::HashMap<String, String> = pages.iter().flat_map(|(n, p)| ids_of(p).into_iter().map(move |id| (id.to_string(), n.clone()))).collect();
+    let owner: crate::HashMap<String, String> = pages.iter().flat_map(|(n, p)| ids_of(p).into_iter().map(move |id| (id.to_string(), n.clone()))).collect();
     for (i, (name, page)) in pages.iter().enumerate() {
         if !page.contains("href=\"#") {
             continue;

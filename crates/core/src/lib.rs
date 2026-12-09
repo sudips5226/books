@@ -47,6 +47,17 @@ use anyhow::{anyhow, bail, Context};
 use pdfium_render::prelude::*;
 
 pub use docx::{DocMeta, LayoutMode};
+
+/// The hasher of [`HashMap`] and [`HashSet`]: fixed keys, so that a map
+/// iterates in the same order on every run. Conversion takes the most
+/// common style, font or size from such maps, and with the standard random
+/// keys a tie went a different way from one run to the next: the same PDF
+/// gave different documents.
+pub type FixedState = std::hash::BuildHasherDefault<std::hash::DefaultHasher>;
+/// A hash map that iterates in the same order on every run (see [`FixedState`]).
+pub type HashMap<K, V> = std::collections::HashMap<K, V, FixedState>;
+/// A hash set that iterates in the same order on every run (see [`FixedState`]).
+pub type HashSet<K> = std::collections::HashSet<K, FixedState>;
 pub use extract::ExtractOptions;
 pub use layout::LayoutOptions;
 pub use ocr::OcrSettings;
@@ -413,7 +424,9 @@ pub fn convert(
                 Err(e) => warn(report, progress, format!("page {}: OCR failed: {e}", d.index + 1)),
             }
             let ocr = d.result.is_ok();
-            slots[d.slot] = Some(d.raw);
+            let mut raw = d.raw;
+            raw.shrink_to_fit();
+            slots[d.slot] = Some(raw);
             *finished += 1;
             progress(Progress::PageDone { page: d.index + 1, done: *finished, total: selection.len(), ocr });
         };
@@ -474,6 +487,7 @@ pub fn convert(
                     bail!("OCR workers stopped");
                 }
             } else {
+                raw.shrink_to_fit();
                 slots[done] = Some(raw);
                 finished += 1;
                 progress(Progress::PageDone { page: index + 1, done: finished, total: selection.len(), ocr: false });
@@ -540,7 +554,7 @@ pub fn convert(
         for (footer, titles) in [(false, &hf.running_header), (true, &hf.running_footer)] {
             let (main, even_template) = if footer { (&hf.footer, &hf.footer_even) } else { (&hf.header, &hf.header_even) };
             let heads = if footer { &mut structure.running_footer } else { &mut structure.running_header };
-            let mut seen: std::collections::HashMap<(bool, String), usize> = Default::default();
+            let mut seen: crate::HashMap<(bool, String), usize> = Default::default();
             for t in titles {
                 let even = t.even && even_template.is_some();
                 let Some((template, src)) = (if even { even_template } else { main }) else { continue };
@@ -566,17 +580,18 @@ pub fn convert(
         structure.blank_first_footer = hf.blank_first_footer;
     }
 
-    let mut layouts: Vec<model::PageLayout> = par_map(&raws, workers, || (), |_, raw| layout::analyse_page(raw, &opts.layout));
     // Review comments and form fields of each page (by PDF page index).
     let mut comments: Vec<(usize, model::RawComment)> = Vec::new();
-    let mut fields: std::collections::HashMap<usize, Vec<model::FormControl>> = Default::default();
+    let mut fields: crate::HashMap<usize, Vec<model::FormControl>> = Default::default();
     for raw in &mut raws {
         comments.extend(std::mem::take(&mut raw.comments).into_iter().map(|c| (raw.index, c)));
         if !raw.fields.is_empty() {
             fields.insert(raw.index, std::mem::take(&mut raw.fields));
         }
     }
-    drop(raws);
+    // Each page's glyphs and pictures are let go as soon as its layout is
+    // made, so a long document never holds both in full.
+    let mut layouts: Vec<model::PageLayout> = par_map_owned(raws, workers, |raw| layout::analyse_page(&raw, &opts.layout));
     for l in &layouts {
         count_blocks(&l.blocks, &mut report);
         report.images += l.floating.len();
@@ -723,6 +738,32 @@ fn par_map<T: Sync, R: Send, S>(items: &[T], workers: usize, init: impl Fn() -> 
     results.into_inner().unwrap().into_iter().map(|r| r.expect("every item is processed")).collect()
 }
 
+/// Like [`par_map`], but takes the items: each is dropped as soon as `f` has
+/// run on it, not when all of them are done.
+fn par_map_owned<T: Send, R: Send>(items: Vec<T>, workers: usize, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let n = items.len();
+    if n <= 1 || workers <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let inputs: Vec<std::sync::Mutex<Option<T>>> = items.into_iter().map(|t| std::sync::Mutex::new(Some(t))).collect();
+    let results: std::sync::Mutex<Vec<Option<R>>> = std::sync::Mutex::new((0..n).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(n) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                let item = inputs[i].lock().unwrap().take().expect("every item is taken once");
+                let r = f(item);
+                results.lock().unwrap()[i] = Some(r);
+            });
+        }
+    });
+    results.into_inner().unwrap().into_iter().map(|r| r.expect("every item is processed")).collect()
+}
+
 fn default_language(installed: &[String]) -> String {
     if installed.is_empty() || installed.iter().any(|l| l == "eng") {
         "eng".into()
@@ -790,7 +831,7 @@ fn document_meta(document: &PdfDocument, input: &Path) -> DocMeta {
 
 /// The most common font size of the document's text (by characters).
 fn body_font_size(pages: &[model::PageLayout]) -> f32 {
-    let mut hist: std::collections::HashMap<i32, usize> = Default::default();
+    let mut hist: crate::HashMap<i32, usize> = Default::default();
     let mut pages = pages.to_vec();
     for p in &mut pages {
         structure::for_each_paragraph(&mut p.blocks, &mut |par: &mut model::Paragraph| {
